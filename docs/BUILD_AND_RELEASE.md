@@ -123,11 +123,11 @@ It is expected to report no errors and only the "newer version available" notes.
 3. Tag and push:
 
    ```bash
-   git tag v1.0.1
+   git tag v1.1.0
    ```
 
    ```bash
-   git push origin v1.0.1
+   git push origin v1.1.0
    ```
 
    CI runs the tests (including the device suite, on an emulator), builds the APK – signed if
