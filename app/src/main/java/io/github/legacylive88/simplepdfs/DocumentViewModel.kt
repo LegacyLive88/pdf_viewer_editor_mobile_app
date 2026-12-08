@@ -3,10 +3,12 @@ package io.github.legacylive88.simplepdfs
 import android.app.Application
 import android.graphics.Bitmap
 import android.net.Uri
+import androidx.annotation.PluralsRes
 import androidx.annotation.StringRes
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import io.github.legacylive88.simplepdfs.doc.DocumentSource
+import io.github.legacylive88.simplepdfs.doc.PageRange
 import io.github.legacylive88.simplepdfs.doc.RecentDocuments
 import io.github.legacylive88.simplepdfs.pdfcore.AnnotationKind
 import io.github.legacylive88.simplepdfs.pdfcore.EditKind
@@ -94,6 +96,14 @@ sealed interface UiEvent {
         val long: Boolean = false,
         val undoable: Boolean = false,
     ) : UiEvent
+
+    /** A message that depends on a number ("Added 3 pages after page 2"). */
+    data class Counted(
+        @param:PluralsRes val text: Int,
+        val quantity: Int,
+        val argument: String,
+        val undoable: Boolean = false,
+    ) : UiEvent
     data class EditParagraph(val paragraph: ParagraphInfo) : UiEvent
     data class CopyToClipboard(val text: String) : UiEvent
     data class Share(val file: File) : UiEvent
@@ -172,6 +182,9 @@ class DocumentViewModel(
 
         /** Nothing has been written to the user's file since the document was opened. */
         @Volatile var remoteUntouched = true
+
+        /** Kinds of content the reader has been told are not displayed. */
+        val warnedKinds: MutableSet<AnnotationKind> = java.util.Collections.synchronizedSet(HashSet())
     }
 
     private var doc: OpenDocument? = null
@@ -328,7 +341,7 @@ class DocumentViewModel(
     /**
      * A filled-in form that looks empty, or a page whose "Approved" stamp is missing, would
      * mislead its reader. When a document contains things the renderer leaves out, name them
-     * once as the document is opened.
+     * once: as the document is opened, and again for what pages added later bring with them.
      */
     private suspend fun warnAboutContentThatIsNotShown(d: OpenDocument, session: PdfSession) {
         val present = withContext(engineThread) {
@@ -338,8 +351,9 @@ class DocumentViewModel(
                 emptySet() // closed in the meantime
             }
         }
-        val missing = present - d.rasterizer.drawnAnnotationKinds
+        val missing = present - d.rasterizer.drawnAnnotationKinds - d.warnedKinds
         if (doc !== d || missing.isEmpty()) return
+        d.warnedKinds.addAll(missing)
         val names = AnnotationKind.entries.filter { it in missing }.map { kind ->
             getApplication<Application>().getString(
                 when (kind) {
@@ -678,7 +692,8 @@ class DocumentViewModel(
                 }
                 EditKind.PAGES_ADDED -> {
                     message(R.string.msg_undone_pages_added)
-                    Refresh.Structure(at = page, showPage = page)
+                    // the page to show is the one the pages had been put behind
+                    Refresh.Structure(at = page + 1, showPage = page)
                 }
             }
         }
@@ -700,12 +715,59 @@ class DocumentViewModel(
     }
 
     /**
+     * Adds all pages of the PDF at [uri] behind page [afterPage] (as the screen numbers pages).
+     *
+     * The other PDF is first copied into the app's working directory, so that the engine and
+     * the verifier read the same bytes however the file's provider behaves.
+     */
+    fun addPdfAfter(afterPage: Int, uri: Uri) = withDocument { d ->
+        val incoming = File(d.workDir, "incoming.pdf")
+        edit(
+            prepare = {
+                val length = try {
+                    withContext(ioDispatcher) { DocumentSource(getApplication(), uri).copyTo(incoming) }
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    throw PdfEditException(PdfEditException.Reason.SOURCE_UNREADABLE, "The PDF to add could not be fetched", e)
+                }
+                if (length <= 0L) throw PdfEditException(PdfEditException.Reason.SOURCE_UNREADABLE, "The PDF to add is empty")
+            },
+            cleanup = { withContext(ioDispatcher) { incoming.delete() } },
+        ) { session ->
+            requireSamePages(session)
+            val added = session.insertPages(afterPage, incoming)
+            update { it.copy(selection = null, selectMode = SelectMode.OFF, anchorPage = -1, anchorQuads = emptyList()) }
+            send(UiEvent.Counted(R.plurals.msg_pages_added, added, (afterPage + 1).toString(), undoable = true))
+            Refresh.Structure(at = afterPage + 1, showPage = afterPage + 1, newContent = true)
+        }
+    }
+
+    /**
      * Operations on whole pages go by page number, so the engine and the renderer must agree
      * on what the pages are. In a file with a damaged page list they may not.
      */
     private fun requireSamePages(session: PdfSession) {
         if (session.pageCount != doc?.sizes?.size) {
             throw PdfEditException(PdfEditException.Reason.NOT_EDITABLE, "The page list of this document is damaged")
+        }
+    }
+
+    /**
+     * Runs [block] with the open document. If a document is still being opened, waits for that
+     * first: this is how a file chosen in a system screen is dealt with when Android had to
+     * restart the app while that screen was showing, and the document is only just coming back.
+     */
+    private fun withDocument(block: (OpenDocument) -> Unit) {
+        doc?.let {
+            block(it)
+            return
+        }
+        val opening = openJob ?: return
+        viewModelScope.launch {
+            opening.join()
+            // unless yet another document was asked for in the meantime
+            if (openJob === opening) doc?.let(block)
         }
     }
 
@@ -768,16 +830,22 @@ class DocumentViewModel(
          *
          * @property at number of the first page that was added or removed
          * @property showPage the page to bring into view
+         * @property newContent the pages came from elsewhere and may hold things that are not displayed
          */
-        class Structure(val at: Int, val showPage: Int) : Refresh
+        class Structure(val at: Int, val showPage: Int, val newContent: Boolean = false) : Refresh
     }
 
     /**
      * Runs an edit, then refreshes what the screen shows and mirrors the document back to where
      * it came from. [block] returns what has to be refreshed, or null when nothing was written.
+     *
+     * @param prepare what has to be fetched before the engine can start; may take a while
+     * @param cleanup runs when the edit is over, however it ended, if [prepare] was started
      */
     private fun edit(
         reportTo: ((Int, String?) -> Unit)? = null,
+        prepare: (suspend () -> Unit)? = null,
+        cleanup: (suspend () -> Unit)? = null,
         block: Scope.(PdfSession) -> Refresh?,
     ) {
         val d = doc
@@ -791,11 +859,16 @@ class DocumentViewModel(
             var error = 0
             var argument: String? = null
             var reopenNeeded = false
+            var prepared = false
             try {
                 val session = d.session.await()
                 if (session == null) {
                     error = R.string.msg_text_unavailable
                 } else if (doc === d) {
+                    if (prepare != null) {
+                        prepared = true
+                        prepare()
+                    }
                     val (refresh, canUndo) = withContext(engineThread) {
                         val refresh = Scope(d).block(session)
                         if (refresh != null) {
@@ -826,7 +899,10 @@ class DocumentViewModel(
                                 send(UiEvent.PageChanged(refresh.page, refresh.reveal))
                             }
                         }
-                        is Refresh.Structure -> reopenNeeded = !restructure(d, session, refresh)
+                        is Refresh.Structure -> {
+                            reopenNeeded = !restructure(d, session, refresh)
+                            if (!reopenNeeded && refresh.newContent && doc === d) warnAboutContentThatIsNotShown(d, session)
+                        }
                     }
                     if (refresh != null) mirrorToSource(d, session)
                 }
@@ -841,6 +917,8 @@ class DocumentViewModel(
                     PdfEditException.Reason.NOT_EDITABLE -> error = R.string.msg_edit_failed
                     PdfEditException.Reason.STALE -> error = R.string.msg_stale
                     PdfEditException.Reason.LAST_PAGE -> error = R.string.msg_last_page
+                    PdfEditException.Reason.SOURCE_UNREADABLE -> error = R.string.msg_add_pdf_unreadable
+                    PdfEditException.Reason.SOURCE_PROTECTED -> error = R.string.msg_add_pdf_protected
                     else -> error = R.string.msg_edit_failed
                 }
                 // A failed edit rolled the engine back; what the screen shows is still correct,
@@ -854,6 +932,14 @@ class DocumentViewModel(
                 logFailure("edit", e)
                 error = R.string.msg_edit_failed
             } finally {
+                if (prepared && cleanup != null) {
+                    withContext(NonCancellable) {
+                        try {
+                            cleanup()
+                        } catch (_: Exception) {
+                        }
+                    }
+                }
                 _state.update { it.copy(working = false) }
             }
             if (reopenNeeded && doc === d) {
@@ -1013,41 +1099,52 @@ class DocumentViewModel(
     // Feature 1: save copy   ·   Feature 2: share
     // ---------------------------------------------------------------------------------------------
 
-    /** Name to suggest for a copy. */
-    fun suggestedCopyName(): String {
-        val name = displayName.ifBlank { "document.pdf" }
-        val stem = name.removeSuffix(".pdf").removeSuffix(".PDF")
-        return "$stem (copy).pdf"
-    }
+    /**
+     * Name to suggest for a copy.
+     *
+     * @param pages the pages the copy will hold (counted from 0), or null for all of them
+     */
+    fun suggestedCopyName(pages: IntRange? = null): String = PageRange.copyName(displayName, pages)
 
     /**
-     * Writes the document, with all edits, to [target].
+     * Writes the document to [target].
+     *
+     * A copy to hand on holds what the document shows now and nothing that was taken out of
+     * it (see [PdfSession.exportTo]). With [adopt], [target] becomes the document's own file
+     * instead and gets its bytes exactly as they are, so that later edits can be appended to
+     * it and undone.
      *
      * @param adopt continue working on [target] from now on (used when the original location
      *   is read-only: edits are then saved over the newly created file)
+     * @param pages the pages to write (counted from 0), or null for all of them; not with [adopt]
      */
-    fun saveCopyTo(target: Uri, adopt: Boolean) {
-        val d = doc ?: return
+    fun saveCopyTo(target: Uri, adopt: Boolean, pages: IntRange? = null) = withDocument { d ->
         _state.update { it.copy(working = true) }
         viewModelScope.launch {
             val destination = DocumentSource(getApplication(), target)
+            var failure = 0
             val length = try {
-                val snapshot = snapshot(d, "copy.pdf")
+                val copy = if (adopt) snapshot(d, "copy.pdf") else export(d, "copy.pdf", pages)
                 withContext(ioDispatcher) {
                     try {
-                        destination.push(snapshot, 0L, -1L)
-                        snapshot.length()
+                        destination.push(copy, 0L, -1L)
+                        copy.length()
                     } finally {
-                        snapshot.delete()
+                        copy.delete()
                     }
                 }
-            } catch (_: Exception) {
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                logFailure("save copy", e)
+                failure = copyFailure(e, R.string.msg_save_copy_failed)
                 -1L
+            } finally {
+                _state.update { it.copy(working = false) }
             }
-            _state.update { it.copy(working = false) }
             if (doc !== d) return@launch
             if (length < 0) {
-                message(R.string.msg_save_copy_failed, long = true)
+                message(failure, long = true)
                 return@launch
             }
             if (adopt) {
@@ -1068,32 +1165,45 @@ class DocumentViewModel(
         }
     }
 
-    fun share() {
+    /**
+     * Prepares the document for sharing and hands the file to the screen.
+     *
+     * @param pages the pages to share (counted from 0), or null for all of them
+     */
+    fun share(pages: IntRange? = null) {
         val d = doc ?: return
         _state.update { it.copy(working = true) }
         viewModelScope.launch {
+            var failure = 0
             val file = try {
-                val snapshot = snapshot(d, "share.pdf")
+                val copy = export(d, "share.pdf", pages)
                 withContext(ioDispatcher) {
                     val dir = File(getApplication<Application>().cacheDir, "shared")
                     dir.deleteRecursively()
                     dir.mkdirs()
-                    val out = File(dir, safeFileName(d.source.displayName))
-                    if (!snapshot.renameTo(out)) {
-                        snapshot.copyTo(out, overwrite = true)
-                        snapshot.delete()
+                    // the name tells whoever receives it that these are some pages of the document
+                    val name = if (pages == null) d.source.displayName else PageRange.copyName(d.source.displayName, pages)
+                    val out = File(dir, safeFileName(name))
+                    if (!copy.renameTo(out)) {
+                        copy.copyTo(out, overwrite = true)
+                        copy.delete()
                     }
                     out
                 }
-            } catch (_: Exception) {
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                logFailure("share", e)
+                failure = copyFailure(e, R.string.msg_share_failed)
                 null
+            } finally {
+                _state.update { it.copy(working = false) }
             }
-            _state.update { it.copy(working = false) }
-            if (file == null) message(R.string.msg_share_failed) else send(UiEvent.Share(file))
+            if (file == null) message(failure, long = true) else send(UiEvent.Share(file))
         }
     }
 
-    /** A stable copy of the document as it is now, including every edit. */
+    /** The document's own file as it is now: every edit, and everything the edits replaced. */
     private suspend fun snapshot(d: OpenDocument, name: String): File {
         val target = File(d.workDir, name)
         val session = d.loaded
@@ -1104,6 +1214,42 @@ class DocumentViewModel(
             withContext(ioDispatcher) { d.baseFile.copyTo(target, overwrite = true) }
         }
         return target
+    }
+
+    /**
+     * The document, or some of its pages, as a file to hand on: what it shows now, without
+     * what was taken out of it. See [PdfSession.exportTo].
+     */
+    private suspend fun export(d: OpenDocument, name: String, pages: IntRange?): File {
+        val target = File(d.workDir, name)
+        // Taking pages out needs the engine. The whole document only needs it once it has
+        // loaded: before that, nothing can have been edited, and the file is what was opened.
+        val session = if (pages != null) d.session.await() else d.loaded
+        when {
+            session != null -> withContext(engineThread) {
+                if (pages != null) {
+                    if (session.pageCount != d.sizes.size) {
+                        throw PdfEditException(PdfEditException.Reason.NOT_EDITABLE, "The page list of this document is damaged")
+                    }
+                    if (pages.first < 0 || pages.last < pages.first || pages.last >= session.pageCount) {
+                        throw PdfEditException(PdfEditException.Reason.STALE, "The document no longer has these pages")
+                    }
+                }
+                session.exportTo(target, pages)
+            }
+            pages == null -> withContext(ioDispatcher) { d.baseFile.copyTo(target, overwrite = true) }
+            else -> throw PdfEditException(PdfEditException.Reason.NOT_EDITABLE, "The text of this document could not be read")
+        }
+        return target
+    }
+
+    /** What to tell the reader when a copy could not be made. */
+    @StringRes
+    private fun copyFailure(e: Exception, @StringRes otherwise: Int): Int = when ((e as? PdfEditException)?.reason) {
+        PdfEditException.Reason.NOT_ALLOWED -> R.string.msg_range_protected
+        PdfEditException.Reason.NOT_EDITABLE -> R.string.msg_range_unavailable
+        PdfEditException.Reason.STALE -> R.string.msg_stale
+        else -> otherwise
     }
 
     /**

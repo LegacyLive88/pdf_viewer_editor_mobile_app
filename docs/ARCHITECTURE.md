@@ -21,6 +21,9 @@ that reads or changes the *content* of a PDF is done by an engine module that ha
 │ ParagraphEditor       content-stream rewrite + typesetting    │
 │ PageTree, PageRemoval taking pages out, and what pointed at   │
 │                       them                                    │
+│ GraphCopy, PageImport bringing in the pages of another PDF    │
+│ Exporter              a clean file to hand on (all or some    │
+│                       pages)                                  │
 │ IncrementWriter       incremental save                        │
 └──────────────────────────────────────────────────────────────┘
         PdfBox-Android (Apache 2.0) · Liberation & DejaVu fonts
@@ -35,7 +38,8 @@ that reads or changes the *content* of a PDF is done by an engine module that ha
 | **Android `PdfRenderer` for pixels** | It is PDFium, maintained by Google and updated with the system. Nothing to bundle, so the APK stays small, and pages look the same as in other apps on the device. |
 | **PdfBox-Android for content** | The only mature, permissively licensed (Apache 2.0) library that exposes PDF internals at the level needed to edit text. MuPDF and iText are AGPL. |
 | **Edits are incremental updates, one per edit** | The original bytes of the user's file are never rewritten, and every earlier state of the document is the same file cut off at an earlier point. That is all Undo needs – see [Saving](#saving). |
-| **Every save is verified by a second PDF implementation** | The engine writes with PdfBox; the result is only accepted if Android's PDFium opens it, can draw the changed pages and – after a paragraph edit – draws the page *identically to before* everywhere outside the edited paragraph. After pages were removed, the pages around the gap must look exactly as they did. |
+| **Every save is verified by a second PDF implementation** | The engine writes with PdfBox; the result is only accepted if Android's PDFium opens it, can draw the changed pages and – after a paragraph edit – draws the page *identically to before* everywhere outside the edited paragraph. After pages were removed or added, the pages around them must look exactly as they did, and added pages exactly like the pages they were copied from. |
+| **The file that is edited and the file that is handed on are two things** | Appending makes saving safe and Undo exact, but leaves everything that was removed inside the file. So "Save copy" and "Share" write a new file from scratch once something has been taken out (`Exporter`), while the document's own file keeps its history. See [Copies to hand on](#copies-to-hand-on-exporter). |
 | **The release build is not code-shrunk** | With R8 on, the on-device tests cannot run against the release APK. Unshrunk, the APK that ships is the one the whole device suite ran against. Costs 3.5 MB. See BUILD_AND_RELEASE.md → Size. |
 | **All platform renderers are created in one place** (`RendererFactory`) | Android 7 crashes some time after a renderer fails to open a file. The workaround – one spare renderer kept open per failure – only works if every creation goes through it. |
 | **No Bouncy Castle** | The PDF library's cryptography dependency (2 MB) is only used for certificate-encrypted PDFs, which Android's renderer cannot open anyway. It is excluded from the build. |
@@ -58,6 +62,23 @@ that reads or changes the *content* of a PDF is done by an engine module that ha
 7. **Pages added or removed.** The renderer opens the new file, the list of page sizes is
    rearranged, everything remembered per page number (highlights, coordinate scales, bitmaps)
    is dropped, and the page view lays the pages out afresh.
+8. **Hand on.** "Save copy" and "Share" ask the engine for a file (`PdfSession.exportTo`):
+   the working file itself, or a new one written from scratch. The document is not changed by
+   it.
+
+### Results that arrive from a system screen
+
+The file screens and the share sheet are other apps. While one is open Android may end this
+app, and it starts it again to deliver what was chosen. Two things make that safe:
+
+- what the app has to remember across such a screen is kept in the activity's saved state:
+  the page a PDF is to be added behind, the pages a copy is to hold, whether a save is a
+  "Save as…";
+- a result that arrives before the document is open again waits for it
+  (`DocumentViewModel.withDocument`) instead of being dropped.
+
+The chosen PDF is copied into the document's working folder (`incoming.pdf`) before the
+engine sees it, for the same reason the document itself is: PDF libraries need a real file.
 
 ## Threads
 
@@ -155,6 +176,89 @@ in a damaged file it leaves alone. `PageTree.shiftPageLabels` keeps page numberi
 
 Each of these returns the dictionaries it changed; they are what the incremental save writes.
 
+## Adding the pages of another PDF (`GraphCopy`, `PageImport`)
+
+A page is the root of a web of objects: its content, fonts, pictures, annotations, and on to
+whatever those refer to. `GraphCopy` follows that web from the pages of the other document
+and copies it into this one:
+
+- an object several pages share is copied once and the copies share the copy, so links from
+  one copied page to another end up on the copy, and a font used on every page is in the file
+  once;
+- it stops at the edge of the pages: references to anything that belongs to the other
+  document as a whole (its page tree, its catalog, pages that were deleted from it but are
+  still in its file) are dropped;
+- digital signatures – objects with both `/ByteRange` and `/Contents` – are not copied. (That
+  also keeps PdfBox's writer out of its signing mode, which it enters for any such object.)
+- what a page inherits from its place in the other page tree (size, crop, rotation,
+  resources) is written into the copy, which will hang somewhere else. A list of resources
+  that many pages inherited stays one object that they all name;
+- it works through a list of open objects rather than by recursion: how deeply objects are
+  nested is up to whoever made the file.
+
+PdfBox has a class for this (`PDFCloneUtility`, used by its `PDFMergerUtility`). It is not
+used because it follows *every* reference, and a page refers to its parent: the whole page
+tree of the other document would come along, with all the pages one meant to leave behind.
+That matters here, where a file can hold deleted pages.
+
+`PageImport` looks after what pages rely on but do not contain: links to named places are
+turned into links to pages before copying; form fields shown on the pages are added to this
+document's form (renamed when the name is taken, with the fonts their text needs); layers are
+added to this document's list in the state they are in. `PageTree.insertAfter` puts the pages
+into the node of the page they follow and corrects the counts up to the root. Size, crop,
+rotation and resources that the nodes above that place set for their pages are overridden in
+every new page that does not set them itself, with what PDF assumes when nothing is said
+(upright, uncropped, no resources) – otherwise the page would inherit them.
+
+Nothing here writes to the other file, and nothing of this document is rewritten: the new
+objects and the changed nodes go into one incremental update, like any other edit.
+
+## Copies to hand on (`Exporter`)
+
+`PdfSession.exportTo(target, pages)` decides between two ways of making the file:
+
+| Asked for | Document | Result |
+|---|---|---|
+| all pages | nothing was ever taken out by this app | the working file, byte for byte |
+| all pages | something was taken out | written from scratch |
+| some pages | not protected | written from scratch |
+| some pages | protected (encrypted) | refused |
+
+"Something was taken out" is read from the note the saves leave in the file (see
+[Saving](#saving)), so it also covers what was done in earlier sessions.
+
+Writing from scratch means: load the working file a second time, take out of that copy
+whatever must not travel, and let PdfBox write it as a new file. Such a full save writes only
+the objects that can be reached from the document's root – which is the whole point, and also
+the difficulty, because a page can be reached from many places besides the list of pages. So
+`Exporter`:
+
+1. takes the pages that are not wanted off the page tree, and looks for pages that are in the
+   file but not on the tree (deleted earlier) through everything that can still lead to one;
+2. deals with what pointed at them – bookmarks, links, the opening action, form fields
+   (`PageRemoval.detach`, the same code as for "Delete this page"), and names for places;
+3. leaves out what describes all pages at once and cannot be divided (structure tree,
+   article threads) and the private data of the producing program;
+4. gives every remaining page its own list of resources and takes pictures off it that the
+   page does not draw. A page's content is read for that; when it is not certain what a page
+   draws – a pattern, a Type 3 font, an annotation's appearance or a transparency mask that
+   draws with the page's list, or a picture named in an unusual way – the list is left as it
+   is, because a missing picture damages a page;
+5. empties the removed page objects, so that a reference nobody thought of leads to an empty
+   object and not to a page;
+6. writes the file with a single cross-reference table and a fresh trailer (no note, no
+   pointers to earlier revisions; a new identifier for a range of pages).
+
+The result is verified like a saved edit before it is handed out: Android's renderer must
+open it with the right page count and draw pages of it exactly like the pages they are in the
+document. The working file is not touched by any of this; the copy is taken apart in memory
+and thrown away.
+
+A page that was deleted earlier and that nothing refers to any more is not found by step 1
+and need not be: it is not reachable, so it is not written. Only the pictures it left on a
+list shared with other pages have to be looked for without knowing which they are – step 4
+then judges every picture on such a list by whether the page draws it.
+
 ## Saving
 
 `IncrementWriter` appends a PDF *incremental update*: the file so far, byte for byte, then
@@ -179,7 +283,16 @@ cross-reference streams lacked the entry for themselves.
 A side effect worth knowing: because updates are only ever appended, **everything the document
 ever contained is still inside the file** – the text a paragraph had before it was edited, a
 page that was deleted. Cutting the file off at an earlier length gives the earlier document
-back, and PDF tools that understand revisions can do the same.
+back, and PDF tools that understand revisions can do the same. That is why a file to hand on
+is made differently (see [Copies to hand on](#copies-to-hand-on-exporter)).
+
+So that the app can tell later whether a file holds such leftovers, every update carries a
+note in its trailer, `/XXLegacySimplePdfs`, a number made of flags: the document was edited by
+this app (1), content was removed – replaced text, a removed highlight (2) –, pages were
+removed (4). The flags of an update include those of the updates before it. The trailer is
+the natural place: it is rewritten with every update anyway, readers ignore keys they do not
+know (the `XX` prefix is the one PDF sets aside for private names), and cutting the file back
+for an Undo brings back the note that was true before.
 
 `DocumentSource.push` then makes the user's file identical to the engine's. The view model
 keeps track of how many leading bytes the two are known to share (`OpenDocument.shared`: the

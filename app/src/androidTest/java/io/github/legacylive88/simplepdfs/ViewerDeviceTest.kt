@@ -8,16 +8,19 @@ import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.View
 import androidx.core.content.FileProvider
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModelProvider
 import androidx.test.core.app.ActivityScenario
 import androidx.test.espresso.Espresso.onView
 import androidx.test.espresso.action.ViewActions.click
 import androidx.test.espresso.action.ViewActions.closeSoftKeyboard
 import androidx.test.espresso.action.ViewActions.replaceText
+import androidx.test.espresso.action.ViewActions.scrollTo
 import androidx.test.espresso.assertion.ViewAssertions.doesNotExist
 import androidx.test.espresso.assertion.ViewAssertions.matches
 import androidx.test.espresso.matcher.RootMatchers.isDialog
 import androidx.test.espresso.matcher.RootMatchers.isPlatformPopup
+import androidx.test.espresso.matcher.ViewMatchers.isChecked
 import androidx.test.espresso.matcher.ViewMatchers.isDescendantOfA
 import androidx.test.espresso.matcher.ViewMatchers.isDisplayed
 import androidx.test.espresso.matcher.ViewMatchers.isEnabled
@@ -29,6 +32,7 @@ import androidx.test.espresso.matcher.ViewMatchers.Visibility
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.platform.graphics.HardwareRendererCompat
+import androidx.test.uiautomator.UiDevice
 import io.github.legacylive88.simplepdfs.pdfcore.AnnotationKind
 import io.github.legacylive88.simplepdfs.pdfcore.CopiedPage
 import io.github.legacylive88.simplepdfs.pdfcore.MarkupKind
@@ -141,10 +145,10 @@ class ViewerDeviceTest {
 
     private fun waitForIdleEngine() = waitFor("engine idle") { val s = state(); !s.working && !s.textBusy }
 
-    /** A fresh look at what is in the file on disk right now. */
-    private fun <T> readFile(block: (PdfSession) -> T): T {
+    /** A fresh look at what is in the file on disk right now (or in another file the app wrote). */
+    private fun <T> readFile(source: File = file, block: (PdfSession) -> T): T {
         val copy = File(dir, "check-${System.nanoTime()}.pdf")
-        file.copyTo(copy, overwrite = true)
+        source.copyTo(copy, overwrite = true)
         val session = PdfSession.open(context, copy, File(dir, "check-work-${System.nanoTime()}"))
         try {
             return block(session)
@@ -236,6 +240,51 @@ class ViewerDeviceTest {
     }
 
     private fun zoom(): Float = onActivity { pagesView(it).zoom }
+
+    /** Puts another fixture next to the open document, as a file the reader might pick. */
+    private fun other(fixture: String): File {
+        val target = File(File(dir, "docs").apply { mkdirs() }, "other-$fixture")
+        instrumentation.context.assets.open("fixtures/$fixture").use { input ->
+            FileOutputStream(target).use { input.copyTo(it) }
+        }
+        return target
+    }
+
+    private fun bytesAsText(f: File) = String(f.readBytes(), Charsets.ISO_8859_1)
+
+    /**
+     * Whether this device has a screen for choosing a file ([Intent.ACTION_OPEN_DOCUMENT]) or
+     * a place to save one ([Intent.ACTION_CREATE_DOCUMENT]). Phones do. The slimmed-down
+     * system images made for automated tests come without, and there the app has to say so
+     * instead of doing nothing. The question is put to the system through the shell, because
+     * an app is not told about other apps it has no business with.
+     */
+    private fun deviceHasFileScreenFor(action: String): Boolean {
+        val answer = shell("cmd package resolve-activity --brief -a $action -c android.intent.category.OPENABLE -t application/pdf")
+        return !answer.contains("No activity found")
+    }
+
+    /**
+     * Some buttons lead to a screen of the system: the file picker, the share sheet. Those
+     * screens are the system's to get right, and they look different on every Android version.
+     * This waits until one has come in front of the app, lets [whileItShows] look at what the
+     * app keeps in mind meanwhile, and leaves the screen with Back, as a reader who changed
+     * their mind would.
+     */
+    private fun leaveSystemScreen(whileItShows: () -> Unit = {}) {
+        val running = scenario!!
+        waitFor("a system screen in front of the app", 60_000) { running.state != Lifecycle.State.RESUMED }
+        whileItShows()
+        val device = UiDevice.getInstance(instrumentation)
+        for (attempt in 1..5) {
+            if (running.state == Lifecycle.State.RESUMED) break
+            device.pressBack()
+            val end = SystemClock.uptimeMillis() + 6_000
+            while (SystemClock.uptimeMillis() < end && running.state != Lifecycle.State.RESUMED) SystemClock.sleep(100)
+        }
+        assertEquals("back in the app", Lifecycle.State.RESUMED, running.state)
+        instrumentation.waitForIdleSync()
+    }
 
     /** Opens the menu behind the three dots in the title bar and chooses an entry. */
     private fun chooseFromMenu(entry: Int) {
@@ -1046,6 +1095,284 @@ class ViewerDeviceTest {
     }
 
     @Test
+    fun addAPdfAfterThisPagePutsItsPagesBehindThePageOnTheScreenAndUndoTakesThemOut() {
+        launch("page_tree.pdf")
+        val original = file.readBytes()
+        val addition = other("basic.pdf")
+        // Page 3 measures 400 x 600 and the pages to be added 612 x 792: a picture left over
+        // from the page that used to follow would show in the wrong shape.
+        onActivity { pagesView(it).scrollToPage(2) }
+        waitFor("page 3 is the page on the screen") { onActivity { pagesView(it).currentPage() } == 2 }
+        subtitleShows("Page 3 of 6")
+
+        // The menu entry opens the system's file screen. What the app has to keep in mind
+        // while that screen shows is the page the reader was on.
+        chooseFromMenu(R.string.action_add_pdf)
+        if (deviceHasFileScreenFor(Intent.ACTION_OPEN_DOCUMENT)) {
+            leaveSystemScreen { assertEquals(2, onActivity { it.addAfterPage }) }
+        } else {
+            waitForText(context.getString(R.string.msg_no_app_for_action))
+        }
+        assertEquals("without a choice nothing is added", -1, onActivity { it.addAfterPage })
+        waitForIdleEngine()
+        assertEquals(6, state().pageCount)
+        assertTrue(file.readBytes().contentEquals(original))
+
+        // The choice itself, as the file screen hands it over.
+        onActivity { viewModel(it).addPdfAfter(2, Uri.fromFile(addition)) }
+        waitFor("pages added", 240_000) { val st = state(); !st.working && st.pageCount == 8 }
+        waitForText(context.resources.getQuantityString(R.plurals.msg_pages_added, 2, 2, "3"))
+        waitFor("the first new page is the page on the screen") { onActivity { pagesView(it).currentPage() } == 3 }
+        subtitleShows("Page 4 of 8")
+
+        val saved = file.readBytes()
+        assertTrue("the pages were added to the file; nothing before them was rewritten",
+            saved.size > original.size && saved.copyOfRange(0, original.size).contentEquals(original))
+        readFile { s ->
+            assertEquals(8, s.pageCount)
+            assertTrue(s.pageTextContent(2), s.pageTextContent(2).contains("Tree page 3 charlie"))
+            assertTrue(s.pageTextContent(3), s.pageTextContent(3).contains("Quarterly Report"))
+            assertTrue(s.pageTextContent(4), s.pageTextContent(4).contains("The second page has a single line of text."))
+            assertTrue(s.pageTextContent(5), s.pageTextContent(5).contains("Tree page 4 delta"))
+            assertEquals(400f, s.pageSize(2).width, 0.01f)
+            assertEquals(612f, s.pageSize(3).width, 0.01f)
+            assertEquals(400f, s.pageSize(5).width, 0.01f)
+        }
+        // The new page is drawn in its own shape: its heading is where the file says it is.
+        SystemClock.sleep(2500)
+        val heading = darkestAlong(3, locate(3, "Quarterly"))
+        assertTrue("the heading of the added page is drawn, darkest was ${Integer.toHexString(heading)}", (heading and 0xFF) < 0x90)
+        screenshot("17-pdf-added")
+
+        // An added page is a page like any other: its text can be selected and highlighted.
+        onView(withId(R.id.toolSelect)).perform(click())
+        tap(3, locate(3, "Sales"))
+        waitFor("first point") { state().selectMode == SelectMode.SECOND_POINT }
+        tap(3, locate(3, "grew"))
+        waitFor("selection") { state().selection != null }
+        onView(withId(R.id.selHighlight)).perform(click())
+        waitFor("highlight saved") { val st = state(); !st.working && st.selection == null }
+        waitForIdleEngine()
+        readFile { s -> assertEquals(1, s.markups(3).size) }
+
+        // Undo, twice: first the highlight, then the pages. The file is what it was, byte for byte.
+        onView(withId(R.id.toolUndo)).perform(click())
+        waitFor("highlight undone") { !state().working && file.length() == saved.size.toLong() }
+        assertTrue(file.readBytes().contentEquals(saved))
+        onView(withId(R.id.toolUndo)).perform(click())
+        waitFor("pages gone", 240_000) { val st = state(); !st.working && st.pageCount == 6 }
+        assertTrue("the file is exactly the file that was opened", file.readBytes().contentEquals(original))
+        waitForText(context.getString(R.string.msg_undone_pages_added))
+        subtitleShows("Page 3 of 6")
+        assertFalse(state().canUndo)
+    }
+
+    @Test
+    fun saveCopyAndShareAskWhichPagesAndHandOnOnlyThose() {
+        launch("page_tree.pdf")
+        val original = file.readBytes()
+        onActivity { pagesView(it).scrollToPage(2) }
+        waitFor("page 3 is the page on the screen") { onActivity { pagesView(it).currentPage() } == 2 }
+
+        // Save copy asks which pages. "All pages" is the answer unless another is given, and
+        // "Only these pages" starts out as the page on the screen.
+        onView(withId(R.id.toolSaveCopy)).perform(click())
+        onView(withText(R.string.dialog_pages_title_save)).inRoot(isDialog()).check(matches(isDisplayed()))
+        onView(withText(context.getString(R.string.pages_all, 6))).inRoot(isDialog()).check(matches(isChecked()))
+        onView(withId(R.id.pagesFrom)).inRoot(isDialog()).check(matches(withText("3")))
+        onView(withId(R.id.pagesTo)).inRoot(isDialog()).check(matches(withText("3")))
+        screenshot("18-which-pages")
+
+        // Typing a page number chooses "Only these pages". Numbers that make no range are
+        // explained, and the question stays open.
+        onView(withId(R.id.pagesFrom)).inRoot(isDialog()).perform(replaceText("5"))
+        onView(withId(R.id.pagesTo)).inRoot(isDialog()).perform(replaceText("2"), closeSoftKeyboard())
+        onView(withId(R.id.pagesSome)).inRoot(isDialog()).check(matches(isChecked()))
+        onView(withId(android.R.id.button1)).inRoot(isDialog()).perform(click())
+        onView(withText(context.getString(R.string.pages_invalid, 6))).inRoot(isDialog()).check(matches(isDisplayed()))
+        screenshot("18-which-pages-mistake")
+        onView(withId(R.id.pagesFrom)).inRoot(isDialog()).perform(replaceText("2"))
+        onView(withId(R.id.pagesTo)).inRoot(isDialog()).perform(replaceText("3"), closeSoftKeyboard())
+        onView(withId(android.R.id.button1)).inRoot(isDialog()).perform(click())
+
+        // Now the system asks where to save. The app keeps the pages in mind meanwhile and
+        // suggests a name that says which they are.
+        if (deviceHasFileScreenFor(Intent.ACTION_CREATE_DOCUMENT)) {
+            leaveSystemScreen {
+                assertEquals(1..2, onActivity { it.copyPages })
+                assertFalse(onActivity { it.saveAsAdopts })
+                assertEquals("page_tree (pages 2-3).pdf", onActivity { viewModel(it).suggestedCopyName(it.copyPages) })
+            }
+        } else {
+            waitForText(context.getString(R.string.msg_no_app_for_action))
+            assertEquals("page_tree (pages 2-3).pdf", onActivity { viewModel(it).suggestedCopyName(1..2) })
+        }
+        assertNull("without a place to save to nothing is saved", onActivity { it.copyPages })
+
+        // The write itself, with a place to save to as the system's screen hands it over.
+        val target = File(dir, "part-${System.nanoTime()}.pdf")
+        target.createNewFile()
+        onActivity { viewModel(it).saveCopyTo(Uri.fromFile(target), adopt = false, pages = 1..2) }
+        waitFor("copy written", 240_000) { !state().working && target.length() > 0 }
+        waitForText(context.getString(R.string.msg_saved_copy))
+        readFile(target) { s ->
+            assertEquals(2, s.pageCount)
+            assertTrue(s.pageTextContent(0), s.pageTextContent(0).contains("Tree page 2 bravo"))
+            assertTrue(s.pageTextContent(1), s.pageTextContent(1).contains("Tree page 3 charlie"))
+            assertEquals(792f, s.pageSize(0).width, 0.01f)
+            assertEquals(400f, s.pageSize(1).width, 0.01f)
+        }
+        assertEquals("written in one go", 1, Regex("%%EOF").findAll(bytesAsText(target)).count())
+        assertTrue("the document itself was not touched", file.readBytes().contentEquals(original))
+        assertEquals(6, state().pageCount)
+        assertFalse(state().canUndo)
+
+        // Share asks the same question. All pages of a document nothing was taken out of are
+        // the file itself.
+        val sharedDir = File(context.cacheDir, "shared")
+        sharedDir.deleteRecursively()
+        onView(withId(R.id.toolShare)).perform(click())
+        // (the title and the button that confirms both say "Share")
+        onView(allOf(withId(androidx.appcompat.R.id.alertTitle), withText(R.string.dialog_pages_title_share)))
+            .inRoot(isDialog()).check(matches(isDisplayed()))
+        onView(withText(context.getString(R.string.pages_all, 6))).inRoot(isDialog()).check(matches(isChecked()))
+        onView(withId(android.R.id.button1)).inRoot(isDialog()).perform(click())
+        val whole = File(sharedDir, "page_tree.pdf")
+        waitFor("share file prepared", 240_000) { whole.isFile && whole.length() > 0 && !state().working }
+        assertTrue(whole.readBytes().contentEquals(original))
+        leaveSystemScreen() // the system's share sheet
+
+        // Only the page on the screen: one tap on "Only these pages".
+        onView(withId(R.id.toolShare)).perform(click())
+        onView(withId(R.id.pagesSome)).inRoot(isDialog()).perform(click())
+        onView(withId(android.R.id.button1)).inRoot(isDialog()).perform(click())
+        val one = File(sharedDir, "page_tree (page 3).pdf")
+        waitFor("share file prepared", 240_000) { one.isFile && one.length() > 0 && !state().working }
+        readFile(one) { s ->
+            assertEquals(1, s.pageCount)
+            assertTrue(s.pageTextContent(0), s.pageTextContent(0).contains("Tree page 3 charlie"))
+            assertEquals(400f, s.pageSize(0).width, 0.01f)
+        }
+        val uri = FileProvider.getUriForFile(context, context.packageName + ".files", one)
+        assertEquals("application/pdf", context.contentResolver.getType(uri))
+        leaveSystemScreen()
+
+        // Turning the phone while the question is open: it stays, with what was entered, and
+        // on the low, wide screen everything in it can still be reached.
+        onView(withId(R.id.toolShare)).perform(click())
+        onView(withId(R.id.pagesFrom)).inRoot(isDialog()).perform(replaceText("2"), closeSoftKeyboard())
+        onActivity { it.requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE }
+        waitFor("landscape", 60_000) { onActivity { val v = pagesView(it); v.width > v.height } }
+        SystemClock.sleep(1500)
+        assertTrue("the question is still open", onActivity { it.askingWhichPages })
+        onView(withId(R.id.pagesSome)).inRoot(isDialog()).check(matches(isChecked()))
+        onView(withId(R.id.pagesFrom)).inRoot(isDialog()).check(matches(withText("2")))
+        screenshot("18-which-pages-landscape")
+        onView(withId(R.id.pagesTo)).inRoot(isDialog()).perform(scrollTo(), replaceText("9"), closeSoftKeyboard())
+        onView(withId(android.R.id.button1)).inRoot(isDialog()).perform(click())
+        onView(withId(R.id.pagesError)).inRoot(isDialog()).perform(scrollTo()).check(matches(isDisplayed()))
+        onView(withId(R.id.pagesTo)).inRoot(isDialog()).perform(scrollTo(), replaceText("3"), closeSoftKeyboard())
+        onView(withId(android.R.id.button1)).inRoot(isDialog()).perform(click())
+        val two = File(sharedDir, "page_tree (pages 2-3).pdf")
+        waitFor("share file prepared", 240_000) { two.isFile && two.length() > 0 && !state().working }
+        readFile(two) { s -> assertEquals(2, s.pageCount) }
+        leaveSystemScreen()
+        onActivity { it.requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT }
+        waitFor("portrait", 60_000) { onActivity { val v = pagesView(it); v.height > v.width } }
+        assertTrue(file.readBytes().contentEquals(original))
+    }
+
+    @Test
+    fun whatGoesByPageNumbersWaitsUntilAChangeToThePagesIsSaved() {
+        launch("page_tree.pdf")
+        onActivity { pagesView(it).scrollToPage(3) }
+        waitFor("page 4 is the page on the screen") { onActivity { pagesView(it).currentPage() } == 3 }
+        // Page 4 is being deleted, and before that is through the reader taps Share. The
+        // screen still says "Page 4 of 6" at that moment.
+        val whileDeleting = onActivity { activity ->
+            viewModel(activity).deletePage(3)
+            val underWay = viewModel(activity).state.value.working
+            activity.findViewById<View>(R.id.toolShare).performClick()
+            Pair(underWay, activity.askingWhichPages)
+        }
+        assertTrue("the deletion was under way when Share was tapped", whileDeleting.first)
+        assertFalse("and the question was not asked there and then", whileDeleting.second)
+        // The question comes when the page is gone, and speaks of the pages there are now.
+        waitFor("the question about the pages", 240_000) { onActivity { it.askingWhichPages } }
+        assertEquals(5, state().pageCount)
+        assertFalse(state().working)
+        onView(withText(context.getString(R.string.pages_all, 5))).inRoot(isDialog()).check(matches(isChecked()))
+        onView(withId(R.id.pagesFrom)).inRoot(isDialog()).check(matches(withText("4")))
+        onView(withId(android.R.id.button2)).inRoot(isDialog()).perform(click())
+        waitFor("the question is gone") { !onActivity { it.askingWhichPages } }
+
+        // The same for "this page": Undo is bringing page 4 back while the reader asks for
+        // "Delete this page". Asked once the page is back, the question names the page that
+        // is then on the screen, and the count that is then true.
+        val whileUndoing = onActivity { activity ->
+            viewModel(activity).undo()
+            val underWay = viewModel(activity).state.value.working
+            activity.findViewById<androidx.appcompat.widget.Toolbar>(R.id.toolbar).menu.performIdentifierAction(R.id.menu_delete_page, 0)
+            underWay
+        }
+        assertTrue("the undo was under way when the menu entry was chosen", whileUndoing)
+        waitFor("page back", 240_000) { val st = state(); !st.working && st.pageCount == 6 }
+        instrumentation.waitForIdleSync()
+        val page = onActivity { pagesView(it).currentPage() } + 1
+        onView(withText(context.getString(R.string.dialog_delete_page_title, page.toString()))).inRoot(isDialog()).check(matches(isDisplayed()))
+        onView(withText(context.getString(R.string.dialog_delete_page_body, page.toString(), "6"))).inRoot(isDialog()).check(matches(isDisplayed()))
+        onView(withText(R.string.action_cancel)).inRoot(isDialog()).perform(click())
+        assertEquals(6, state().pageCount)
+    }
+
+    @Test
+    fun aDocumentOfOnePageIsHandedOnWithoutAskingWhichPages() {
+        launch("columns.pdf")
+        val sharedDir = File(context.cacheDir, "shared")
+        sharedDir.deleteRecursively()
+        onView(withId(R.id.toolShare)).perform(click())
+        val shared = File(sharedDir, "columns.pdf")
+        waitFor("share file prepared", 240_000) { shared.isFile && shared.length() > 0 && !state().working }
+        assertTrue(shared.readBytes().contentEquals(file.readBytes()))
+        leaveSystemScreen()
+        // the question is a dialog of its own; it never came up
+        onView(withId(R.id.pagesChoice)).check(doesNotExist())
+    }
+
+    @Test
+    fun aCopyMadeAfterAPageWasDeletedDoesNotHoldThatPage() {
+        launch("extras.pdf")
+        val original = file.readBytes()
+        chooseFromMenu(R.string.action_delete_page)
+        onView(withText(R.string.action_delete)).inRoot(isDialog()).perform(click())
+        waitFor("page deleted", 240_000) { val st = state(); !st.working && st.pageCount == 2 }
+        waitForIdleEngine()
+        // Deleting only added to the document's own file, so that Undo can bring the page back.
+        assertTrue(file.length() > original.size)
+        assertTrue(bytesAsText(file).contains("Extras page 1 amber"))
+
+        // A copy to hand on is written from scratch, and checked by drawing its pages.
+        val target = File(dir, "copy-${System.nanoTime()}.pdf")
+        target.createNewFile()
+        onActivity { viewModel(it).saveCopyTo(Uri.fromFile(target), adopt = false) }
+        waitFor("copy written", 240_000) { !state().working && target.length() > 0 }
+        waitForText(context.getString(R.string.msg_saved_copy))
+        val copy = bytesAsText(target)
+        for (word in listOf("amber", "AMBER")) assertFalse("'$word' is not in the copy", copy.contains(word))
+        assertEquals("written in one go", 1, Regex("%%EOF").findAll(copy).count())
+        readFile(target) { s ->
+            assertEquals(2, s.pageCount)
+            assertTrue(s.pageTextContent(0), s.pageTextContent(0).contains("Extras page 2 birch"))
+            assertTrue(s.pageTextContent(1), s.pageTextContent(1).contains("Extras page 3 cedar"))
+        }
+
+        // The document is as it was before the copy: Undo still brings the page back.
+        onView(withId(R.id.toolUndo)).perform(click())
+        waitFor("page back", 240_000) { val st = state(); !st.working && st.pageCount == 3 }
+        assertTrue(file.readBytes().contentEquals(original))
+    }
+
+    @Test
     fun turningThePhoneKeepsTheDocumentAndThePlaceInIt() {
         launch("operators.pdf") // four pages
         onActivity { pagesView(it).scrollToPage(2) }
@@ -1074,8 +1401,9 @@ class ViewerDeviceTest {
         onView(withContentDescription(androidx.appcompat.R.string.abc_action_menu_overflow_description)).perform(click())
         // the menu is a window of its own, which may take a moment to appear
         onView(withText(R.string.action_about)).inRoot(isPlatformPopup()).check(matches(isDisplayed()))
-        // without a document there is no page to delete
+        // without a document there is no page to delete or to add a PDF after
         onView(withText(R.string.action_delete_page)).inRoot(isPlatformPopup()).check(doesNotExist())
+        onView(withText(R.string.action_add_pdf)).inRoot(isPlatformPopup()).check(doesNotExist())
         onView(withText(R.string.action_about)).inRoot(isPlatformPopup()).perform(click())
         onView(withText(containsString(BuildConfig.VERSION_NAME))).inRoot(isDialog()).check(matches(isDisplayed()))
         screenshot("10-about")

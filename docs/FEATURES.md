@@ -136,14 +136,23 @@ shown as one continuous vertical strip; the title bar shows the file name and "P
 ## 1. Save copy
 
 **What it does.** Writes the document, including every edit made so far, to a place the user
-chooses in the system's "create document" screen. The suggested name is `<name> (copy).pdf`.
-The app keeps working on the original.
+chooses in the system's "create document" screen. A document of more than one page is first
+asked about: **all pages, or only some** (feature 10). The suggested name is
+`<name> (copy).pdf`, or `<name> (pages 3-5).pdf` for some of the pages. The app keeps working
+on the original.
 
 **Decisions**
-- A copy is a byte-for-byte snapshot of the engine's current file, taken on the engine thread
-  so it cannot change while it is being written.
-- "Save as…" (in the read-only banner, see below) is the same operation, except that the new
-  file then becomes the document being edited.
+- **A copy is a file to hand on, so it holds what the document shows now and nothing else**
+  (since version 1.1). While nothing has been taken out of the document, that is the
+  document's own file, byte for byte. Once text was replaced, a highlight removed or a page
+  deleted, the copy is written from scratch instead, because the document's own file still
+  holds what was removed (see "Saving"). How that is done, and what it means for signatures,
+  bookmarks and the like, is described under feature 10.
+- The copy is made on the engine thread, so the document cannot change while it is written.
+- **"Save as…"** (in the read-only banner, see "Saving") ends in the same system screen but is
+  a different operation: it always writes the file exactly as it is, all pages, and that file
+  then becomes the document being edited. It has to be exact, because the next edit is added
+  to the end of that very file and Undo cuts it back.
 
 **Assumptions**
 - The chosen location accepts a truncating write (`wt`). Every storage provider that offers
@@ -152,39 +161,58 @@ The app keeps working on the original.
 **Should be tested**
 - The copy equals the document as shown, including edits; the original is unaffected and stays
   the document being edited; saving before the text engine has loaded; a location that fails.
+- After something was taken out: the copy does not hold it, the document's own file still
+  does, and Undo still works. "Save as…" stays exact.
 
 **Tested today**
 - app: `saveCopyWritesTheDocumentWithItsEditsAndStaysOnTheOriginal`,
-  `saveCopyBeforeTheTextEngineIsReadyCopiesTheOriginal`
-- engine `HighlightTest.copyToWritesTheCurrentDocument`
-- device: `feature1_saveCopyWritesTheEditedDocumentAndKeepsWorkingOnTheOriginal`
-- **Not automated:** the system's "create document" screen itself; a destination that fails
-  part-way (the error message path is exercised only by code review).
+  `saveCopyBeforeTheTextEngineIsReadyCopiesTheOriginal`,
+  `afterSomethingWasTakenOutACopyDoesNotHoldItButTheDocumentsOwnFileStillDoes`,
+  `saveAsKeepsTheFileAsItIsSoThatEditingAndUndoCanGoOnInIt`
+- engine `HighlightTest.copyToWritesTheCurrentDocument`, and `ExportTest` (see feature 10)
+- device: `feature1_saveCopyWritesTheEditedDocumentAndKeepsWorkingOnTheOriginal`,
+  `aCopyMadeAfterAPageWasDeletedDoesNotHoldThatPage`,
+  `saveCopyAndShareAskWhichPagesAndHandOnOnlyThose` (the button, the question, the system's
+  screen coming up with the pages kept in mind and a name that says which they are)
+- **Not automated:** choosing a place in the system's "create document" screen (the tests
+  open it and leave it again); a destination that fails part-way (the error message path is
+  exercised only by code review).
 
 ---
 
 ## 2. Share
 
 **What it does.** Opens Android's share sheet with the document (including edits) attached.
+A document of more than one page is first asked about: **all pages, or only some** (feature
+10).
 
 **Decisions**
-- What is shared is a snapshot copied to `cache/shared/<file name>`, handed out through a
-  `FileProvider` with read permission for the receiving app only. The folder is emptied before
-  each share, so at most one shared copy exists.
+- What is shared is a copy made as for "Save copy" – the document's own file while nothing
+  has been taken out of it, a file written from scratch otherwise – placed in
+  `cache/shared/<file name>` and handed out through a `FileProvider` with read permission for
+  the receiving app only. The folder is emptied before each share, so at most one shared copy
+  exists.
 - The shared file keeps the document's own name (characters illegal in file names replaced).
+  Some of the pages are called `<name> (pages 3-5).pdf` or `<name> (page 3).pdf`, so that
+  whoever receives the file can see that it is not the whole document.
 
 **Assumptions**
 - The receiving app reads the file reasonably promptly; the copy is replaced at the next share.
 
 **Should be tested**
 - The shared file equals the current document, has the right name and MIME type, and is
-  readable through the provider URI; sharing after edits; sharing before the engine is ready.
+  readable through the provider URI; sharing after edits; sharing before the engine is ready;
+  sharing some of the pages.
 
 **Tested today**
-- app: `shareProducesACopyNamedLikeTheDocument`
+- app: `shareProducesACopyNamedLikeTheDocument`, `sharingSomePagesNamesTheFileAfterThem`
 - device: `feature2_shareHandsOutAReadableCopyOfTheDocument` (reads the bytes back through the
-  real `FileProvider` and checks the MIME type)
-- **Not automated:** the share sheet and the receiving app.
+  real `FileProvider` and checks the MIME type),
+  `saveCopyAndShareAskWhichPagesAndHandOnOnlyThose` (the button, the question, the file handed
+  over for all pages and for one page, the share sheet coming up),
+  `aDocumentOfOnePageIsHandedOnWithoutAskingWhichPages`
+- **Not automated:** choosing something in the share sheet (the tests open it and leave it
+  again), and the receiving app.
 
 ---
 
@@ -429,18 +457,25 @@ paragraph's text. **Save** replaces the paragraph in the PDF, immediately and in
 
 ## Saving ("these edits are saved instantly over the same file")
 
-Applies to features 5 and 6.
+Applies to every feature that changes the document: 5, 6, 8 and 9.
 
 **Decisions**
 - Each edit is written as a PDF incremental update of its own – the file as it was, followed
   by what the edit changed – and then mirrored to the document's real location; where the
   provider allows, only the bytes after the part both files share are written. Details in
   ARCHITECTURE.md → Saving.
-- **What an edit removes is still inside the file.** Saving only ever adds to the end of the
-  file; nothing that was there is overwritten. That is what makes saving safe and Undo exact,
-  but it also means that replaced text, a removed highlight or a deleted page can be dug out
-  of the file again with the right tools. See "8. Delete this page" for what that means in
-  practice.
+- **What an edit removes is still inside the document's own file.** Saving only ever adds to
+  the end of the file; nothing that was there is overwritten. That is what makes saving safe
+  and Undo exact, but it also means that replaced text, a removed highlight or a deleted page
+  can be dug out of that file again with the right tools. **Save copy and Share therefore do
+  not pass that file on** once something has been taken out of the document: they write a
+  fresh one (feature 10). The file that was opened and is edited in place keeps its history.
+- **The file remembers that something was taken out of it.** Each save adds a small private
+  note to the end of the file (`/XXLegacySimplePdfs` in the trailer; PDF software ignores
+  entries it does not know). It says whether, in this or an earlier session, text was
+  replaced, a highlight removed or a page deleted. That is how the app knows when a copy
+  must be written from scratch, also for a document that was edited last week. Undo takes
+  the note back with the edit it belongs to.
 - **Nothing is kept unless it verifies.** After writing, the file must open in Android's own
   PDF implementation with the same page count, and the changed pages must render. After a
   paragraph edit the page is additionally drawn before and after, and **outside the edited
@@ -503,7 +538,8 @@ Applies to features 5 and 6.
 ## 7. Undo
 
 **What it does.** The **Undo** button in the tool bar takes back the last change made since
-the document was opened: a highlight, a removed highlight, a paragraph edit, a deleted page.
+the document was opened: a highlight, a removed highlight, a paragraph edit, a deleted page,
+the pages of an added PDF.
 Pressing it again takes back the one before, and so on until the document is as it was when it
 was opened. A message says what was undone, and the page it happened on is brought into view
 if it is not showing.
@@ -583,6 +619,12 @@ removes the page the title bar names. The message that follows offers **Undo**.
   the page number, so there is no doubt which page is meant. Undo is the second safety net.
 - **"This page" is the page that takes up most of the screen**, the one the title bar names
   (see "Opening and viewing").
+- **What goes by page numbers waits until the pages are at rest.** While a page is being
+  deleted, added or brought back by Undo, the screen still shows the old numbering for a
+  moment. "Delete this page", "Add a PDF after this page" and the question which pages to
+  save or share are therefore not started in that moment but right after it, when "page 4"
+  means on the screen what it means in the file. The tap is not lost; the reader notices at
+  most a short wait.
 - **The only page of a document cannot be deleted.** A PDF without pages is not a PDF. The app
   says so instead of asking.
 - **What pointed at the page is tidied up**, so that other PDF software is not led astray:
@@ -600,12 +642,18 @@ removes the page the title bar names. The message that follows offers **Undo**.
 - **Verified like every edit.** Before the deletion counts, Android's renderer must open the
   new file, find one page fewer, and draw the pages on both sides of the gap and the first and
   last page **exactly as before**. Otherwise nothing is changed.
-- **The page is taken out of the document, not scrubbed from the file.** Like every edit, the
-  deletion is added to the end of the file. PDF software no longer shows the page, counts it
-  or finds its text – but its data is still in the earlier part of the file and can be
-  recovered by someone who goes looking. This is how the app keeps saving safe and Undo exact
-  (see "Saving"). **Do not rely on this to remove confidential pages from a file you hand
-  on.** Save copy and Share currently pass the file on as it is, with that data in it.
+- **The page is taken out of the document, not scrubbed from the document's own file.** Like
+  every edit, the deletion is added to the end of the file. PDF software no longer shows the
+  page, counts it or finds its text – but its data is still in the earlier part of the file
+  and can be recovered by someone who goes looking. This is how the app keeps saving safe and
+  Undo exact (see "Saving"). **To hand the document on without the page, use Save copy or
+  Share:** since version 1.1 they write a new file that does not contain it (feature 10).
+  The file that was opened – in the Downloads folder, say – still does, so that one should
+  not be passed on by other means (a file manager, as an e-mail attachment) when the page
+  was confidential.
+- **A form's second description of itself is dropped** (XFA; rare, from older form software).
+  It describes all pages of the form once more, in another format, and viewers that prefer it
+  would go on showing the deleted page. The ordinary form stays and works.
 - Protected (encrypted) documents are view-only here as everywhere.
 - A document whose page list the engine and Android's renderer read differently (a damaged
   file) is not touched: page commands go by page number, and the two must agree on what
@@ -615,8 +663,9 @@ removes the page the title bar names. The message that follows offers **Undo**.
 - Other software treats a page that is no longer in the page list as gone. The four
   independent implementations of the cross-check do.
 - In tagged (accessible) PDFs the entries of the structure tree that describe the deleted
-  page are left in place. They refer to a page that is no longer listed; readers skip them.
-- XFA forms (a rare, older kind of form) are not adjusted.
+  page are left in place in the document's own file. They refer to a page that is no longer
+  listed; readers skip them. (A copy written from scratch leaves the structure tree out, see
+  feature 10.)
 
 **Should be tested**
 - Any page: first, last, middle, the only page of its branch of the page list, pages with
@@ -649,13 +698,323 @@ removes the page the title bar names. The message that follows offers **Undo**.
   message, title bar, the file, the next page drawn in its place, Undo by button and from the
   message), `theOnlyPageOfADocumentCannotBeDeleted`,
   `theSaveVerifierComparesPagesThatMustStayAsTheyAreAndPagesThatWereCopied`,
-  `aboutShowsTheVersionAndTheOpenSourceLicences` (no page commands without a document)
+  `aboutShowsTheVersionAndTheOpenSourceLicences` (no page commands without a document),
+  `whatGoesByPageNumbersWaitsUntilAChangeToThePagesIsSaved` (Share tapped while a page is
+  being deleted, "Delete this page" chosen while Undo is bringing one back: each question
+  comes afterwards and speaks of the pages there are then)
 - cross-check: for every file with a page deleted – qpdf finds no problems; PDFium, MuPDF and
   Poppler agree on the page count and the text of each page; **PDFium draws every remaining
   page pixel for pixel like the page it was before**; page sizes, page numbering, bookmarks
   (titles, nesting and targets, by MuPDF and by PDFium), links and form fields are as
   expected.
-- **Not automated:** how screen readers treat the leftover structure-tree entries; XFA forms.
+- **Not automated:** how screen readers treat the leftover structure-tree entries; a form
+  shown from its XFA description by a viewer that supports it (the tests check that the
+  description is gone, with `extras.pdf`).
+
+---
+
+## 9. Add a PDF after this page
+
+**What it does.** The menu (⋮) has **Add a PDF after this page…**. The system's file screen
+opens; the PDF chosen there is added to the document, all its pages, behind the page the title
+bar names. The first new page is brought into view, and a message says "Added 3 pages after
+page 2" and offers **Undo**.
+
+**Decisions**
+- **All pages of the other PDF, behind the page on the screen** – what was asked for. To add
+  a PDF at the end, go to the last page first. To add only some of its pages, add all and
+  delete the others, or first save those pages as a file of their own (feature 10). Putting
+  pages *before* page 1 is not offered.
+- **"This page" is the page the title bar named when the menu entry was chosen**, not the
+  page showing when the file screen closes. The app remembers it while that screen is open –
+  also when Android ends the app in the meantime, which it may do when memory is short. The
+  chosen file is then added once the document is open again. (If a change to the pages was
+  still being saved when the entry was chosen, the file screen opens when that is through;
+  see "Delete this page".)
+- **The pages are copied into the document.** The other file is only read; it can be moved or
+  deleted afterwards. A document can also be added to itself.
+- **What comes with the pages** is what is part of them: text, pictures and fonts; their size
+  and rotation, also where the other document set these for all pages at once; highlights,
+  notes and stamps; links from one added page to another (a link "to the place called
+  *chapter2*" becomes an ordinary link to that page); form fields with what was typed into
+  them; and layers in the state they are in, so that what was hidden stays hidden.
+- **An added page looks as it did where it came from, whatever its new neighbours do.** A
+  PDF can say once, for a whole group of pages, "turned by a quarter", "cut down to this
+  window" or "drawn with these fonts". A page put into such a group would start doing the
+  same. So an added page that does not say these things itself is made to say them: upright,
+  whole, with nothing but its own fonts.
+- **Form fields join the document's form.** A field whose name is already taken is renamed
+  ("name (2)"), because two fields with one name are one field with one value – typing into
+  one would change the other.
+- **What stays behind** is what describes the other document as a whole: its bookmarks, its
+  attachments, its description for screen readers (structure tree), its scripts, its title
+  and author, its own page numbering, and the order in which a form calculates its fields.
+- **Page numbering of the receiving document** (where it defines one: "i, ii, 1, 2 …") stays
+  with its pages. The added pages continue the numbering of the page they were put behind.
+  Bookmarks and links of the receiving document still lead to the pages they led to.
+- **Digital signatures are not carried over; what they look like on the page is.** A
+  signature vouches for the bytes of the file it was made in. In another file it could only
+  ever be reported as broken, which is worse than its not being there. A signed document can
+  *receive* pages: its signature is left as it is, and a viewer will say, correctly, that the
+  document was changed after signing.
+- **Protected PDFs cannot be added**, also those that open without a password. Their author
+  restricted what may be done with them, and taking them apart is not for this app to decide.
+  Nothing can be added *to* a protected document either (view-only, as everywhere).
+- **Verified like every edit.** Before the pages count as added, Android's renderer must open
+  the new file and find the right number of pages; the first page, the last page and the
+  pages on either side of the new ones must look **exactly as before**; and the new pages
+  must look **exactly like the pages of the other file** (all of them up to eight; of more,
+  eight spread evenly from the first to the last). Otherwise nothing is changed.
+- **One Undo takes all added pages out again**, and the file is byte for byte what it was.
+- **The app says again what it cannot show**, if the added pages bring something of a kind
+  the document did not have before (a filled-in form field, a stamp; see "Opening and
+  viewing"). Each kind is mentioned once per document.
+- If the file says at its start that it is, for example, PDF 1.4 and the added pages need
+  1.7, the document says so in its catalog – the first line of a file cannot be changed by
+  adding to its end.
+
+**Assumptions**
+- The device has cache space for a copy of the other PDF while it is being added
+  (`incoming.pdf` in the document's working folder, deleted afterwards), and for the document
+  growing by about the other PDF's size.
+- Nothing is merged between the two documents: a font that both contain is in the file twice.
+- In a tagged (accessible) document the added pages have no description for screen readers.
+- Scripts of the other document do not come along, so a form that calculates totals with
+  them no longer does on the added pages. The values it showed are kept.
+- Layers of the same name in both documents stay two layers, each with its own state.
+
+**Should be tested**
+- Behind the first, a middle and the last page; every kind of file as the source and as the
+  receiving document; a long document; a document added to itself; pages whose size, rotation
+  or resources are inherited – in the other document, and in the place they are put; a page
+  the source lists twice.
+- What comes along (links, form fields and their values, renamed fields, layers, annotations)
+  and what stays behind (bookmarks, attachments, structure, private data, signatures).
+- The receiving document: its pages, numbering, bookmarks, links and form are as before.
+- Added pages can be selected, highlighted, edited and deleted like any other.
+- Undo: the bytes, the page shown afterwards; edits made to the added pages are undone first.
+- Refusals with the document untouched: not a PDF, an empty file, a PDF without pages, a
+  protected source, a protected receiving document, verification failure, a document whose
+  pages the engine and the renderer count differently.
+- The app: the page is the one named when the menu entry was chosen; the file screen left
+  without a choice; the choice arriving while the document is still being re-opened; the
+  screen afterwards (pages, sizes, title bar, the new page drawn); the user's file; the
+  notice for content that cannot be shown.
+- The result in other PDF software.
+
+**Tested today**
+- engine `PageInsertTest` (18 tests): `allPagesOfTheOtherDocumentArePutBehindTheChosenPage`,
+  `pagesCanBeAddedBehindTheLastPageAndInTheMiddle`, `everyKindOfDocumentCanBeAdded`,
+  `pagesCanBeAddedToEveryKindOfDocument`, `aLongDocumentCanBeAdded`,
+  `aDocumentCanBeAddedToItself`, `addedPagesCanBeEditedLikeAnyOther`,
+  `addedPagesDoNotTakeOnWhatTheirNewPlaceSetsForItsPages`,
+  `aPageTheOtherDocumentListsTwiceBecomesTwoPages`,
+  `pageLabelsAndBookmarksOfTheReceivingDocumentStayWithTheirPages`,
+  `formFieldsOfAddedPagesBecomePartOfTheForm`, `aFieldWhoseNameIsTakenIsRenamed`,
+  `whatIsHiddenOnALayerStaysHidden`, `whatDescribesTheOtherDocumentAsAWholeStaysBehind`,
+  `aDigitalSignatureIsNotCarriedOverButWhatItLooksLikeIs`,
+  `aDocumentThatCannotBeUsedIsRefusedAndNothingHappens`,
+  `nothingCanBeAddedToAProtectedDocument`, `pagesThatFailVerificationAreNotKept`
+- app `DocumentViewModelTest`: `aPdfIsAddedBehindAPageAndUndoTakesItOutAgain`,
+  `whatAnAddedPdfHoldsThatCannotBeShownIsNamedOnce`,
+  `aFileThatCannotBeAddedIsExplainedAndNothingChanges`,
+  `nothingCanBeAddedToAProtectedDocument`,
+  `whenRendererAndEngineDisagreeAboutThePagesNothingIsAdded`,
+  `whatWasChosenWhileTheDocumentWasStillComingBackIsDealtWithOnceItIsThere`
+- app `PdfPagesViewTest.whenPagesAreRemovedTheRestIsLaidOutAgainAndOldPicturesAreNotReused`
+  (the page view after the list of pages changed)
+- device: `addAPdfAfterThisPagePutsItsPagesBehindThePageOnTheScreenAndUndoTakesThemOut` (the
+  menu entry, the system's file screen coming up with the page kept in mind, the message, the
+  title bar, the file on the device, the new page drawn in its own size, a highlight on it,
+  Undo twice back to the bytes that were opened),
+  `theSaveVerifierComparesPagesThatMustStayAsTheyAreAndPagesThatWereCopied` (the real
+  renderer comparing a copied page with its source), `aboutShowsTheVersionAndTheOpenSourceLicences`
+  (no page commands without a document)
+- cross-check: for every file with pages added – qpdf finds no problems; the original file is
+  an untouched prefix; PDFium, MuPDF and Poppler agree on the page count and the text of each
+  page; **PDFium draws every earlier page pixel for pixel as before and every added page
+  pixel for pixel like the page of the other file**; page numbering, bookmarks, links, form
+  fields, layers (their names and whether they are shown, by MuPDF and from the file by
+  qpdf) and attachments are as expected; words that belong to what stayed behind are nowhere
+  in what was added.
+- **Not automated:** choosing a file in the system's file screen. Where the device has one,
+  the test opens it and leaves it again, and then hands the app a choice the way that screen
+  would; the emulator images for Android 14 and 16 are slimmed-down ones without file
+  screens, and there the test checks that the app says so ("No app is available for this").
+  Also not automated: return after Android ended the app while the file screen was open (the
+  code that waits for the document is tested, the ending itself is not); real cloud storage
+  providers as the source.
+
+> **Regression note.** Found while this section was being written, by asking what the tests
+> did not cover: pages added to a document whose page list sets a rotation or a crop for all
+> its pages came out rotated and cropped too. The save check caught it – the new pages did not
+> look like the pages they were copied from, so the edit was refused – which made the feature
+> useless on such documents rather than harmful. Guarded by
+> `addedPagesDoNotTakeOnWhatTheirNewPlaceSetsForItsPages`, which fails without the fix.
+
+---
+
+## 10. Only some pages, and copies that hold nothing else
+
+Two things that belong together: handing on pages X to Y, and making sure that a file handed
+on holds only what was meant to be handed on.
+
+**What it does.** For a document of more than one page, **Save copy** and **Share** first ask
+which pages:
+
+- **All pages (n)** – chosen unless something else is;
+- **Only these pages**, *From page* … *To page* … – both start out as the page on the screen,
+  so one tap gives "just this page".
+
+Tapping or typing in a page number chooses "Only these pages"; so does activating one of the
+fields with a screen reader or a keyboard. Numbers that do not make a range (no number, zero,
+beyond the last page, the first larger than the second) are explained under the fields and
+the question stays open. A line at the bottom says what the copy will hold. The question
+stays open when the phone is turned, and scrolls where the screen is too low to show all of
+it (a phone held sideways with the keyboard up). A document of one page is not asked about.
+
+**Decisions**
+- **The question is asked every time**, with "All pages" as the answer, rather than adding a
+  second pair of buttons ("Save pages…", "Share pages…"): the tool bar stays as it is, and
+  handing on the whole document costs one more tap.
+- **The question is asked when the pages are at rest** (see "Delete this page"): tapped while
+  a page is being deleted or added, Share and Save copy ask a moment later, with the page
+  count and the page numbers that are then true. Handing on the wrong pages is the mistake
+  this feature must not make.
+- **The pages are those between two page numbers**, as asked for ("from pages X to Y"). Lists
+  such as "1, 3, 7-9" are not offered. Pages that are not next to each other can be handed
+  on by making a copy, opening it and deleting pages there.
+- **A range naming every page is the whole document.**
+- **The document itself is not changed** by a copy of some of its pages; nothing is to undo.
+- **Names say what is inside:** `report (pages 3-5).pdf`, `report (page 3).pdf`,
+  `report (copy).pdf`.
+- **A copy holds what its pages show now, and nothing else.** There are two ways a copy is
+  made, and the app chooses:
+  - *the file as it is*, byte for byte – when all pages are wanted and nothing was ever taken
+    out of the document by this app. Digital signatures in it stay valid;
+  - *written from scratch* – for some of the pages, and for all pages once text was replaced,
+    a highlight removed or a page deleted (in this session or an earlier one; see "Saving"
+    for how the file remembers). Only what can be reached from the pages that are wanted is
+    written; the file has no history. **Digital signatures in a file written from scratch are
+    no longer valid**, because it is another file than the one that was signed.
+- Undoing everything that was taken out makes the document's own file fit to hand on again,
+  and it is handed on as it is.
+- **What goes with pages that are left out** (deleted pages, and pages outside the range):
+  - bookmarks and links that led to them, the "open at this page" setting, and form fields
+    that were only on them – as for "Delete this page";
+  - names for places on them;
+  - their pictures, also where the document keeps one list of pictures for all pages (many
+    invoice and report programs do): each remaining page keeps only the pictures it draws;
+  - what describes the document as a whole and cannot be divided by page: the description
+    for screen readers (it contains texts, such as descriptions of pictures) and article
+    threads, when they refer to a page that is left out; and always the private data that the
+    program which made the file stored in it, because nobody else can tell what it holds.
+- **A range of pages is a document of its own:** the attachments of the whole document do not
+  go with it, and it gets an identifier of its own. Where the document defines page numbers
+  of its own ("i, ii, 1, 2 …"), the numbering closes up as it does after a deletion: each
+  style of numbering begins at its first number again, so pages "7, 8" of the document are
+  pages "1, 2" of the copy. (The numbers printed on the pages are part of their content and
+  stay what they are.) A copy of all pages keeps the attachments.
+- **A protected (encrypted) document can only be handed on whole**, as the file it is. It is
+  never rewritten by this app; asking for some of its pages is answered with a message.
+- **Verified before it is handed out.** A file written from scratch must open in Android's
+  renderer with the right number of pages, and its pages must look **exactly like the pages
+  they are** in the document: every page whose list of pictures was shortened (up to eight),
+  and eight more spread evenly from the first to the last. Otherwise no file is handed out
+  and a message says so.
+- **"Save as…" is not a copy in this sense** (see feature 1): it stays exact, history
+  included, because editing goes on in that file.
+- If the pages cannot be told apart reliably (the engine and the renderer count them
+  differently – a damaged file), a range is refused; the whole document can still be handed
+  on.
+
+**Assumptions – what may still travel in a file written from scratch**
+- **Fonts, colour definitions, patterns and shadings on a list that pages share** are not
+  sorted out per page, only pictures are. A page that is left out can thus leave a font
+  behind that only it used – a set of letter shapes, not its text.
+- **Pictures stay on a page's list when it is not certain what the page draws**: when
+  something on the page (a pattern, a special kind of font, a note's appearance, a
+  transparency mask) draws with the page's list instead of one of its own, or names its
+  picture in an unusual way. Leaving a picture out that is needed would damage the page;
+  that is the worse mistake.
+- **Lists that drawings inside a page name for themselves** (a letterhead drawn as a "form")
+  are left as they are.
+- **Documents edited with version 1.0 of this app** carry no note that something was taken
+  out. All their pages are handed on as the file is, as version 1.0 did. Some of their pages
+  are written from scratch like any others.
+- **What other programs took out** before the document came to this app is not known to it.
+  A copy of all pages is then the file as it is, with whatever history it has; a copy of
+  some pages is written from scratch and has none.
+- **The document's own file keeps its history** (see "Saving"). Only Save copy and Share
+  produce a file without it.
+- The title, author and other properties of the document go into every copy, also of one
+  page.
+
+**Should be tested**
+- The question: not asked for one page; the default; the fields start at the page on the
+  screen; choosing by tapping or typing; every kind of wrong entry; a range naming all pages;
+  the name suggested and the name of the shared file; turning the phone with the question
+  open.
+- A whole document nothing was taken from is the file itself; after each kind of removal it
+  is not, and holds none of what was removed – as bytes, packed or unpacked, and as text any
+  viewer can find; after undoing the removal it is the file itself again; adding (highlights,
+  pages) does not count as taking out.
+- Removals of an earlier session count as well.
+- Ranges: first page, last page, a middle run, one page; pages that inherit size, rotation
+  and resources; every kind of file; a long document; nothing of the other pages is in the
+  file, wherever a PDF can refer to a page from.
+- Pictures on shared lists: taken off when the page does not draw them, kept when it does,
+  left alone when uncertain.
+- What stays: the pages' content, size, rotation, highlights, links among them, bookmarks to
+  them, form fields on them; page numbering.
+- Refusals: a range of a protected document; an impossible range; verification failure (no
+  file left behind); a document whose pages cannot be told apart.
+- The document afterwards: unchanged, can be edited and undone.
+- The result in other PDF software, including that it is one clean file without history.
+
+**Tested today**
+- engine `ExportTest` (17 tests): `aDocumentFromWhichNothingWasTakenIsCopiedByteForByte`,
+  `addingToADocumentTakesNothingOutOfIt`, `afterAParagraphWasEditedTheCopyDoesNotHoldItsOldWording`,
+  `afterAHighlightWasRemovedTheCopyDoesNotHoldIt`, `afterAPageWasDeletedTheCopyHoldsNothingOfIt`,
+  `aPictureOfADeletedPageDoesNotStayOnAListAllPagesShare`,
+  `aPageDeletedInAnEarlierSessionIsLeftOutAsWell`,
+  `whenEverythingTakenOutIsBackTheFileItselfIsHandedOnAgain`, `aRangeOfPagesIsADocumentOfItsOwn`,
+  `rangesOfADocumentWhosePagesInheritFromThePageTree`, `everyKindOfDocumentCanBeWrittenFromScratch`,
+  `aRangeOfALongDocument`, `aPoolOfPicturesIsLeftAloneWhenItIsNotCertainWhatAPageUses`,
+  `aProtectedDocumentCanOnlyBeHandedOnWhole`, `aRangeThatDoesNotExistIsAMistakeOfTheCaller`,
+  `aCopyThatFailsVerificationIsNotHandedOut`, `theDocumentCanBeEditedAndUndoneAfterACopyWasMade`
+- "Is it really gone" is asked strictly in these tests: a word must not be in the file's
+  bytes, not in any of its data streams after unpacking them (whether or not anything still
+  refers to them), and not in any object the PDF library can reach, as plain text or as
+  UTF-16. The same helper must *find* the word in the document's own file, which shows that
+  it would notice.
+- app `PageRangeTest` (3 tests): `twoPageNumbersInOrderWithinTheDocumentAreARange`,
+  `anythingElseIsNotARange`, `aCopyIsNamedAfterTheDocumentAndThePagesItHolds`
+- app `DocumentViewModelTest`: `aCopyOfSomePagesHoldsThosePagesAndNothingOfTheOthers`,
+  `afterSomethingWasTakenOutACopyDoesNotHoldItButTheDocumentsOwnFileStillDoes`,
+  `saveAsKeepsTheFileAsItIsSoThatEditingAndUndoCanGoOnInIt`,
+  `sharingSomePagesNamesTheFileAfterThem`, `whenSomePagesCannotBeTakenOutTheReasonIsGiven`
+- device: `saveCopyAndShareAskWhichPagesAndHandOnOnlyThose` (the question for both buttons,
+  its default, a wrong entry explained, the pages and the suggested name kept in mind while
+  the system's screen is open, the files written for a range, for all pages and for the page
+  on the screen, opened again on the device), `aDocumentOfOnePageIsHandedOnWithoutAskingWhichPages`,
+  `aCopyMadeAfterAPageWasDeletedDoesNotHoldThatPage` (with the real renderer as the verifier;
+  Undo afterwards), `whatGoesByPageNumbersWaitsUntilAChangeToThePagesIsSaved`. The first of
+  these also turns the phone on its side with the question open: the question is still
+  there, a wrong entry is explained after scrolling to it, and a range is shared from there.
+- cross-check: every file written from scratch – qpdf finds no problems and **one revision
+  only** (one cross-reference table, no note, no leftover trailer entries); PDFium, MuPDF and
+  Poppler agree on the page count and the text of each page; PDFium draws every page pixel
+  for pixel like the page it is in the document; page sizes, numbering, bookmarks, links,
+  form fields, attachments and whether the file is tagged are as expected; and **the words
+  of what was left out are nowhere**: not in the bytes, not in any stream qpdf or MuPDF can
+  unpack (including objects nothing refers to), not in the text PDFium, MuPDF or Poppler
+  show for any page.
+- **Not automated:** the page numbers chosen with a screen reader (the code path is the
+  click on a field; it was not driven by TalkBack); whether a signature in a byte-for-byte
+  copy still verifies in signing software (the bytes are equal, which is what a signature
+  needs; no real signature is among the fixtures); files from programs that keep page
+  content in places PDF does not define.
 
 ---
 

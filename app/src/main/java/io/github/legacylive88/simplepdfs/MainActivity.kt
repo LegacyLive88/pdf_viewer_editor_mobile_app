@@ -1,5 +1,6 @@
 package io.github.legacylive88.simplepdfs
 
+import android.annotation.SuppressLint
 import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -9,8 +10,10 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.view.LayoutInflater
+import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
 import android.widget.TextView
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.enableEdgeToEdge
@@ -25,6 +28,7 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.isVisible
 import androidx.core.view.updateLayoutParams
 import androidx.core.view.updatePadding
+import androidx.core.widget.doAfterTextChanged
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
@@ -34,6 +38,8 @@ import com.google.android.material.snackbar.Snackbar
 import io.github.legacylive88.simplepdfs.databinding.ActivityMainBinding
 import io.github.legacylive88.simplepdfs.databinding.DialogEditParagraphBinding
 import io.github.legacylive88.simplepdfs.databinding.DialogLicencesBinding
+import io.github.legacylive88.simplepdfs.databinding.DialogPagesBinding
+import io.github.legacylive88.simplepdfs.doc.PageRange
 import io.github.legacylive88.simplepdfs.pdfcore.ParagraphInfo
 import io.github.legacylive88.simplepdfs.view.PdfPagesView
 import kotlinx.coroutines.launch
@@ -53,15 +59,41 @@ class MainActivity : AppCompatActivity(), PdfPagesView.Listener {
     private var systemBottom = 0
     private var shown: UiState? = null
     private var attachedDocument: Uri? = null
-    private var saveAsAdopts = false
     private var editor: EditorDialog? = null
+    private var pagesDialog: PagesDialog? = null
+
+    /** Whether the question "all pages, or only some?" is on the screen. */
+    internal val askingWhichPages: Boolean get() = pagesDialog != null
+
+    /** What the reader asked for while a change was still being saved; see [onceSaved]. */
+    private var whenSaved: (() -> Unit)? = null
+
+    // What the reader asked for before one of the system's file screens was opened. Android may
+    // restart the app while such a screen is showing, so these are kept in the saved state.
+
+    /** The copy being saved becomes the document's own file ("Save as…"). */
+    internal var saveAsAdopts = false
+
+    /** The pages chosen for the copy being saved (counted from 0); null for all of them. */
+    internal var copyPages: IntRange? = null
+
+    /** The page the PDF being chosen will be added after (counted from 0); -1 when none is. */
+    internal var addAfterPage = -1
 
     private val pickDocument = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) vm.open(uri, persist = true)
     }
 
     private val createCopy = registerForActivityResult(ActivityResultContracts.CreateDocument("application/pdf")) { uri ->
-        if (uri != null) vm.saveCopyTo(uri, adopt = saveAsAdopts)
+        val pages = copyPages
+        copyPages = null
+        if (uri != null) vm.saveCopyTo(uri, adopt = saveAsAdopts, pages = if (saveAsAdopts) null else pages)
+    }
+
+    private val pickAddition = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        val after = addAfterPage
+        addAfterPage = -1
+        if (uri != null && after >= 0) vm.addPdfAfter(after, uri)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -86,10 +118,17 @@ class MainActivity : AppCompatActivity(), PdfPagesView.Listener {
 
         if (savedInstanceState == null) {
             handleIntent(intent)
-        } else if (vm.state.value.phase == Phase.EMPTY) {
-            // The process was killed while a document was open: open it again.
-            val uri = savedInstanceState.getString(KEY_URI)?.let(Uri::parse)
-            if (uri != null) vm.open(uri, persist = false)
+        } else {
+            saveAsAdopts = savedInstanceState.getBoolean(KEY_SAVE_ADOPTS, false)
+            copyPages = savedInstanceState.getIntArray(KEY_COPY_PAGES)?.takeIf { it.size == 2 }?.let { it[0]..it[1] }
+            addAfterPage = savedInstanceState.getInt(KEY_ADD_AFTER, -1)
+            if (vm.state.value.phase == Phase.EMPTY) {
+                // The process was killed while a document was open: open it again. A file
+                // chosen in the meantime is handed over right after this; the view model
+                // holds it back until the document is there.
+                val uri = savedInstanceState.getString(KEY_URI)?.let(Uri::parse)
+                if (uri != null) vm.open(uri, persist = false)
+            }
         }
     }
 
@@ -111,10 +150,14 @@ class MainActivity : AppCompatActivity(), PdfPagesView.Listener {
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         vm.currentUri?.let { outState.putString(KEY_URI, it.toString()) }
+        outState.putBoolean(KEY_SAVE_ADOPTS, saveAsAdopts)
+        copyPages?.let { outState.putIntArray(KEY_COPY_PAGES, intArrayOf(it.first, it.last)) }
+        outState.putInt(KEY_ADD_AFTER, addAfterPage)
     }
 
     override fun onDestroy() {
         editor?.dismiss()
+        pagesDialog?.dismiss()
         b.pages.release()
         super.onDestroy()
     }
@@ -156,7 +199,8 @@ class MainActivity : AppCompatActivity(), PdfPagesView.Listener {
         b.toolbar.setOnMenuItemClickListener { item ->
             when (item.itemId) {
                 R.id.menu_open -> openPicker()
-                R.id.menu_delete_page -> confirmDeletePage()
+                R.id.menu_add_pdf -> onceSaved { pickPdfToAdd() }
+                R.id.menu_delete_page -> onceSaved { confirmDeletePage() }
                 R.id.menu_close -> vm.closeDocument()
                 R.id.menu_about -> showAbout()
                 else -> return@setOnMenuItemClickListener false
@@ -169,9 +213,9 @@ class MainActivity : AppCompatActivity(), PdfPagesView.Listener {
         b.toolSelect.setOnClickListener { vm.toggleSelectMode() }
         b.toolUndo.setOnClickListener { vm.undo() }
         // Feature 1: save copy
-        b.toolSaveCopy.setOnClickListener { askWhereToSave(adopt = false) }
+        b.toolSaveCopy.setOnClickListener { onceSaved { askWhichPages(forShare = false) } }
         // Feature 2: share
-        b.toolShare.setOnClickListener { vm.share() }
+        b.toolShare.setOnClickListener { onceSaved { askWhichPages(forShare = true) } }
         // Feature 3: show / hide tools
         b.toolHide.setOnClickListener { vm.setToolsVisible(false) }
         b.showTools.setOnClickListener { vm.setToolsVisible(true) }
@@ -181,7 +225,7 @@ class MainActivity : AppCompatActivity(), PdfPagesView.Listener {
         b.selRemoveHighlight.setOnClickListener { vm.removeHighlightFromSelection() }
         b.selDone.setOnClickListener { vm.clearSelection() }
 
-        b.bannerSaveAs.setOnClickListener { askWhereToSave(adopt = true) }
+        b.bannerSaveAs.setOnClickListener { askWhereToSave(adopt = true, pages = null) }
     }
 
     private val backCallback = object : OnBackPressedCallback(false) {
@@ -202,11 +246,57 @@ class MainActivity : AppCompatActivity(), PdfPagesView.Listener {
         }
     }
 
-    private fun askWhereToSave(adopt: Boolean) {
+    /**
+     * Runs [action] now, or as soon as the change that is being saved right now is through.
+     *
+     * Everything that goes by page numbers is started this way: "this page", "pages 2 to 4".
+     * While pages are being deleted, added or brought back by Undo, the numbers on the screen
+     * are still the old ones, and an action that took them at their word would hit other pages
+     * than the reader meant. Waiting costs a moment and the tap is not lost.
+     */
+    private fun onceSaved(action: () -> Unit) {
+        if (vm.state.value.working) whenSaved = action else action()
+    }
+
+    /**
+     * Save copy and Share hand on the whole document or some of its pages. With a single page
+     * there is nothing to choose.
+     */
+    private fun askWhichPages(forShare: Boolean) {
+        val s = vm.state.value
+        if (s.phase != Phase.READY) return
+        if (s.pageCount <= 1) {
+            handOn(forShare, null)
+            return
+        }
+        pagesDialog?.dismiss()
+        pagesDialog = PagesDialog(forShare, s.pageCount, b.pages.currentPage()).also { it.show() }
+    }
+
+    private fun handOn(forShare: Boolean, pages: IntRange?) {
+        if (forShare) vm.share(pages) else askWhereToSave(adopt = false, pages = pages)
+    }
+
+    private fun askWhereToSave(adopt: Boolean, pages: IntRange?) {
         saveAsAdopts = adopt
+        copyPages = if (adopt) null else pages
         try {
-            createCopy.launch(if (adopt) vm.displayName.ifBlank { "document.pdf" } else vm.suggestedCopyName())
+            createCopy.launch(if (adopt) vm.displayName.ifBlank { "document.pdf" } else vm.suggestedCopyName(pages))
         } catch (_: ActivityNotFoundException) {
+            copyPages = null
+            snack(getString(R.string.msg_no_app_for_action), true)
+        }
+    }
+
+    /** "Add a PDF after this page…": this page is the one the title bar names. */
+    private fun pickPdfToAdd() {
+        val page = b.pages.currentPage()
+        if (vm.state.value.phase != Phase.READY || page < 0) return
+        addAfterPage = page
+        try {
+            pickAddition.launch(arrayOf("application/pdf"))
+        } catch (_: ActivityNotFoundException) {
+            addAfterPage = -1
             snack(getString(R.string.msg_no_app_for_action), true)
         }
     }
@@ -277,6 +367,7 @@ class MainActivity : AppCompatActivity(), PdfPagesView.Listener {
         b.toolbar.title = if (s.title.isNotEmpty()) s.title else getString(R.string.app_name)
         b.toolbar.menu.findItem(R.id.menu_close)?.isVisible = ready
         b.toolbar.menu.findItem(R.id.menu_delete_page)?.isVisible = ready
+        b.toolbar.menu.findItem(R.id.menu_add_pdf)?.isVisible = ready
         b.progress.isVisible = s.working || s.textBusy || s.phase == Phase.OPENING
         b.banner.isVisible = ready && s.editsNotInOriginal
         updateSubtitle()
@@ -310,6 +401,16 @@ class MainActivity : AppCompatActivity(), PdfPagesView.Listener {
         backCallback.isEnabled = ready && (selecting || sel != null || !s.toolsVisible)
 
         b.root.post { updatePageInsets() }
+
+        // What was asked for while a change was being saved (see onceSaved) is done now.
+        if (!ready) {
+            whenSaved = null
+        } else if (!s.working) {
+            whenSaved?.let { action ->
+                whenSaved = null
+                action()
+            }
+        }
     }
 
     /** Shows a tool as switched on (the Select button while a selection is being made). */
@@ -346,6 +447,11 @@ class MainActivity : AppCompatActivity(), PdfPagesView.Listener {
             is UiEvent.Message -> snack(
                 if (event.argument != null) getString(event.text, event.argument) else getString(event.text),
                 event.long,
+                event.undoable,
+            )
+            is UiEvent.Counted -> snack(
+                resources.getQuantityString(event.text, event.quantity, event.quantity, event.argument),
+                false,
                 event.undoable,
             )
             is UiEvent.CopyToClipboard -> copy(event.text)
@@ -505,8 +611,93 @@ class MainActivity : AppCompatActivity(), PdfPagesView.Listener {
         }
     }
 
+    // ---------------------------------------------------------------------------------------------
+    // "Which pages?" before a copy is saved or shared
+    // ---------------------------------------------------------------------------------------------
+
+    private inner class PagesDialog(private val forShare: Boolean, private val pageCount: Int, currentPage: Int) {
+        private val views = DialogPagesBinding.inflate(layoutInflater)
+        private val dialog: AlertDialog
+
+        init {
+            views.pagesAll.text = getString(R.string.pages_all, pageCount)
+            // "Only these pages" starts out as the page on the screen: the most likely wish,
+            // and the quickest to change into any other.
+            val here = (currentPage + 1).coerceIn(1, pageCount).toString()
+            views.pagesFrom.setText(here)
+            views.pagesTo.setText(here)
+            // Touching a page number or typing one says which of the two choices is meant.
+            for (field in listOf(views.pagesFrom, views.pagesTo)) {
+                chooseSomeWhenTouched(field)
+                field.doAfterTextChanged {
+                    views.pagesSome.isChecked = true
+                    views.pagesError.isVisible = false
+                }
+            }
+            views.pagesChoice.setOnCheckedChangeListener { _, _ -> views.pagesError.isVisible = false }
+            views.pagesTo.setOnEditorActionListener { _, action, _ ->
+                if (action == EditorInfo.IME_ACTION_DONE) {
+                    confirm()
+                    true
+                } else {
+                    false
+                }
+            }
+            dialog = MaterialAlertDialogBuilder(this@MainActivity)
+                .setTitle(if (forShare) R.string.dialog_pages_title_share else R.string.dialog_pages_title_save)
+                .setView(views.root)
+                // set below so that a mistake in the page numbers does not close the dialog
+                .setPositiveButton(if (forShare) R.string.action_share else R.string.action_save_copy, null)
+                .setNegativeButton(R.string.action_cancel, null)
+                .create()
+            dialog.setOnDismissListener { if (pagesDialog === this) pagesDialog = null }
+        }
+
+        /**
+         * The touch is only noticed here, not handled: the field goes on to do with it what it
+         * always does, clicks included. Activating a field without touching it (a screen
+         * reader, a keyboard) arrives as a click and means the same.
+         */
+        @SuppressLint("ClickableViewAccessibility")
+        private fun chooseSomeWhenTouched(field: View) {
+            field.setOnTouchListener { _, event ->
+                if (event.actionMasked == MotionEvent.ACTION_DOWN) views.pagesSome.isChecked = true
+                false
+            }
+            field.setOnClickListener { views.pagesSome.isChecked = true }
+        }
+
+        fun show() {
+            dialog.show()
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener { confirm() }
+        }
+
+        private fun confirm() {
+            var pages: IntRange? = null
+            if (views.pagesSome.isChecked) {
+                pages = PageRange.parse(views.pagesFrom.text?.toString().orEmpty(), views.pagesTo.text?.toString().orEmpty(), pageCount)
+                if (pages == null) {
+                    views.pagesError.text = getString(R.string.pages_invalid, pageCount)
+                    views.pagesError.isVisible = true
+                    return
+                }
+                // every page is the whole document
+                if (pages.first == 0 && pages.last == pageCount - 1) pages = null
+            }
+            dialog.dismiss()
+            handOn(forShare, pages)
+        }
+
+        fun dismiss() {
+            if (dialog.isShowing) dialog.dismiss()
+        }
+    }
+
     private companion object {
         const val KEY_URI = "document_uri"
+        const val KEY_SAVE_ADOPTS = "save_as_adopts"
+        const val KEY_COPY_PAGES = "copy_pages"
+        const val KEY_ADD_AFTER = "add_after_page"
 
         /** Long messages are a sentence or two; the stock "long" (2.75 s) is too short to read them. */
         const val LONG_MESSAGE_MS = 6000

@@ -10,16 +10,18 @@ engine module in this repository. It asks for no permissions and never goes onli
 
 | # | Feature | In short |
 |---|---|---|
-| 1 | **Save copy** | Writes the document, with your edits, to a place you choose |
-| 2 | **Share** | Sends the document to another app |
+| 1 | **Save copy** | Writes the document, with your edits, to a place you choose – all pages, or pages X to Y |
+| 2 | **Share** | Sends the document, or pages X to Y of it, to another app |
 | 3 | **Show / hide tools** | Hides the bars for reading; a small button brings them back |
 | 4 | **Zoom in / out** | Pinch with two fingers, 0.5× to 8×, sharp at every level |
 | 5 | **Select → copy / highlight / remove highlight** | Tap *Select*, tap the first word, tap the last word on the same page. Then copy the text, highlight it, or remove highlighting from it |
 | 6 | **Edit a paragraph** | With Select off, double-tap a paragraph to edit its text in a small editor |
 | 7 | **Undo** | Takes back the last change, and the one before, back to the document as it was opened |
 | 8 | **Delete this page** | In the menu; removes the page named in the title bar, after asking |
+| 9 | **Add a PDF after this page** | In the menu; puts all pages of another PDF behind the page named in the title bar |
+| 10 | **Only some pages** | Save copy and Share ask "all pages, or from page … to page …" |
 
-Every change (5 to 8) is **saved instantly over the same file**. Highlights are standard PDF
+Every change (5 to 9) is **saved instantly over the same file**. Highlights are standard PDF
 annotations, so other PDF apps show them too. Paragraph edits really replace the text in the
 PDF – the old text is no longer part of the page, it is not just covered up.
 
@@ -44,10 +46,17 @@ PDF – the old text is no longer part of the page, it is not just covered up.
   it cannot show. Highlights, underlines and strike-outs are always shown.
 - **Saving is instant; Undo is the way back.** It covers the changes made since the document
   was opened, one at a time, and puts the file back exactly as it was. There is no redo.
-- **Deleting is not shredding.** A deleted page, or the old text of an edited paragraph, no
-  longer shows in any PDF app, but its data stays inside the file and can be recovered by
-  someone who goes looking. Do not use this app to remove confidential content from a file
-  you hand on.
+- **Your own file keeps its history; what you hand on does not.** Changes are added to the
+  end of the file, which is what makes saving safe and Undo exact. So a deleted page, or the
+  old text of an edited paragraph, no longer shows in any PDF app but is still inside *that*
+  file and can be recovered by someone who goes looking. **Save copy and Share write a clean
+  file** once something has been taken out: it holds what the pages show now and nothing
+  else – also when only some pages are handed on. To pass a document on without something,
+  use those two buttons rather than sending the original file by other means.
+- **A clean copy is a new file**, so digital signatures in it are no longer valid. A document
+  from which nothing was taken out is handed on byte for byte, signatures intact.
+- **Adding a PDF brings its pages, not its bookmarks, attachments or signatures.** Protected
+  PDFs cannot be added.
 
 The reasoning behind each of these is in [docs/FEATURES.md](docs/FEATURES.md).
 
@@ -81,7 +90,8 @@ Needs JDK 21 and the Android SDK (platform 36). Everything else is downloaded by
 
 ```
 app/        the Android app: screen, page view, document handling
-pdfcore/    the PDF engine (no UI): text, selection, highlights, paragraph editing, saving
+pdfcore/    the PDF engine (no UI): text, selection, highlights, paragraph editing, pages,
+            saving, clean copies
 tools/      fixture generator and the cross-validation script used by the tests
 docs/       documentation
 ```
@@ -109,5 +119,6 @@ be in ReactJS if there is another coding language that would work better, but it
 wrapper app"). The PDF engine is a separate module with no UI code, so it could be wrapped as a
 React Native native module later.
 
-Asked for afterwards (version 1.1): an Undo button, deleting the current page, and removing
-the zoom buttons of feature 4 in favour of the pinch gesture.
+Asked for afterwards (version 1.1): an Undo button, deleting the current page, adding a PDF
+after the current page, saving or sharing only pages X to Y, and removing the zoom buttons of
+feature 4 in favour of the pinch gesture.

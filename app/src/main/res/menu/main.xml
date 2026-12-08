@@ -7,6 +7,10 @@
         android:title="@string/action_open"
         app:showAsAction="ifRoom" />
     <item
+        android:id="@+id/menu_add_pdf"
+        android:title="@string/action_add_pdf"
+        app:showAsAction="never" />
+    <item
         android:id="@+id/menu_delete_page"
         android:title="@string/action_delete_page"
         app:showAsAction="never" />

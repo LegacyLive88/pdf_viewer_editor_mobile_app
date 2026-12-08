@@ -2,8 +2,11 @@ package io.github.legacylive88.simplepdfs.pdfcore
 
 import com.tom_roush.pdfbox.cos.COSArray
 import com.tom_roush.pdfbox.cos.COSDictionary
+import com.tom_roush.pdfbox.cos.COSInteger
 import com.tom_roush.pdfbox.cos.COSName
 import com.tom_roush.pdfbox.pdmodel.PDDocument
+import com.tom_roush.pdfbox.pdmodel.PDPage
+import com.tom_roush.pdfbox.pdmodel.common.PDRectangle
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -227,6 +230,85 @@ class PageInsertTest : PdfTestBase() {
         assertNull(s.undo())
         assertArrayEquals(original.readBytes(), s.currentFile.readBytes())
         assertFalse(s.holdsRemovedContent)
+    }
+
+    @Test
+    fun addedPagesDoNotTakeOnWhatTheirNewPlaceSetsForItsPages() {
+        // A document whose page list says once, for all its pages: turned by a quarter, cut
+        // down to this window, drawn with these fonts. Its own pages say none of that
+        // themselves. A page that is put among them must not start doing as they do.
+        val receiver = File(tmp.newFolder(), "receiver.pdf")
+        PDDocument.load(fixture("basic.pdf")).use { doc ->
+            val list = doc.pages.cosObject
+            list.setInt(COSName.ROTATE, 90)
+            list.setItem(COSName.CROP_BOX, COSArray().apply { for (n in listOf(36L, 36L, 500L, 700L)) add(COSInteger.get(n)) })
+            list.setItem(COSName.RESOURCES, doc.getPage(0).cosObject.getItem(COSName.RESOURCES))
+            for (page in doc.pages) {
+                page.cosObject.removeItem(COSName.ROTATE)
+                page.cosObject.removeItem(COSName.CROP_BOX)
+            }
+            doc.save(receiver)
+        }
+        val s = open(receiver)
+        assertEquals(listOf("664x464", "664x464"), sizesOf(s))
+
+        // the pages of layers.pdf say nothing about rotation or crop: they are upright and whole
+        addAndCheck(s, receiver, 0, fixture("layers.pdf"), "among-pages-that-inherit")
+        assertEquals(listOf("664x464", "612x792", "612x792", "664x464"), sizesOf(s))
+
+        // and a page that says nothing at all but its size
+        val bare = File(tmp.newFolder(), "bare.pdf")
+        PDDocument().use { doc ->
+            doc.addPage(PDPage(PDRectangle(300f, 200f)))
+            doc.save(bare)
+        }
+        assertEquals(1, s.insertPages(3, bare))
+        assertEquals(listOf("664x464", "612x792", "612x792", "664x464", "300x200"), sizesOf(s))
+        PDDocument.load(s.currentFile).use { doc ->
+            val page = doc.getPage(4).cosObject
+            assertEquals("it says itself that it is upright", 0, page.getInt(COSName.ROTATE, -1))
+            assertTrue("and whole", page.containsKey(COSName.CROP_BOX))
+            assertEquals("and that it draws with nothing", 0, (page.getDictionaryObject(COSName.RESOURCES) as COSDictionary).size())
+            // the pages that were there keep to what their list says
+            assertFalse(doc.getPage(0).cosObject.containsKey(COSName.ROTATE))
+            assertEquals(90, doc.getPage(3).rotation)
+        }
+        publish("bare-page-among-pages-that-inherit", s.currentFile, pages = 5, untouchedPrefixOf = receiver,
+            samePages = mapOf(0 to 0, 3 to 1), pagesFrom = mapOf(1 to (fixture("layers.pdf") to 0), 4 to (bare to 0)),
+            pageSizes = sizesOf(s))
+    }
+
+    @Test
+    fun aPageTheOtherDocumentListsTwiceBecomesTwoPages() {
+        // Allowed, and it happens: a document that shows the same page in two places.
+        val twice = File(tmp.newFolder(), "twice.pdf")
+        PDDocument.load(fixture("columns.pdf")).use { doc ->
+            val list = doc.pages.cosObject
+            val kids = list.getDictionaryObject(COSName.KIDS) as COSArray
+            kids.add(kids.get(0))
+            list.setInt(COSName.COUNT, 2)
+            doc.save(twice)
+        }
+        val original = fixture("basic.pdf")
+        val s = open(original)
+        assertEquals(2, s.insertPages(0, twice))
+        assertEquals(4, s.pageCount)
+        assertPageTree(s.currentFile, 4)
+        for (page in 1..2) assertTrue(s.pageTextContent(page), s.pageTextContent(page).contains("The left column is written first"))
+        PDDocument.load(s.currentFile).use { doc ->
+            assertTrue("two pages, not one page in two places", doc.getPage(1).cosObject !== doc.getPage(2).cosObject)
+        }
+        publish("page-listed-twice", s.currentFile, pages = 4, untouchedPrefixOf = original,
+            samePages = mapOf(0 to 0, 3 to 1), pagesFrom = mapOf(1 to (twice to 0), 2 to (twice to 1)))
+
+        // so that one of them can be changed, or go, without the other
+        s.addHighlight(selectWords(s, 1, "left", "column"))
+        assertEquals(listOf(0, 1, 0, 0), marksOf(s))
+        s.deletePage(1)
+        assertEquals(3, s.pageCount)
+        assertTrue(s.pageTextContent(1).contains("The left column is written first"))
+        assertEquals(listOf(0, 0, 0), marksOf(s))
+        assertPageTree(s.currentFile, 3)
     }
 
     // --- what belongs to the pages comes along, what belongs to the other document does not -------

@@ -73,6 +73,28 @@
     <string name="msg_page_deleted">Page %1$s deleted</string>
     <string name="msg_last_page">A document needs at least one page, so its only page cannot be deleted</string>
     <string name="msg_reopen_needed">The change was saved, but the document has to be opened again to show it.</string>
+    <string name="action_add_pdf">Add a PDF after this page…</string>
+    <!-- %1$d is the number of pages added, %2$s the number of the page they were put after -->
+    <plurals name="msg_pages_added">
+        <item quantity="one">Added %1$d page after page %2$s</item>
+        <item quantity="other">Added %1$d pages after page %2$s</item>
+    </plurals>
+    <string name="msg_add_pdf_unreadable">That file could not be read as a PDF. Nothing was added.</string>
+    <string name="msg_add_pdf_protected">That PDF is protected, so its pages cannot be added to another document. Nothing was added.</string>
+
+    <!-- Which pages to save or share -->
+    <string name="dialog_pages_title_save">Save a copy</string>
+    <string name="dialog_pages_title_share">Share</string>
+    <!-- %1$d is the number of pages of the document -->
+    <string name="pages_all">All pages (%1$d)</string>
+    <string name="pages_some">Only these pages</string>
+    <string name="pages_from">From page</string>
+    <string name="pages_to">To page</string>
+    <!-- %1$d is the number of pages of the document -->
+    <string name="pages_invalid">Enter two page numbers from 1 to %1$d, the first no larger than the second</string>
+    <string name="pages_note">The copy holds only what these pages show now. Text you replaced, highlights you removed, pages you deleted and the pages you leave out are not in it.</string>
+    <string name="msg_range_protected">This PDF is protected, so only the whole document can be saved or shared</string>
+    <string name="msg_range_unavailable">Single pages cannot be taken out of this document. It can still be saved or shared whole.</string>
 
     <!-- General -->
     <string name="msg_preparing_text">Getting the text ready…</string>

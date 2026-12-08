@@ -3,9 +3,11 @@ package io.github.legacylive88.simplepdfs.pdfcore.internal
 import com.tom_roush.pdfbox.cos.COSArray
 import com.tom_roush.pdfbox.cos.COSBase
 import com.tom_roush.pdfbox.cos.COSDictionary
+import com.tom_roush.pdfbox.cos.COSInteger
 import com.tom_roush.pdfbox.cos.COSName
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.pdmodel.common.PDPageLabels
+import com.tom_roush.pdfbox.pdmodel.common.PDRectangle
 import java.io.IOException
 import java.util.IdentityHashMap
 
@@ -74,6 +76,11 @@ internal object PageTree {
     /**
      * Puts [pages] into the tree right after the page [anchor], as its siblings.
      *
+     * The nodes above a page can set its size, crop, rotation and resources. A page that comes
+     * from elsewhere must not pick those up: where it does not say one of them itself and its
+     * new place would say it for it, the page is given what it had before – which, since it
+     * said nothing, is what PDF assumes when nothing is said.
+     *
      * @return the nodes that were changed
      */
     @Throws(IOException::class)
@@ -82,6 +89,7 @@ internal object PageTree {
         if (ancestors.isEmpty()) throw IOException("The page is not part of the page tree")
         val parent = ancestors[0]
         val kids = parent.getDictionaryObject(COSName.KIDS) as? COSArray ?: throw IOException("Damaged page tree")
+        val setAbove = INHERITABLE.filter { key -> ancestors.any { it.containsKey(key) } }
         val grown = COSArray()
         var found = false
         for (i in 0 until kids.size()) {
@@ -89,6 +97,7 @@ internal object PageTree {
             if (!found && kids.getObject(i) === anchor) {
                 found = true
                 for (page in pages) {
+                    for (key in setAbove) if (!page.containsKey(key)) page.setItem(key, unsaid(page, key))
                     page.setItem(COSName.PARENT, parent)
                     grown.add(page)
                 }
@@ -98,6 +107,21 @@ internal object PageTree {
         parent.setItem(COSName.KIDS, grown)
         for (node in ancestors) node.setInt(COSName.COUNT, node.getInt(COSName.COUNT, 0) + pages.size)
         return ancestors
+    }
+
+    /** Size before crop: a page's crop is its size unless it says otherwise. */
+    private val INHERITABLE = listOf(COSName.MEDIA_BOX, COSName.CROP_BOX, COSName.ROTATE, COSName.RESOURCES)
+
+    /** What a page that does not say [key], and has nothing above it that does, is taken to mean. */
+    private fun unsaid(page: COSDictionary, key: COSName): COSBase = when (key) {
+        COSName.MEDIA_BOX -> PDRectangle.LETTER.cosArray
+        COSName.CROP_BOX -> {
+            val size = page.getDictionaryObject(COSName.MEDIA_BOX) as? COSArray
+            COSArray().also { box -> if (size != null) for (i in 0 until size.size()) box.add(size.getObject(i)) }
+                .takeIf { it.size() == 4 } ?: PDRectangle.LETTER.cosArray
+        }
+        COSName.ROTATE -> COSInteger.ZERO
+        else -> COSDictionary()
     }
 
     /**
