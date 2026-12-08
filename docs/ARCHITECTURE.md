@@ -55,7 +55,12 @@ that reads or changes the *content* of a PDF is done by an engine module that ha
    copies the document into its private cache – PDF libraries need a real, seekable file, and
    many providers only offer streams – and remembers whether the URI can be written.
 2. **Show.** `PlatformRasterizer` opens the copy and the first page appears. Sizes of the other
-   pages are measured in the background.
+   pages are measured in the background; until a page has been measured it is taken to be as
+   large as the first. Drawing does not wait for that, so whatever is worked out for a page
+   before it has been measured is provisional. The page view throws away a picture made for
+   a size that turned out wrong (`PdfPagesView.onPageSizesChanged`), and each size says
+   whether it was measured (`DocumentViewModel.ShownSize`), so that nothing lasting is
+   derived from one that was not.
 3. **Text engine.** In parallel `PdfSession.open` parses the copy. Until it is ready the
    document can be read, zoomed, shared and copied; taps that need text are queued.
 4. **Edit.** An edit runs on the engine thread: change in memory → write `file so far +
@@ -65,8 +70,8 @@ that reads or changes the *content* of a PDF is done by an engine module that ha
 6. **Undo.** The engine's file is cut back to its length before the last edit and loaded
    again; the user's file is cut back the same way.
 7. **Pages added or removed.** The renderer opens the new file, the list of page sizes is
-   rearranged, everything remembered per page number (highlights, coordinate scales, bitmaps)
-   is dropped, and the page view lays the pages out afresh.
+   rearranged, everything remembered per page number (highlights, the engine's page widths,
+   bitmaps) is dropped, and the page view lays the pages out afresh.
 8. **Hand on.** "Save copy" and "Share" ask the engine for a file (`PdfSession.exportTo`):
    the working file itself, or a new one written from scratch. The document is not changed by
    it.
@@ -107,6 +112,12 @@ All engine results are in **page display space**: points (1/72 in), origin at th
 the page as displayed (rotation and crop box applied), y downwards. This is exactly the space
 `PdfRenderer` draws in, so the view converts with one scale factor. `PageGeometry` holds the
 conversion to and from PDF user space; it is the only place page rotation is handled.
+
+Should renderer and engine disagree about how large a page is (a PDF can state a `UserUnit`,
+which a renderer may or may not go by), taps are divided and overlays multiplied by the ratio
+of the two widths. The ratio is not stored: it is worked out from the page's measured size
+whenever it is needed, and is 1 for a page that has not been measured
+(`DocumentViewModel.ratio`).
 
 One renderer has to be helped into that space. Asked for a whole page, Android 7's
 `PdfRenderer` lays the page out as every renderer does. Handed a transform – the only way to

@@ -52,6 +52,12 @@ class FakeRasterizer(
         /** Set to make the renderer see fewer pages than the file has, as with a damaged page list. */
         var pageLimit = Int.MAX_VALUE
 
+        /**
+         * Set to make the renderer count every page in other units than the engine does, as a
+         * renderer may for a PDF that states a `UserUnit`: with 2, a page of 612 points is 1224.
+         */
+        var unit = 1f
+
         /** The file that was opened last: after an edit, the app's own copy of the document. */
         @Volatile var lastOpened: File? = null
         override fun open(file: File): PageRasterizer {
@@ -64,7 +70,7 @@ class FakeRasterizer(
                         // the platform renderer reports whole points
                         val w = (if (rotated) box.height else box.width).toInt().toFloat()
                         val h = (if (rotated) box.width else box.height).toInt().toFloat()
-                        floatArrayOf(w, h)
+                        floatArrayOf(w * unit, h * unit)
                     }
                 }
             } catch (e: InvalidPasswordException) {

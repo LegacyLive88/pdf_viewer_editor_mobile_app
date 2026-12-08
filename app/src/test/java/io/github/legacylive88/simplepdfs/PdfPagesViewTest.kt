@@ -381,6 +381,99 @@ class PdfPagesViewTest {
     }
 
     @Test
+    fun aPictureMadeForTheSizeAPageWasTakenToHaveGoesWhenItsRealSizeIsKnown() {
+        // The regression test for a page shown squeezed and cut off, with its highlights
+        // beside the words. Until a page has been measured it is taken to be as large as the
+        // first, and pictures are asked for at once. Page 1 turns out to lie on its side.
+        val landscape = "page=1 348x269 scale=0.439 off=0,0" // 792 x 612 pt at the width of the view
+        draw()
+        assertTrue("${source.requests}", source.requests.contains("page=1 348x450 scale=0.569 off=0,0"))
+        val made = source.pending.map { it.first }
+        source.deliver()
+        draw()
+        assertTrue("three pictures, in use", made.size == 3 && made.none { it.isRecycled })
+        source.sizes[1] = floatArrayOf(792f, 612f)
+        source.requests.clear()
+        view.onPageSizesChanged()
+        assertTrue("the picture made for the wrong size is thrown away", made[1].isRecycled)
+        assertFalse("the pictures of the other pages are kept", made[0].isRecycled || made[2].isRecycled)
+        draw()
+        assertEquals("and the page is asked for as it is", listOf(landscape), source.requests)
+        draw()
+        assertEquals("once", 1, source.requests.size)
+        source.deliver()
+        draw()
+        assertEquals(1, source.requests.size)
+
+        // When nothing turned out different, nothing is thrown away.
+        view.onPageSizesChanged()
+        draw()
+        idle(400)
+        assertEquals(1, source.requests.size)
+
+        // The same while the picture is still being made: what arrives afterwards was made
+        // for the wrong size, and is not kept either.
+        source = Source(List(5) { floatArrayOf(612f, 792f) })
+        view.setSource(source)
+        draw()
+        val onTheWay = ArrayList(source.pending)
+        assertEquals(3, onTheWay.size)
+        source.sizes[1] = floatArrayOf(792f, 612f)
+        source.requests.clear()
+        view.onPageSizesChanged()
+        assertFalse("it is no longer waited for", source.pending.contains(onTheWay[1]))
+        assertTrue("the others are", source.pending.contains(onTheWay[0]) && source.pending.contains(onTheWay[2]))
+        // … and reports back as done all the same, as a render that had just finished would
+        onTheWay[1].second(true)
+        assertTrue("what it made is thrown away", onTheWay[1].first.isRecycled)
+        draw()
+        assertEquals(listOf(landscape), source.requests)
+        source.deliver()
+        draw()
+        assertEquals(1, source.requests.size)
+        assertFalse(onTheWay[0].first.isRecycled || onTheWay[2].first.isRecycled)
+    }
+
+    @Test
+    fun sharpPatchesAreMadeAgainWhenTheirPageComesToLieElsewhere() {
+        // A sharp patch is remembered by where it lies in the document. When a page above
+        // turns out to have another size, that is no longer where its page is.
+        view.scrollToPage(1)
+        draw(); source.deliver(); source.requests.clear()
+        pinch(180f, 320f, 180f, 340f)
+        assertTrue(view.zoom > 1.5f)
+        idle(400)
+        val exact = "scale=%.3f".format(scale * view.zoom)
+        assertTrue("patches at the exact zoom were asked for: ${source.requests}", source.requests.any { it.contains(exact) })
+        // some are still being made when the page above changes
+        val onTheWay = ArrayList(source.pending)
+        assertTrue(onTheWay.isNotEmpty())
+        source.sizes[0] = floatArrayOf(792f, 612f)
+        source.requests.clear()
+        view.onPageSizesChanged()
+        assertTrue("they are no longer waited for", source.pending.none { it in onTheWay })
+        for ((_, done) in onTheWay) done(true)
+        assertTrue("and what they made is thrown away", onTheWay.all { it.first.isRecycled })
+        idle(400)
+        val again = source.requests.filter { it.contains(exact) }
+        assertTrue("patches are asked for again: ${source.requests}", again.isNotEmpty())
+
+        // and the ones that had arrived go as well
+        val arrived = source.pending.map { it.first }
+        source.deliver()
+        draw()
+        assertTrue(arrived.isNotEmpty() && arrived.none { it.isRecycled })
+        val patches = arrived.filter { it.width != 348 }
+        assertTrue("there are patches among them", patches.isNotEmpty())
+        source.sizes[0] = floatArrayOf(612f, 792f)
+        source.requests.clear()
+        view.onPageSizesChanged()
+        assertTrue("the patches are thrown away", patches.all { it.isRecycled })
+        idle(400)
+        assertTrue("and asked for again: ${source.requests}", source.requests.any { it.contains(exact) })
+    }
+
+    @Test
     fun theCurrentPageIsTheOneThatFillsMostOfTheScreen() {
         view.scrollToPage(1)
         assertEquals(1, view.currentPage())

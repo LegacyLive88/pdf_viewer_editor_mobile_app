@@ -181,6 +181,17 @@ class DocumentViewModel(
 
     val recents = RecentDocuments(app)
 
+    /**
+     * The size of a page as the renderer displays it, in points. Until the renderer has been
+     * asked ([measured]) it is another page's size: the first page's, or a neighbour's for a
+     * page that was added. That is good enough to lay the pages out for a moment, and for
+     * nothing else.
+     */
+    private class ShownSize(val size: FloatArray, val measured: Boolean) {
+        val width: Float get() = size[0]
+        val height: Float get() = size[1]
+    }
+
     /** The open document; only assigned on the main thread. */
     private class OpenDocument(
         var source: DocumentSource,
@@ -188,7 +199,7 @@ class DocumentViewModel(
         val baseFile: File,
         @Volatile var rasterizer: PageRasterizer,
         /** Page sizes as displayed. Replaced as a whole when pages are added or removed. */
-        @Volatile var sizes: Array<FloatArray>,
+        @Volatile var sizes: Array<ShownSize>,
     ) {
         val session = CompletableDeferred<PdfSession?>()
 
@@ -196,7 +207,9 @@ class DocumentViewModel(
         @Volatile var loaded: PdfSession? = null
         val markups = ConcurrentHashMap<Int, List<MarkupInfo>>()
         val markupsRequested = HashSet<Int>()
-        val overlayScales = ConcurrentHashMap<Int, Float>()
+
+        /** How wide the engine says each page is that it has been asked about (see [ratio]). */
+        val engineWidths = ConcurrentHashMap<Int, Float>()
         var writable = false
         var remoteLength = 0L
         val syncLock = Mutex()
@@ -301,7 +314,7 @@ class DocumentViewModel(
                 }
                 rasterizer = opened.first
                 val first = opened.second
-                val sizes = Array(rasterizer.pageCount) { floatArrayOf(first[0], first[1]) }
+                val sizes = Array(rasterizer.pageCount) { ShownSize(floatArrayOf(first[0], first[1]), measured = it == 0) }
                 val writable = withContext(ioDispatcher) { source.isWritable() }
 
                 val d = OpenDocument(source, workDir, baseFile, rasterizer, sizes)
@@ -348,11 +361,13 @@ class DocumentViewModel(
         val sizes = d.sizes
         val n = sizes.size
         var index = first
+        measuringHeld?.await()
         while (index < n && !d.closed && d.structure == generation) {
             val from = index
             val to = minOf(n, from + 24)
-            val changed = withContext(renderThread) {
-                var any = false
+            var moved = false
+            var redraw = false
+            withContext(renderThread) {
                 // The list of pages is only ever replaced on this thread, together with the renderer.
                 if (!d.closed && d.structure == generation) {
                     for (i in from until to) {
@@ -361,16 +376,29 @@ class DocumentViewModel(
                         } catch (_: Exception) {
                             continue
                         }
-                        if (abs(s[0] - sizes[i][0]) > 0.01f || abs(s[1] - sizes[i][1]) > 0.01f) {
-                            sizes[i] = s
-                            any = true
+                        val was = sizes[i]
+                        val other = abs(s[0] - was.width) > 0.01f || abs(s[1] - was.height) > 0.01f
+                        if (!other && was.measured) continue
+                        val now = ShownSize(s, measured = true)
+                        sizes[i] = now
+                        if (other) {
+                            moved = true
+                        } else if (ratio(now, d.engineWidths[i]) != 1f) {
+                            // The page is where it was taken to be, but what the app draws on
+                            // it is now known to be measured in other units than the page.
+                            redraw = true
                         }
                     }
                 }
-                any
             }
             index = to
-            if (changed && doc === d && d.structure == generation) _state.update { it.copy(layoutVersion = it.layoutVersion + 1) }
+            if (doc === d && d.structure == generation) {
+                if (moved) {
+                    _state.update { it.copy(layoutVersion = it.layoutVersion + 1) }
+                } else if (redraw) {
+                    _state.update { it.copy(markupVersion = it.markupVersion + 1) }
+                }
+            }
         }
     }
 
@@ -490,7 +518,7 @@ class DocumentViewModel(
 
     override val pageCount: Int get() = doc?.sizes?.size ?: 0
 
-    override fun pageSize(pageIndex: Int): FloatArray = doc?.sizes?.getOrNull(pageIndex) ?: floatArrayOf(612f, 792f)
+    override fun pageSize(pageIndex: Int): FloatArray = doc?.sizes?.getOrNull(pageIndex)?.size ?: floatArrayOf(612f, 792f)
 
     override fun render(
         pageIndex: Int, bitmap: Bitmap, scale: Float, offsetX: Float, offsetY: Float,
@@ -542,20 +570,31 @@ class DocumentViewModel(
         return emptyList()
     }
 
-    override fun overlayScale(pageIndex: Int): Float = doc?.overlayScales?.get(pageIndex) ?: 1f
+    override fun overlayScale(pageIndex: Int): Float {
+        val d = doc ?: return 1f
+        return ratio(d.sizes.getOrNull(pageIndex), d.engineWidths[pageIndex])
+    }
 
     /**
      * Ratio between the renderer's page coordinates and the engine's for a page: 1 unless the
      * two disagree about the page size (a PDF `UserUnit`, for instance). Engine thread only.
      */
     private fun coordinateScale(d: OpenDocument, session: PdfSession, pageIndex: Int): Float {
-        d.overlayScales[pageIndex]?.let { return it }
-        val shown = d.sizes.getOrNull(pageIndex) ?: return 1f
-        val engine = session.pageSize(pageIndex)
-        val k = if (engine.width > 0f && abs(shown[0] - engine.width) > 1.5f) shown[0] / engine.width else 1f
-        d.overlayScales[pageIndex] = k
-        return k
+        val engine = d.engineWidths[pageIndex] ?: session.pageSize(pageIndex).width.also { d.engineWidths[pageIndex] = it }
+        return ratio(d.sizes.getOrNull(pageIndex), engine)
     }
+
+    /**
+     * The ratio is worked out afresh every time it is needed, from what is known then, and
+     * only from a size the renderer has reported: the size a page is taken to have before
+     * that is another page's, and says nothing about this one. (Worked out from such a size
+     * and kept, the ratio put taps, highlights and signatures on a page of another size than
+     * the first in the wrong place for as long as the document stayed open.)
+     */
+    private fun ratio(shown: ShownSize?, engineWidth: Float?): Float =
+        if (shown != null && shown.measured && engineWidth != null && engineWidth > 0f &&
+            abs(shown.width - engineWidth) > 1.5f
+        ) shown.width / engineWidth else 1f
 
     // ---------------------------------------------------------------------------------------------
     // Feature 3: show / hide tools
@@ -1386,7 +1425,7 @@ class DocumentViewModel(
             val added = count - old.size
             for (i in change.at until minOf(count, change.at + added, change.at + MEASURE_AT_ONCE)) {
                 try {
-                    sizes[i] = fresh.pageSize(i)
+                    sizes[i] = ShownSize(fresh.pageSize(i), measured = true)
                 } catch (_: Exception) {
                 }
             }
@@ -1401,7 +1440,7 @@ class DocumentViewModel(
         if (doc !== d) return true
         d.markups.clear()
         d.markupsRequested.clear()
-        d.overlayScales.clear()
+        d.engineWidths.clear()
         val count = d.sizes.size
         _state.update {
             it.copy(
@@ -1423,21 +1462,23 @@ class DocumentViewModel(
      * The list of page sizes after pages were added or removed at [at]: entries are taken out
      * there, or put in as copies of their neighbour until the new pages have been measured.
      */
-    private fun splice(old: Array<FloatArray>, count: Int, at: Int): Array<FloatArray> {
+    private fun splice(old: Array<ShownSize>, count: Int, at: Int): Array<ShownSize> {
         val position = at.coerceIn(0, old.size)
-        val list = ArrayList<FloatArray>(count)
+        val list = ArrayList<ShownSize>(count)
+        // a page that is new is taken to be as large as its neighbour, and is not measured
+        fun like(other: ShownSize?) = ShownSize(other?.size?.clone() ?: floatArrayOf(612f, 792f), measured = false)
         if (count <= old.size) {
             val removed = old.size - count
             for (i in old.indices) if (i < position || i >= position + removed) list.add(old[i])
         } else {
-            val guess = old.getOrNull(position) ?: old.lastOrNull() ?: floatArrayOf(612f, 792f)
+            val guess = old.getOrNull(position) ?: old.lastOrNull()
             for (i in 0 until position) list.add(old[i])
-            repeat(count - old.size) { list.add(guess.clone()) }
+            repeat(count - old.size) { list.add(like(guess)) }
             for (i in position until old.size) list.add(old[i])
         }
         // a list that does not fit (it cannot, but the screen must never be handed one) is rebuilt
         while (list.size > count) list.removeAt(list.size - 1)
-        while (list.size < count) list.add((list.lastOrNull() ?: floatArrayOf(612f, 792f)).clone())
+        while (list.size < count) list.add(like(list.lastOrNull()))
         return list.toTypedArray()
     }
 
@@ -1666,6 +1707,26 @@ class DocumentViewModel(
     }
 
     companion object {
+        /**
+         * For tests only: while this is set, no page is measured. Pages are drawn as soon as
+         * a document is open and measured in the background, and which of the two comes first
+         * for a page is a matter of which thread is quicker. A test sets this to have it the
+         * one way that went wrong (see PdfPagesView.onPageSizesChanged, and [ratio]).
+         */
+        internal var holdMeasuring: Boolean
+            get() = measuringHeld != null
+            set(hold) {
+                if (hold) {
+                    if (measuringHeld == null) measuringHeld = CompletableDeferred()
+                } else {
+                    measuringHeld?.complete(Unit)
+                    measuringHeld = null
+                }
+            }
+
+        @Volatile
+        private var measuringHeld: CompletableDeferred<Unit>? = null
+
         /** How many newly added pages are measured before the screen is updated. */
         private const val MEASURE_AT_ONCE = 40
 

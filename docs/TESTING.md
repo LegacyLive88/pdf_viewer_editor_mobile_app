@@ -10,7 +10,7 @@ There are four layers. Each catches things the others cannot.
 | Device tests | The real app on real Android: platform renderer, touch input, the file on disk | `./gradlew :app:connectedDebugAndroidTest` | emulator or phone |
 
 Everything except the device tests runs on any machine with a JDK, in about two minutes:
-160 engine tests and 146 app tests.
+160 engine tests and 150 app tests.
 
 ```bash
 ./gradlew :pdfcore:testDebugUnitTest :app:testDebugUnitTest
@@ -73,14 +73,14 @@ every fixture (dates, identifiers); to rebuild only some, call their functions, 
 
 | Class | Tests | Covers |
 |---|---|---|
-| `DocumentViewModelTest` | 45 | opening, the select gesture, copy/highlight/remove, paragraph editing, undo, deleting pages, adding a PDF, save copy and share (whole, some pages, after something was taken out), "Save as…", read-only sources, error messages, the notice for content that cannot be shown, a choice that arrives while the document is still being re-opened |
+| `DocumentViewModelTest` | 47 | opening, pages that are tapped before they have been measured, a renderer that counts pages in other units than the engine, the select gesture, copy/highlight/remove, paragraph editing, undo, deleting pages, adding a PDF, save copy and share (whole, some pages, after something was taken out), "Save as…", read-only sources, error messages, the notice for content that cannot be shown, a choice that arrives while the document is still being re-opened |
 | `PageRangeTest` | 3 | what counts as "pages X to Y" (digits of any script, order, limits) and how copies are named (plain JUnit) |
 | `DocumentSourceTest` | 9 | writing only the tail vs the whole file, cutting the end off for an undo, read-only detection, recent documents |
 | `SigningTest` | 16 | Sign from the first use to removing the signature: choosing a picture, errors, the tap, the user's file, sizes and placing again, warnings for what lies on top, refusals, read-only and protected documents, keeping the signature between sessions |
 | `SignaturePictureTest` | 9 | taking the paper out of a photo of a signature: made-up photos with uneven and tinted light, a shadow and grain, compared with the known ink pixel by pixel; see-through pictures; pictures without a signature; size (plain JUnit) |
 | `SignatureStoreTest` | 5 | the signature kept on the device: exact, replaced, removed, a damaged file, a full device (plain JUnit) |
 | `JpegOrientationTest` | 4 | reading which way up a camera says its photo is, in both byte orders and from every kind of stream; damaged and random files do no harm (plain JUnit) |
-| `PdfPagesViewTest` | 24 | page layout, scrolling, pinch zoom (limits, focus, not a tap), render requests, tap and double-tap reporting (also while signing), which page counts as the current one, pages being removed or added, keeping the reader's place when the phone is turned |
+| `PdfPagesViewTest` | 26 | page layout, scrolling, pinch zoom (limits, focus, not a tap), render requests, pictures made for a page before its size was known, tap and double-tap reporting (also while signing), which page counts as the current one, pages being removed or added, keeping the reader's place when the phone is turned |
 | `RenderComparisonTest` | 17 | the before/after picture comparison used to verify edits, and the check that a placed picture shows: recognised however a renderer scales it and wherever it falls on the pixels – also a signature of thin pen lines, in sixty sizes half a pixel apart, beside a printed line, and in the corner of an A4 page whichever way a renderer lays that page out; measured where it fits best when it would pass in two places; not recognised when missing, misplaced, mirrored, upside down, resized or partly covered (plain JUnit) |
 | `TurnedPagesTest` | 5 | what a renderer is told that forgets how a page is turned (Android 7): the defect as arithmetic, and told, every point of every turned or cut fixture page is where it is displayed; the small PDF the app renders to find out whether a device needs it |
 | `AnnotationProbeTest` | 3 | the small PDF the app renders to find out which annotations the device's renderer draws |
@@ -229,7 +229,7 @@ deleted page at all – it would have reported "gone" for a page that was plainl
 
 ## 4. Device tests (`app/src/androidTest`)
 
-`ViewerDeviceTest` (36 tests) launches the real activity through an "Open with" intent, sends
+`ViewerDeviceTest` (37 tests) launches the real activity through an "Open with" intent, sends
 real touch events and checks pixels on screen, the clipboard and the file on disk. Screenshots
 of the key moments are written to the app's `files/device-test-screens/`.
 
@@ -279,6 +279,13 @@ Notes:
   whether the bars still fit, and puts both back when it is done – also when it fails.
 - All tests of a run share one app process. That is deliberate: it is how the Android 7 crash
   after a failed open was found (see FEATURES.md → Opening and viewing).
+- **A race is tested by fixing its order.** Pages are drawn as soon as a document is open
+  and measured in the background; which comes first for a page depends on which thread is
+  quicker. The order that went wrong (drawn first) came up once in dozens of runs. The app
+  has a switch for tests, `DocumentViewModel.holdMeasuring`: while it is set no page is
+  measured, so a test can have a page drawn, then measured, every time. Nothing in the app
+  sets it. A test that passes only because the usual order happened to occur proves nothing
+  about the other one.
 
 ### Where the suite has been run
 

@@ -153,7 +153,8 @@ object RenderComparison {
      * points, as 595 x 841 – and some of its versions also *draw* the page fitted into that
      * size: everything a fraction of a percent smaller, which near the far corner of a page
      * is close to a whole point up and to the left of where the file says (seen on Android
-     * 14). Others draw the page true to size and leave the fraction off (seen on Android 7).
+     * 14 and 16). Others draw the page true to size and leave the fraction off (seen on
+     * Android 7).
      * Which of the two a device does cannot be asked of it, and both are "where it was
      * placed". So both are given, and a check that looks for something by its coordinates
      * looks in both places ([lookForPicture]): first in the list as fitted into [shownWidth]
@@ -397,11 +398,11 @@ object RenderComparison {
      * How far off a placed picture may be drawn ([pictureError]) and still count as shown.
      *
      * Measured, not chosen by feel (docs/TESTING.md, "What renderers make of a placed
-     * picture"): a picture that is drawn as it should be comes out at a tenth or less with
-     * Android's renderer on the versions tested, and at 0.14 or less with three desktop
-     * renderers. One that is not there is 1; one that is mirrored, upside down, somewhere
-     * else, another picture or half hidden is 0.47 or more. The limit lies between the two,
-     * at twice what an honest drawing was ever seen to measure.
+     * picture"): a picture that is drawn as it should be comes out at 0.11 or less with
+     * Android's renderer on the versions tested (7.0, 14 and 16), and at 0.14 or less with
+     * three desktop renderers. One that is not there is 1; one that is mirrored, upside
+     * down, somewhere else, another picture or half hidden is 0.47 or more. The limit lies
+     * between the two, at twice what an honest drawing was ever seen to measure.
      */
     const val PICTURE_TOLERANCE = 0.3f
 }

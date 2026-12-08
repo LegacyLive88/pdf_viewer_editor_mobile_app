@@ -57,6 +57,7 @@ class DocumentViewModelTest {
 
     @After
     fun tearDown() {
+        DocumentViewModel.holdMeasuring = false
         collector?.cancel()
         vm.closeDocument()
     }
@@ -136,6 +137,86 @@ class DocumentViewModelTest {
         assertEquals(612f, vm.pageSize(1)[1], 0.01f)
         assertEquals(464f, vm.pageSize(4)[1], 0.01f)
         assertTrue("the screen is told to lay pages out again", vm.state.value.layoutVersion > 0)
+    }
+
+    @Test
+    fun whatIsTappedOnAPageIsFoundThereWhetherOrNotThePageHasBeenMeasured() {
+        // The regression test for taps, highlights and signatures landing beside the spot.
+        // Until a page has been measured it is taken to be as large as the first. The ratio
+        // between the renderer's and the engine's measure of a page used to be worked out
+        // from whatever size was at hand, and kept: on a page that lies on its side it came
+        // out as 612 / 792 when the page was asked about before it had been measured.
+        DocumentViewModel.holdMeasuring = true
+        open("rotated.pdf")
+        assertEquals("the second page is still taken to be as large as the first", 612f, vm.pageSize(1)[0], 0.01f)
+        vm.markups(1) // the screen asks for a page's highlights when it draws the page
+        select(1, "Rotated", "one")
+        assertEquals("Rotated page text line one", vm.state.value.selection!!.text)
+        assertEquals("renderer and engine agree about this page", 1f, vm.overlayScale(1), 0f)
+        vm.clearSelection()
+
+        DocumentViewModel.holdMeasuring = false
+        awaitMain("the second page measured") { vm.pageSize(1)[0] == 792f }
+        assertEquals("and nothing worked out before that is kept", 1f, vm.overlayScale(1), 0f)
+        select(1, "second", "below")
+        assertEquals("second line below", vm.state.value.selection!!.text)
+        vm.highlightSelection()
+        idle()
+        val quad = inspect(file) { it.markups(1).single { m -> m.kind == MarkupKind.HIGHLIGHT }.quads[0] }
+        val words = inspect(file) { it.findText(1, "second line below", ignoreCase = false).first().quads[0] }
+        assertEquals("the highlight is on the words", words.left, quad.left, 0.5f)
+        assertEquals(words.top, quad.top, 0.5f)
+        assertEquals(1f, vm.overlayScale(1), 0f)
+    }
+
+    @Test
+    fun whereTheRendererCountsAPageInOtherUnitsTapsAndHighlightsAreConverted() {
+        // A renderer may count a page in other units than the engine (a PDF can state a
+        // "UserUnit"). What the screen draws on the page and what is tapped on it is then
+        // converted – by a ratio that only a measured size can give.
+        rasterizers.unit = 2f
+        DocumentViewModel.holdMeasuring = true
+        open("basic.pdf")
+        assertEquals(1224f, vm.pageSize(0)[0], 0.01f)
+        fun tapTwiceAsFarOut(page: Int, text: String) {
+            val p = locate(page, text)
+            vm.onTap(page, 2 * p[0], 2 * p[1])
+        }
+        fun selectTwiceAsFarOut(page: Int, from: String, to: String) {
+            vm.toggleSelectMode()
+            tapTwiceAsFarOut(page, from)
+            tapTwiceAsFarOut(page, to)
+            awaitMain("selection") { vm.state.value.selection != null }
+        }
+
+        // The first page is measured as the document opens.
+        vm.markups(0)
+        awaitMain("the engine was asked about the first page") { vm.overlayScale(0) == 2f }
+        // The second has not been measured: nothing can be said about it yet …
+        vm.markups(1)
+        selectTwiceAsFarOut(0, "Quarterly", "Report")
+        assertEquals("Quarterly Report", vm.state.value.selection!!.text)
+        vm.clearSelection()
+        assertEquals(1224f, vm.pageSize(1)[0], 0.01f)
+        assertEquals("not measured, no ratio", 1f, vm.overlayScale(1), 0f)
+
+        // … until it has been. It is as large as it was taken to be, so no page moves; but
+        // what is drawn on it is drawn in another place, and the screen has to be told.
+        val drawn = vm.state.value.markupVersion
+        val laidOut = vm.state.value.layoutVersion
+        DocumentViewModel.holdMeasuring = false
+        awaitMain("the second page measured") { vm.overlayScale(1) == 2f }
+        awaitMain("the screen is told to draw again") { vm.state.value.markupVersion > drawn }
+        assertEquals("no page has changed its size", laidOut, vm.state.value.layoutVersion)
+        selectTwiceAsFarOut(1, "second", "line")
+        assertEquals("second page has a single line", vm.state.value.selection!!.text)
+        vm.highlightSelection()
+        idle()
+        val quad = inspect(file) { it.markups(1).single { m -> m.kind == MarkupKind.HIGHLIGHT }.quads[0] }
+        val words = inspect(file) { it.findText(1, "second page has a single line", ignoreCase = false).first().quads[0] }
+        assertEquals("the highlight is on the words, in the page's own measure", words.left, quad.left, 0.5f)
+        assertEquals(words.right, quad.right, 0.5f)
+        assertEquals(words.top, quad.top, 0.5f)
     }
 
     @Test

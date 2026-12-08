@@ -132,6 +132,9 @@ class PdfPagesView @JvmOverloads constructor(
     private val pendingBase = HashMap<Int, Request>()
     private val pendingDetail = HashMap<Int, Request>()
     private var pageVersion = IntArray(0)
+
+    /** Goes up whenever pages come to lie elsewhere: a patch asked for before then is misplaced. */
+    private var layoutGeneration = 0
     private var baseBytes = 0L
     private val maxBaseBytes: Long = min(Runtime.getRuntime().maxMemory() / 5, 96L * 1024 * 1024)
 
@@ -278,13 +281,59 @@ class PdfPagesView @JvmOverloads constructor(
         reportViewport()
     }
 
-    /** Call when page sizes reported by the source have changed (they are measured lazily). */
+    /**
+     * Call when page sizes reported by the source have changed (they are measured lazily;
+     * until then a page is taken to be as large as the first).
+     *
+     * A picture that was made – or is being made – for the size a page was taken to have is
+     * not a picture of that page: stretched into the page's real shape it shows the page
+     * squeezed and cut off, while highlights and the selection, which follow the real size,
+     * lie beside the words. Such pictures are thrown away and asked for again. Pages that
+     * only moved keep theirs; sharp patches, which are remembered by where they lie, do not.
+     */
     fun onPageSizesChanged() {
         if (source == null) return
         val place = currentPlace()
+        val tops = pageTop.copyOf()
+        val heights = pageHeight.copyOf()
+        val scales = pageScale.copyOf()
         layoutPages()
+        var moved = false
+        for (i in 0 until pageCount) {
+            if (i >= heights.size || heights[i] != pageHeight[i] || scales[i] != pageScale[i]) {
+                forgetPictures(i)
+                moved = true
+            } else if (tops[i] != pageTop[i]) {
+                moved = true
+            }
+        }
+        if (moved) {
+            layoutGeneration++
+            forgetPatches()
+        }
         restorePlace(place)
         invalidate()
+        if (moved) scheduleDetail(0)
+    }
+
+    /** The page's picture, and the one on its way, are no longer of the page as it is laid out. */
+    private fun forgetPictures(page: Int) {
+        pageVersion[page]++
+        pendingBase.remove(page)?.handle?.cancel()
+        base.remove(page)?.let {
+            baseBytes -= it.bitmap.byteCount
+            it.bitmap.recycle()
+        }
+    }
+
+    /** The sharp patches, and the ones on their way, lie where their pages were. */
+    private fun forgetPatches() {
+        // Cancelling makes the source report back, which edits the map: iterate over a copy.
+        val running = ArrayList(pendingDetail.values)
+        pendingDetail.clear()
+        for (r in running) r.handle?.cancel()
+        for (t in detail.values) t.bitmap.recycle()
+        detail.clear()
     }
 
     /** Call when the pixels of a page have changed (the paragraph on it was edited). */
@@ -877,6 +926,7 @@ class PdfPagesView @JvmOverloads constructor(
             val rect = RectF(left, top, left + bw / zoom, top + bh / zoom)
             val z = zoom
             val version = pageVersion[i]
+            val generation = layoutGeneration
             val requestedFor = src
             // pixels per point at this zoom, and where the patch starts within the page, in pixels
             val scale = pageScale[i] * z
@@ -886,7 +936,9 @@ class PdfPagesView @JvmOverloads constructor(
             request.handle = src.render(i, bitmap, scale, offsetX, offsetY) { ok ->
                 request.finished = true
                 if (pendingDetail[i] === request) pendingDetail.remove(i)
-                if (!ok || source !== requestedFor || i >= pageCount || version != pageVersion[i] || z != zoom) {
+                if (!ok || source !== requestedFor || i >= pageCount || version != pageVersion[i] || z != zoom ||
+                    generation != layoutGeneration
+                ) {
                     bitmap.recycle()
                 } else {
                     detail.remove(i)?.bitmap?.recycle()

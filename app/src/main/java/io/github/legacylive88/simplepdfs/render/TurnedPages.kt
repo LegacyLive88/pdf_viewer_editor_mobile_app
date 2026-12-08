@@ -15,12 +15,13 @@ import java.io.File
  *
  * A page can say that it is to be shown turned (`/Rotate`), and its boxes need not begin at
  * the origin of its coordinates (a crop box, or a media box such as `[100 100 712 892]`). A
- * renderer has to take both into account. Android 7.0 and 7.1 do so when asked for a whole
- * page – and forget both when the caller hands them a transform, which is how this app asks
- * for the part of a page that is on the screen. Such a page then comes out not turned, cut
+ * renderer has to take both into account. Android 7.0 does so when asked for a whole page –
+ * and forgets both when the caller hands it a transform, which is how this app asks for the
+ * part of a page that is on the screen. Such a page then comes out not turned, cut
  * off, and shifted; everything the app itself draws over it (highlights, the selection) and
  * every check of an edit against the drawn page is in the right place, and so no longer on
- * the text. Android 14 does it right; the versions in between have not been run.
+ * the text. Android 14 and 16 do it right; the versions in between have not been run (7.1,
+ * which has the renderer of 7.0, among them).
  *
  * So the app does not go by the Android version. It finds out by trying, once per run
  * ([rendererForgetsFrames]): it draws a tiny page of its own that is turned and does not

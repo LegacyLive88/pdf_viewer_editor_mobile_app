@@ -100,6 +100,7 @@ class ViewerDeviceTest {
 
     @After
     fun tearDown() {
+        DocumentViewModel.holdMeasuring = false
         scenario?.close()
     }
 
@@ -724,6 +725,12 @@ class ViewerDeviceTest {
         // highlight on the page rotated by 90 degrees and check the tint lands on its text
         onActivity { pagesView(it).scrollToPage(1) }
         SystemClock.sleep(1500)
+        highlightTheLineOnTheTurnedPage("07-rotated-highlight")
+    }
+
+    /** Selects the first line of the second page of rotated.pdf by its ends and highlights it. */
+    private fun highlightTheLineOnTheTurnedPage(picture: String) {
+        val drawn = state().markupVersion
         onView(withId(R.id.toolSelect)).perform(click())
         tap(1, locate(1, "Rotated"))
         waitFor("first point") { state().selectMode == SelectMode.SECOND_POINT }
@@ -731,9 +738,9 @@ class ViewerDeviceTest {
         waitFor("selection") { state().selection != null }
         assertEquals("Rotated page text line one", state().selection!!.text)
         onView(withId(R.id.selHighlight)).perform(click())
-        waitFor("saved") { val st = state(); !st.working && st.markupVersion > 0 }
+        waitFor("saved") { val st = state(); !st.working && st.markupVersion > drawn }
         SystemClock.sleep(800)
-        screenshot("07-rotated-highlight")
+        screenshot(picture)
         // The line runs top to bottom on this page. Sample its box just beside the glyphs.
         val quad = readFile { it.markups(1).first { m -> m.kind == MarkupKind.HIGHLIGHT }.quads[0] }
         val inside = colourAt(1, floatArrayOf((quad.left + quad.right) / 2f, quad.top + 1.5f))
@@ -742,9 +749,62 @@ class ViewerDeviceTest {
         val beside = colourAt(1, floatArrayOf(quad.left - 6f, (quad.top + quad.bottom) / 2f))
         assertFalse("no tint beside the line, was ${Integer.toHexString(beside)}", isHighlightTint(beside))
         // The tint is drawn by the app, the words by the device's renderer: the words must be
-        // under the tint. (On Android 7 they were not: see TurnedPages.)
-        val words = darkPixelsIn(1, quad)
-        assertTrue("the words are under the highlight ($words dark pixels in its box)", words >= 150)
+        // under the tint. On Android 7 they were not (see TurnedPages); and on every version
+        // they were not when the page's picture had been made before the page was measured
+        // (see PdfPagesView.onPageSizesChanged). A picture may take a moment to arrive.
+        var words = 0
+        try {
+            waitFor("the words under the highlight", 20_000) {
+                words = darkPixelsIn(1, quad)
+                words >= 150
+            }
+        } catch (_: AssertionError) {
+            screenshot("$picture-without-its-words")
+            throw AssertionError("the words are under the highlight ($words dark pixels in its box)")
+        }
+    }
+
+    @Test
+    fun aPageDrawnBeforeItWasMeasuredIsDrawnAgainInItsOwnShape() {
+        // The regression test for a page shown squeezed and cut off. Until a page has been
+        // measured it is taken to be as large as the first; pages are drawn as soon as the
+        // document is open and measured in the background. Which of the two comes first for
+        // a page is a matter of which thread is quicker – here the measuring is held back, so
+        // that it is the drawing. The second page of this document lies on its side.
+        DocumentViewModel.holdMeasuring = true
+        launch("rotated.pdf")
+        onActivity { pagesView(it).scrollToPage(1) }
+        SystemClock.sleep(2500)
+        assertEquals("nothing has been measured", 0, state().layoutVersion)
+        val taken = onActivity { viewModel(it).pageSize(1).clone() }
+        assertTrue("the second page is taken to stand upright, like the first", taken[0] < taken[1])
+        screenshot("07a-before-the-page-was-measured")
+
+        DocumentViewModel.holdMeasuring = false
+        waitFor("the pages measured", 30_000) { state().layoutVersion > 0 }
+        val real = onActivity { viewModel(it).pageSize(1).clone() }
+        assertTrue("and it lies on its side (${real[0]} x ${real[1]})", real[0] > real[1])
+        assertEquals("the reader is still at the top of that page", 1, onActivity { pagesView(it).firstVisiblePage() })
+
+        // The words are where the file says they are: where a highlight on them would be drawn.
+        val line = readFile { it.findText(1, "Rotated page text line one", ignoreCase = false)[0].quads[0] }
+        var words = 0
+        try {
+            waitFor("the words in their place", 20_000) {
+                words = darkPixelsIn(1, line)
+                words >= 150
+            }
+        } catch (_: AssertionError) {
+            screenshot("07b-measured-but-not-drawn-again")
+            throw AssertionError("the page is drawn in its own shape ($words dark pixels where its first line is)")
+        }
+        note("a page drawn before it was measured: $words dark pixels where its first line is, once measured")
+        screenshot("07b-drawn-again-once-measured")
+
+        // And what is tapped on the page is taken for what is there, a highlight drawn where
+        // its words are: neither goes by anything worked out while the page was taken to be
+        // of another size (see DocumentViewModel.ratio).
+        highlightTheLineOnTheTurnedPage("07c-highlight-on-a-page-measured-late")
     }
 
     /** How many dark pixels the screen shows inside a box of a page: text, as a rule. */

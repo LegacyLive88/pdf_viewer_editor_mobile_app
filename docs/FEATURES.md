@@ -39,6 +39,17 @@ shown as one continuous vertical strip; the title bar shows the file name and "P
   disagree.
 - Page sizes are measured in the background; until then every page is assumed to be the size of
   the first. For the usual uniform document nothing moves.
+- **Nothing that was worked out for the size a page was assumed to have outlives that
+  assumption.** Pages are drawn as soon as a document is open, so a page can be drawn – or be
+  on its way – before it has been measured. When it turns out to have another size, its
+  picture is thrown away and made again, and so are the sharp patches of a zoomed-in view,
+  which are remembered by where they lie in the strip of pages (`PdfPagesView.
+  onPageSizesChanged`). Kept and stretched into the page's real shape, the picture would show
+  the page squeezed and cut off, with highlights beside the words. The same goes for the
+  ratio between the renderer's and the engine's measure of a page, which converts taps and
+  highlights where the two count a page in different units (a PDF can state a `UserUnit`):
+  it is worked out afresh each time it is needed, and only from a measured size – until
+  then it is 1 (`DocumentViewModel.ratio`).
 - Each visible page has a bitmap at screen width; when zoomed in, the visible part is rendered
   again at the exact zoom. Memory use therefore does not grow with zoom or page count.
 - **Turning the phone keeps the reader's place**: whatever was at the top of the visible area
@@ -85,6 +96,10 @@ shown as one continuous vertical strip; the title bar shows the file name and "P
   itself: a turned page not turned. Such a document cannot be selected from or edited either.
 - Android 7.1 has the renderer of 7.0 and is covered by the same measurement on the device,
   but the suite has only been run on 7.0.
+- In the moment before a page has been measured, a tap on it is taken for the right spot as
+  long as renderer and engine count the page in the same units – which they do unless the PDF
+  states a `UserUnit` and the device's renderer goes by it. No such document has been seen;
+  the tests imitate one with a renderer that counts every page twice as large.
 - **Screen readers:** the bars, buttons, dialogs and messages are labelled, but the pages
   themselves are pictures to TalkBack – the text on them is not read out. Selecting by tapping
   words needs sight.
@@ -97,6 +112,12 @@ shown as one continuous vertical strip; the title bar shows the file name and "P
 - A page looks the same whether the renderer is asked for all of it or for a part: turned
   pages in every direction, with and without a crop box, boxes that do not begin at the
   origin, sizes that are not whole points.
+- A page that is drawn before it has been measured (the two race when a document opens, and
+  a page can be of another size than the first): its picture, a picture still on its way and
+  the sharp patches are made again for its real shape; nothing is thrown away when nothing
+  turned out different; what is tapped on the page is taken for the right spot, and a
+  highlight is stored on the words it is shown on, before the page has been measured and
+  after. The same where the renderer counts a page in other units than the engine.
 
 **Tested today**
 - engine `ExtractionTest`: `basicDocumentIsSegmentedIntoItsParagraphs`,
@@ -107,14 +128,23 @@ shown as one continuous vertical strip; the title bar shows the file name and "P
 - app `DocumentViewModelTest`: `openingADocumentShowsItAndThenMakesTextToolsAvailable`,
   `pagesOfDifferentSizesAreMeasuredInTheBackground`, `aFileThatIsNotAPdfIsReportedAndForgotten`,
   `aPasswordProtectedFileIsExplained`,
-  `openingAnotherDocumentReplacesTheFirstAndClosingReturnsToTheStartScreen`
+  `openingAnotherDocumentReplacesTheFirstAndClosingReturnsToTheStartScreen`,
+  `whatIsTappedOnAPageIsFoundThereWhetherOrNotThePageHasBeenMeasured` (the measuring is held
+  back; a line on a page that lies on its side is selected by its ends before the page has
+  been measured and another after, and the highlight in the user's file is on those words),
+  `whereTheRendererCountsAPageInOtherUnitsTapsAndHighlightsAreConverted` (a renderer that
+  counts every page twice as large: taps and highlights are converted once a page has been
+  measured, and the screen is told to draw again although no page moved)
 - app `PdfPagesViewTest`: `pagesAreStackedAtFullWidthAndTheFirstOneIsVisible`,
   `visiblePagesAndTheNextOneAreRenderedAtTheWidthOfTheView`,
   `aRequestThatIsCancelledAndReplacedIsNotMistakenForItsReplacement`, `scrollingStopsAtTheEndsAndReportsThePage`,
   `newPageSizesKeepTheReaderOnTheSamePage`, `withoutADocumentNothingHappens`,
   `theCurrentPageIsTheOneThatFillsMostOfTheScreen`,
   `turningThePhoneKeepsTheTopOfThePageExactlyWhereItWas`,
-  `turningThePhoneInTheMiddleOfAPageKeepsTheSameLineAtTheTop`
+  `turningThePhoneInTheMiddleOfAPageKeepsTheSameLineAtTheTop`,
+  `aPictureMadeForTheSizeAPageWasTakenToHaveGoesWhenItsRealSizeIsKnown` (a picture that has
+  arrived and one still on its way; the other pages keep theirs; nothing goes when nothing
+  changed), `sharpPatchesAreMadeAgainWhenTheirPageComesToLieElsewhere`
 - engine `ExtractionTest.formFieldsStampsAndNotesAreReportedByKind`
 - app `DocumentViewModelTest`: `aDocumentWithFormFieldsOrStampsNamesWhatCannotBeShown`,
   `onlyWhatTheRendererLeavesOutIsMentioned`
@@ -141,7 +171,11 @@ shown as one continuous vertical strip; the title bar shows the file name and "P
   them turned or not beginning at the origin: each as a whole and, three times as large, the
   ninth of it with the most on it; and the other way round – the renderer left to itself with
   a turned page, which on Android 7 gives another picture altogether),
-  `rotatedPagesAndOtherProducersRenderWithOverlaysInPlace` (the words are under the highlight)
+  `rotatedPagesAndOtherProducersRenderWithOverlaysInPlace` (the words are under the highlight),
+  `aPageDrawnBeforeItWasMeasuredIsDrawnAgainInItsOwnShape` (the measuring is held back until
+  the page that lies on its side is on the screen, drawn upright; once measured, its first
+  line is where the file says it is, a tap on each end of the line selects that line, and
+  the words are under the highlight)
 - device: `opensADocumentAndDrawsItsPages` (checks real pixels: white paper, ink on the title),
   `aFileThatIsNotAPdfShowsAnErrorInsteadOfCrashing`,
   `aLargeDocumentOpensAndCanBeEditedOnALaterPage`,
@@ -165,18 +199,50 @@ shown as one continuous vertical strip; the title bar shows the file name and "P
 > something when run on Android 7.
 
 > **Regression note.** Up to version 1.0.1, pages that are displayed turned (`/Rotate`) and
-> pages whose boxes do not begin at the origin were drawn wrongly on Android 7.0 and 7.1: not
+> pages whose boxes do not begin at the origin were drawn wrongly on Android 7: not
 > turned, shifted and partly cut off – while highlights and the selection, which the app
 > draws, were in the right place and so not on the words. Paragraph edits on such pages were
 > refused there ("would also change other parts of page …"), so nothing was written wrongly.
-> The cause is that Android version's renderer (see Decisions); Android 8 and later were never
-> affected. It went unnoticed because the one device test that opened a turned page looked at
+> The cause is that Android version's renderer (see Decisions). Android 14 and 16 do not have
+> the fault; the versions in between have not been run, and the app does not go by the
+> version – it measures. It went unnoticed because the one device test that opened a turned
+> page looked at
 > the colour of the highlight, which the app draws, and not at the words under it. Found by
 > the on-device tests for signing: on Android 7 all 55 signatures placed on turned and cut
 > pages were refused by the check every edit passes. Guarded by the device tests
 > `everyPageIsDrawnAsThePlatformDrawsAWholePage` and
 > `rotatedPagesAndOtherProducersRenderWithOverlaysInPlace`, which only prove something about
 > the defect when run on Android 7, and by `TurnedPagesTest` and `PageFramesTest`.
+
+> **Regression note.** Up to version 1.0.1, a page of another size than the first page could
+> be shown squeezed and cut off, with highlights and the selection beside the words – on
+> every Android version. Pages are drawn as soon as a document is open and measured in the
+> background, and until a page has been measured it is taken to be as large as the first.
+> The picture made for that size – or still being made – was kept when the real size
+> arrived, and stretched to fit. Which of the two comes first for a page is a matter of
+> milliseconds; as a rule the measuring does, so it happened now and then, to the pages on
+> the first screen and the one after, in documents whose pages differ in size. Found by the
+> run of the release build of 1.1.0 on Android 14, where the device test for turned pages
+> found no words under its highlight; no test had made the measuring come second before.
+>
+> Looking for the same mistake elsewhere found it once more, and worse: the ratio between
+> the renderer's and the engine's measure of a page was worked out from whatever size was at
+> hand when the page was first asked about, and kept while the document stayed open. Asked
+> about before it had been measured, a page of another width than the first got a ratio that
+> was not 1. A tap on it was then taken for another spot – another word selected, another
+> paragraph opened – and a highlight was stored in the file on other words than the ones it
+> was shown on in this app. This needs the text engine to be ready before the page has been
+> measured – in practice a document of several hundred pages and a quick jump far into it –
+> and it has not been seen to happen outside a test. Highlights made with 1.0 or 1.0.1 on
+> such a page in such a document are worth a look in another PDF viewer.
+>
+> Guarded by `PdfPagesViewTest.aPictureMadeForTheSizeAPageWasTakenToHaveGoesWhenItsRealSizeIsKnown`
+> and `sharpPatchesAreMadeAgainWhenTheirPageComesToLieElsewhere`, by
+> `DocumentViewModelTest.whatIsTappedOnAPageIsFoundThereWhetherOrNotThePageHasBeenMeasured`,
+> and on a device by `aPageDrawnBeforeItWasMeasuredIsDrawnAgainInItsOwnShape`. The last two
+> hold the measuring back (`DocumentViewModel.holdMeasuring`, a switch for tests), so that the
+> order that went wrong is the order every time. Each of the four was run against the old
+> code and failed there.
 
 > **Regression note.** The first on-device rotation test (Android 16) found that turning the
 > phone left the end of the previous page showing above the page being read: the place was
