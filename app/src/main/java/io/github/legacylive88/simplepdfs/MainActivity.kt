@@ -6,6 +6,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -39,8 +40,10 @@ import io.github.legacylive88.simplepdfs.databinding.ActivityMainBinding
 import io.github.legacylive88.simplepdfs.databinding.DialogEditParagraphBinding
 import io.github.legacylive88.simplepdfs.databinding.DialogLicencesBinding
 import io.github.legacylive88.simplepdfs.databinding.DialogPagesBinding
+import io.github.legacylive88.simplepdfs.databinding.DialogSignatureBinding
 import io.github.legacylive88.simplepdfs.doc.PageRange
 import io.github.legacylive88.simplepdfs.pdfcore.ParagraphInfo
+import io.github.legacylive88.simplepdfs.pdfcore.StampImage
 import io.github.legacylive88.simplepdfs.view.PdfPagesView
 import kotlinx.coroutines.launch
 import java.io.File
@@ -61,9 +64,13 @@ class MainActivity : AppCompatActivity(), PdfPagesView.Listener {
     private var attachedDocument: Uri? = null
     private var editor: EditorDialog? = null
     private var pagesDialog: PagesDialog? = null
+    private var signatureDialog: SignatureDialog? = null
 
     /** Whether the question "all pages, or only some?" is on the screen. */
     internal val askingWhichPages: Boolean get() = pagesDialog != null
+
+    /** Whether "Your signature" is on the screen. */
+    internal val showingSignature: Boolean get() = signatureDialog != null
 
     /** What the reader asked for while a change was still being saved; see [onceSaved]. */
     private var whenSaved: (() -> Unit)? = null
@@ -96,6 +103,10 @@ class MainActivity : AppCompatActivity(), PdfPagesView.Listener {
         if (uri != null && after >= 0) vm.addPdfAfter(after, uri)
     }
 
+    private val pickSignature = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) vm.choosePicture(uri)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
@@ -111,6 +122,7 @@ class MainActivity : AppCompatActivity(), PdfPagesView.Listener {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 launch { vm.state.collect { render(it) } }
                 launch { vm.events.collect { handle(it) } }
+                launch { vm.signatureDraft.collect { showSignature(it) } }
             }
         }
 
@@ -158,6 +170,8 @@ class MainActivity : AppCompatActivity(), PdfPagesView.Listener {
     override fun onDestroy() {
         editor?.dismiss()
         pagesDialog?.dismiss()
+        // only the window goes; what it showed stays with the view model and comes back with the next screen
+        signatureDialog?.close()
         b.pages.release()
         super.onDestroy()
     }
@@ -211,6 +225,7 @@ class MainActivity : AppCompatActivity(), PdfPagesView.Listener {
 
         // Feature 5: select
         b.toolSelect.setOnClickListener { vm.toggleSelectMode() }
+        b.toolSign.setOnClickListener { vm.toggleSignMode() }
         b.toolUndo.setOnClickListener { vm.undo() }
         // Feature 1: save copy
         b.toolSaveCopy.setOnClickListener { onceSaved { askWhichPages(forShare = false) } }
@@ -225,6 +240,13 @@ class MainActivity : AppCompatActivity(), PdfPagesView.Listener {
         b.selRemoveHighlight.setOnClickListener { vm.removeHighlightFromSelection() }
         b.selDone.setOnClickListener { vm.clearSelection() }
 
+        // Sign. A size is changed once the signature that is being placed right now is there.
+        b.signSmaller.setOnClickListener { onceSaved { vm.resizeSignature(larger = false) } }
+        b.signLarger.setOnClickListener { onceSaved { vm.resizeSignature(larger = true) } }
+        b.signUndo.setOnClickListener { vm.undo() }
+        b.signPicture.setOnClickListener { vm.editSignature() }
+        b.signDone.setOnClickListener { vm.stopSigning() }
+
         b.bannerSaveAs.setOnClickListener { askWhereToSave(adopt = true, pages = null) }
     }
 
@@ -233,6 +255,7 @@ class MainActivity : AppCompatActivity(), PdfPagesView.Listener {
             val s = vm.state.value
             when {
                 s.selectMode != SelectMode.OFF || s.selection != null -> vm.clearSelection()
+                s.signMode -> vm.stopSigning()
                 !s.toolsVisible -> vm.setToolsVisible(true)
             }
         }
@@ -305,7 +328,10 @@ class MainActivity : AppCompatActivity(), PdfPagesView.Listener {
     // Page view callbacks
     // ---------------------------------------------------------------------------------------------
 
-    override fun onTap(pageIndex: Int, x: Float, y: Float) = vm.onTap(pageIndex, x, y)
+    override fun onTap(pageIndex: Int, x: Float, y: Float) {
+        // A tap that comes while the signature before it is still being saved is not lost.
+        if (vm.state.value.signMode) onceSaved { vm.onTap(pageIndex, x, y) } else vm.onTap(pageIndex, x, y)
+    }
 
     override fun onDoubleTap(pageIndex: Int, x: Float, y: Float) = vm.onDoubleTap(pageIndex, x, y)
 
@@ -380,25 +406,32 @@ class MainActivity : AppCompatActivity(), PdfPagesView.Listener {
         b.navigationScrim.isVisible = ready
 
         // Selection: instructions while picking, actions once something is selected.
+        // Sign: instructions and its own tools for as long as it is switched on.
         val selecting = s.selectMode != SelectMode.OFF
-        b.hint.isVisible = selecting
+        val signing = s.signMode
+        b.hint.isVisible = selecting || signing
         if (selecting) {
             b.hint.setText(if (s.selectMode == SelectMode.FIRST_POINT) R.string.hint_select_first else R.string.hint_select_second)
+        } else if (signing) {
+            b.hint.text = getString(R.string.hint_sign, s.signSize + 1, DocumentViewModel.SIGNATURE_SIZES.size)
         }
         b.selectionBar.isVisible = s.selection != null
-        b.toolBar.isVisible = s.selection == null
+        b.signBar.isVisible = signing && s.selection == null
+        b.toolBar.isVisible = s.selection == null && !signing
         markActive(b.toolSelect, selecting)
-        b.pages.immediateTaps = selecting
+        b.pages.immediateTaps = selecting || signing
+        b.pages.secondTapIgnored = signing
         b.pages.setSelectionAnchor(s.anchorPage, s.anchorQuads)
         val sel = s.selection
         if (sel != null) b.pages.setSelection(sel.pageIndex, sel.quads) else b.pages.setSelection(-1, emptyList())
-        // A selection must stay reachable even if the tools were hidden.
-        if (ready && !s.toolsVisible && (selecting || sel != null)) vm.setToolsVisible(true)
+        // A selection, and the way out of Sign, must stay reachable even if the tools were hidden.
+        if (ready && !s.toolsVisible && (selecting || sel != null || signing)) vm.setToolsVisible(true)
 
         val canUndo = s.canUndo && !s.working
-        b.toolUndo.isEnabled = canUndo
-        b.toolUndo.alpha = if (canUndo) 1f else DISABLED_ALPHA
-        backCallback.isEnabled = ready && (selecting || sel != null || !s.toolsVisible)
+        for (undo in listOf(b.toolUndo, b.signUndo)) enable(undo, canUndo)
+        enable(b.signSmaller, s.signSize > 0)
+        enable(b.signLarger, s.signSize < DocumentViewModel.SIGNATURE_SIZES.size - 1)
+        backCallback.isEnabled = ready && (selecting || sel != null || signing || !s.toolsVisible)
 
         b.root.post { updatePageInsets() }
 
@@ -411,6 +444,12 @@ class MainActivity : AppCompatActivity(), PdfPagesView.Listener {
                 action()
             }
         }
+    }
+
+    /** A tool that cannot be used right now is shown faded. */
+    private fun enable(button: View, enabled: Boolean) {
+        button.isEnabled = enabled
+        button.alpha = if (enabled) 1f else DISABLED_ALPHA
     }
 
     /** Shows a tool as switched on (the Select button while a selection is being made). */
@@ -470,7 +509,16 @@ class MainActivity : AppCompatActivity(), PdfPagesView.Listener {
     }
 
     private fun snack(text: String, long: Boolean, undoable: Boolean = false) {
-        val bar = Snackbar.make(b.root, text, if (long || undoable) LONG_MESSAGE_MS else Snackbar.LENGTH_SHORT)
+        val time = when {
+            // a warning of several sentences takes longer to read than it would otherwise stay
+            text.length > LONG_TEXT -> VERY_LONG_MESSAGE_MS
+            long || undoable -> LONG_MESSAGE_MS
+            else -> Snackbar.LENGTH_SHORT
+        }
+        val bar = Snackbar.make(b.root, text, time)
+        // Messages are whole sentences, and the last one may be the one that matters: none is
+        // cut off after two lines, which is what a message bar does when left to itself.
+        bar.setTextMaxLines(MESSAGE_LINES)
         if (undoable) bar.setAction(R.string.action_undo_short) { vm.undo() }
         if (b.bottomArea.isVisible) bar.anchorView = b.bottomArea
         bar.show()
@@ -693,6 +741,104 @@ class MainActivity : AppCompatActivity(), PdfPagesView.Listener {
         }
     }
 
+    // ---------------------------------------------------------------------------------------------
+    // "Your signature"
+    // ---------------------------------------------------------------------------------------------
+
+    /** The dialog follows what the view model says it shows; null closes it. */
+    private fun showSignature(draft: SignatureDraft?) {
+        if (draft == null) {
+            signatureDialog?.close()
+            return
+        }
+        val dialog = signatureDialog ?: SignatureDialog().also {
+            signatureDialog = it
+            it.show()
+        }
+        dialog.bind(draft)
+    }
+
+    private inner class SignatureDialog {
+        private val views = DialogSignatureBinding.inflate(layoutInflater)
+        private val dialog: AlertDialog
+        private var shown: StampImage? = null
+        private var bitmap: Bitmap? = null
+
+        /** The switch is being set to what is the case, not flipped by the reader. */
+        private var binding = false
+
+        /** The dialog goes because the view model said so, not because the reader gave up. */
+        private var closing = false
+
+        init {
+            views.signatureChoose.setOnClickListener { choose() }
+            views.signatureRemove.setOnClickListener { vm.removeSignature() }
+            views.signatureRemovePaper.setOnCheckedChangeListener { _, checked -> if (!binding) vm.setRemovePaper(checked) }
+            dialog = MaterialAlertDialogBuilder(this@MainActivity)
+                .setTitle(R.string.dialog_signature_title)
+                .setView(views.root)
+                // set below so that the dialog stays until the signature has been kept
+                .setPositiveButton(R.string.action_use_signature, null)
+                .setNegativeButton(R.string.action_cancel, null)
+                .create()
+            dialog.setOnDismissListener {
+                if (signatureDialog === this) signatureDialog = null
+                views.signaturePreview.setImageDrawable(null)
+                bitmap?.recycle()
+                bitmap = null
+                if (!closing) vm.cancelSignature()
+            }
+        }
+
+        fun show() {
+            dialog.show()
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener { vm.useSignature() }
+        }
+
+        /** The system's file screen, for pictures. */
+        private fun choose() {
+            try {
+                pickSignature.launch(arrayOf("image/*"))
+            } catch (_: ActivityNotFoundException) {
+                // said in the dialog: a message on the screen behind it would hardly be seen
+                views.signatureError.setText(R.string.msg_no_app_for_action)
+                views.signatureError.isVisible = true
+            }
+        }
+
+        fun bind(draft: SignatureDraft) {
+            val image = draft.image
+            if (image !== shown) {
+                shown = image
+                val old = bitmap
+                bitmap = image?.let { Bitmap.createBitmap(it.pixels, it.width, it.height, Bitmap.Config.ARGB_8888) }
+                views.signaturePreview.setImageBitmap(bitmap)
+                old?.recycle()
+            }
+            views.signaturePreview.isVisible = image != null
+            views.signaturePreview.alpha = if (draft.busy) DISABLED_ALPHA else 1f
+            views.signatureNone.isVisible = image == null && !draft.busy
+            views.signatureProgress.isVisible = draft.busy
+            views.signatureError.isVisible = draft.error != 0
+            if (draft.error != 0) views.signatureError.setText(draft.error)
+            binding = true
+            views.signatureRemovePaper.isVisible = draft.canRemovePaper
+            views.signatureRemovePaper.isChecked = draft.removePaper
+            views.signatureRemovePaper.isEnabled = !draft.busy
+            binding = false
+            views.signatureChoose.isEnabled = !draft.busy
+            views.signatureRemove.isVisible = draft.kept
+            views.signatureRemove.isEnabled = !draft.busy
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.isEnabled = image != null && !draft.busy
+        }
+
+        /** Takes the dialog off the screen without telling the view model that the reader gave up. */
+        fun close() {
+            closing = true
+            if (dialog.isShowing) dialog.dismiss()
+        }
+    }
+
     private companion object {
         const val KEY_URI = "document_uri"
         const val KEY_SAVE_ADOPTS = "save_as_adopts"
@@ -701,6 +847,13 @@ class MainActivity : AppCompatActivity(), PdfPagesView.Listener {
 
         /** Long messages are a sentence or two; the stock "long" (2.75 s) is too short to read them. */
         const val LONG_MESSAGE_MS = 6000
+        const val VERY_LONG_MESSAGE_MS = 10000
+
+        /** Characters from which a message counts as one that takes a while to read. */
+        const val LONG_TEXT = 120
+
+        /** Lines a message may take: enough for the longest of them on a narrow phone in large print. */
+        const val MESSAGE_LINES = 8
 
         /** How a tool that cannot be used right now is shown. */
         const val DISABLED_ALPHA = 0.38f

@@ -37,6 +37,11 @@ PdfTestBase.publish) that states what must be true:
     layers             name of every layer -> whether it is shown when the document is opened
     attachments        names of the files attached to the document, sorted
     tagged             whether the document has a structure for screen readers
+    pictures           pictures put on pages since the original, in the order they were placed
+                       and with nothing else done in between:
+                       {"page", "box": [left, top, right, bottom] in display space, "file"};
+                       the file holds width and height (two 32-bit numbers) and then red,
+                       green, blue and opacity of every pixel, row by row from the top
 
 Checks per artifact:
   * qpdf opens it without recovery and reports no structural problems
@@ -51,6 +56,22 @@ Checks per artifact:
   * pages that moved, or were copied from another file, look and read exactly like the page
     they came from (PDFium), and page labels, page sizes and bookmarks are what the test
     expects according to both PDFium and MuPDF
+  * a picture that was put on a page: the file is cut back to what it was just before the
+    picture was placed and to what it was just after (every edit is one addition to the file,
+    so all its earlier states are in it). Inside the picture's box the later page must look
+    like the earlier one with the picture laid over it - upright, fully opaque where the
+    picture is, not cut off - and everywhere else exactly like the earlier one. This is asked
+    of PDFium, MuPDF and Poppler, each compared with its own drawing of the earlier state, so
+    it also holds on pages that are turned, cropped, or whose content left a coordinate
+    system, a clipping area, transparency or a hidden layer in force, and for a picture placed
+    on top of another. It is what the app's own check of a signature does with the renderer
+    of the phone, down to the size the part of the page is drawn in and the way the drawings
+    are compared (see check_picture and shows_picture), so that what is measured here says
+    something about that check. One thing the app does besides is left out on purpose: it
+    also looks where a renderer would draw the picture that fits a page into whole points,
+    as Android's does in some versions. Here a picture is looked for where the file says
+    and nowhere else - also on pages like A4, whose size is not whole points - so the
+    engine's coordinates are held to the page's true size by three renderers
   * words that must be gone are looked for in the bytes of the file, in every stream found by
     scanning those bytes (so also in what an earlier revision held and nothing refers to any
     more), in every object qpdf and MuPDF list, and in the text PDFium, MuPDF and Poppler
@@ -58,18 +79,25 @@ Checks per artifact:
 
 Usage:
     ./gradlew :pdfcore:testDebugUnitTest
-    python3 tools/cross_validate.py [artifact-dir] [--render out-dir]
+    python3 tools/cross_validate.py [artifact-dir] [--render out-dir] [--pictures]
+
+    --render out-dir   also writes a PNG of every page, for looking at
+    --pictures         prints, for every placed picture and renderer, how far the drawing was
+                       from what was expected (the figures behind the summary line)
 
 Requirements (dev machine only): pip install pypdfium2 pymupdf pikepdf numpy ; poppler-utils
 """
 import base64
 import ctypes
 import json
+import math
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
+import tempfile
 import warnings
 import zlib
 
@@ -82,6 +110,9 @@ if "--render" in args:
     render_dir = os.path.abspath(args[i + 1])
     del args[i:i + 2]
     os.makedirs(render_dir, exist_ok=True)
+report_pictures = "--pictures" in args
+if report_pictures:
+    args.remove("--pictures")
 ROOT = os.path.abspath(args[0] if args else os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "..", "pdfcore", "build", "test-artifacts"))
 
@@ -96,9 +127,24 @@ except ImportError:  # older installs
     import fitz as pymupdf  # noqa: E402
 
 PDFTOTEXT = shutil.which("pdftotext")
+PDFTOPPM = shutil.which("pdftoppm")
 SCALE = 2.0
 failures = []
 checked = 0
+# How far the drawing of a placed picture was from what was expected, per renderer: the
+# largest value seen where the picture was placed, as a share of what the picture adds to the
+# page (see shows_picture), and how many pictures had to be looked for a pixel around.
+picture_error = {}
+pictures_looked_for = {}
+pictures_checked = 0
+
+# How a placed picture is looked at. The same figures as in the app's check of a signature
+# (PlatformRasterizer and RenderComparison there): keep the two in step.
+PICTURE_SIDE = 800.0   # pixels along the longer side of the part of the page that is drawn ...
+PICTURE_FINEST = 8.0   # ... but no more than this many pixels to a point
+PICTURE_MARGIN = 4.0   # points drawn around the picture
+PICTURE_WINDOW = 16    # side of the squares whose sums are compared, in pixels
+PICTURE_LIMIT = 0.3    # further off than this, a picture does not count as shown
 
 
 def norm(s):
@@ -169,6 +215,264 @@ def render(doc, i, annots):
     if arr.shape[2] >= 3:
         arr = arr[:, :, [2, 1, 0]]
     return arr
+
+
+def render_mupdf(mu_doc, i):
+    pix = mu_doc[i].get_pixmap(matrix=pymupdf.Matrix(SCALE, SCALE), alpha=False, annots=False)
+    return np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)[:, :, :3].copy()
+
+
+def render_poppler(path, i):
+    with tempfile.TemporaryDirectory() as tmp:
+        out = os.path.join(tmp, "page")
+        # without annotations, like the other two: they lie on top of what the page itself shows
+        subprocess.run([PDFTOPPM, "-r", str(72 * SCALE), "-f", str(i + 1), "-l", str(i + 1), "-cropbox", "-singlefile",
+                        "-hide-annotations", "-png", path, out], check=True, capture_output=True)
+        pix = pymupdf.Pixmap(out + ".png")
+        a = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
+        return a[:, :, :3].copy() if pix.n >= 3 else np.repeat(a[:, :, :1], 3, axis=2)
+
+
+def load_picture(path):
+    data = open(path, "rb").read()
+    w, h = struct.unpack(">II", data[:8])
+    return np.frombuffer(data, dtype=np.uint8, count=w * h * 4, offset=8).reshape(h, w, 4).astype(np.float64)
+
+
+def lay_over(base, picture, box):
+    """
+    The drawing `base` of a page (rows x columns x 3) with `picture` laid into `box` (left,
+    top, right, bottom in pixels, fractions allowed): what a renderer should produce. Every
+    pixel of the result takes the average of the part of the picture that falls on it, the
+    way a careful renderer scales a picture down, and is mixed with what was there according
+    to the picture's opacity.
+    """
+    out = base.astype(np.float64).copy()
+    rows, columns = base.shape[:2]
+    h, w = picture.shape[:2]
+    left, top, right, bottom = box
+    j0, j1 = max(int(np.floor(left)), 0), min(int(np.ceil(right)), columns)
+    i0, i1 = max(int(np.floor(top)), 0), min(int(np.ceil(bottom)), rows)
+    if j1 <= j0 or i1 <= i0:
+        return out
+    opacity = picture[:, :, 3:4] / 255.0
+    # colour weighted by opacity, and opacity: these can be averaged; plain colour cannot
+    weighted = np.concatenate([picture[:, :, :3] * opacity, opacity], axis=2)
+
+    def average(a, edges, axis):
+        n = a.shape[axis]
+        first = np.zeros_like(np.take(a, [0], axis=axis))
+        running = np.concatenate([first, np.cumsum(a, axis=axis)], axis=axis)
+        e = np.clip(edges, 0, n)
+        lo = np.minimum(np.floor(e).astype(int), n - 1)
+        shape = [1] * a.ndim
+        shape[axis] = -1
+        at = np.take(running, lo, axis=axis) + (e - lo).reshape(shape) * (
+            np.take(running, lo + 1, axis=axis) - np.take(running, lo, axis=axis))
+        return np.diff(at, axis=axis) / np.diff(edges).reshape(shape)
+
+    across = (np.arange(j0, j1 + 1) - left) / (right - left) * w
+    down = (np.arange(i0, i1 + 1) - top) / (bottom - top) * h
+    scaled = average(average(weighted, across, 1), down, 0)
+    cover = scaled[:, :, 3:4]
+    out[i0:i1, j0:j1, :] = scaled[:, :, :3] + (1 - cover) * out[i0:i1, j0:j1, :]
+    return out
+
+
+def window_sums(a, w=PICTURE_WINDOW):
+    """The sums of `a` (rows x columns x channels) over every w x w square that reaches into it."""
+    p = np.pad(a, ((w, w), (w, w), (0, 0)))
+    c = np.cumsum(np.cumsum(p, axis=0), axis=1)
+    c = np.pad(c, ((1, 0), (1, 0), (0, 0)))
+    return c[w:, w:] - c[:-w, w:] - c[w:, :-w] + c[:-w, :-w]
+
+
+def picture_off(before, after, expected, box):
+    """
+    How far `after` is from showing, inside `box` (pixels), what `expected` shows there, as a
+    share of what the picture adds to the page: 0 when the drawing is exactly what was
+    expected, 1 when the picture is not there at all, more when it is somewhere else or turned.
+
+    Renderers differ in how they scale a picture, and they put it on whole pixels, which moves
+    it by up to a pixel. So single pixels are not compared, and neither are the cells of a
+    grid: a long thin line that lies on the border between two cells is in one of them for one
+    renderer and in the other for the next. What is compared are the sums over every square
+    of PICTURE_WINDOW pixels, wherever it lies.
+    """
+    rows, columns = before.shape[:2]
+    left, top, right, bottom = box
+    j0, j1 = max(int(np.floor(left)) - 2, 0), min(int(np.ceil(right)) + 2, columns)
+    i0, i1 = max(int(np.floor(top)) - 2, 0), min(int(np.ceil(bottom)) + 2, rows)
+    if j1 <= j0 or i1 <= i0:
+        return 1.0
+    wanted = expected[i0:i1, j0:j1] - before[i0:i1, j0:j1]
+    wrong = after[i0:i1, j0:j1] - expected[i0:i1, j0:j1]
+    signal = np.abs(window_sums(wanted)).sum()
+    # a picture that adds next to nothing (all but transparent) cannot be told from none
+    floor = float(wanted.size) * PICTURE_WINDOW * PICTURE_WINDOW
+    return float(np.abs(window_sums(wrong)).sum() / max(signal, floor))
+
+
+def shows_picture(before, after, expected_at, box):
+    """
+    Whether `after` shows the picture in `box`: (how far off it is where it was placed, the
+    least found for it within a pixel of there). `expected_at(dx, dy)` is the drawing that is
+    expected with the picture moved by that many pixels.
+
+    A pixel around is only looked at when the picture is too far off where it was placed. A
+    thin stroke beside a printed line in one place is on that line a pixel further down, where
+    it adds nothing to the page; a picture that is a pixel off is where it was placed.
+    """
+    placed = picture_off(before, after, expected_at(0.0, 0.0), box)
+    least = placed
+    if placed > PICTURE_LIMIT:
+        for dy in (-1.0, -0.5, 0.0, 0.5, 1.0):
+            for dx in (-1.0, -0.5, 0.0, 0.5, 1.0):
+                if dx or dy:
+                    moved = [box[0] + dx, box[1] + dy, box[2] + dx, box[3] + dy]
+                    least = min(least, picture_off(before, after, expected_at(dx, dy), moved))
+    return placed, least
+
+
+class Part:
+    """A part of a page as one renderer draws it: its pixels, and where the page's points fall in them."""
+
+    def __init__(self, pixels, sx, sy, ox, oy):
+        self.pixels, self.sx, self.sy, self.ox, self.oy = pixels.astype(np.float64), sx, sy, ox, oy
+
+    def box(self, b):
+        return [b[0] * self.sx - self.ox, b[1] * self.sy - self.oy, b[2] * self.sx - self.ox, b[3] * self.sy - self.oy]
+
+
+def part_pixels(area, s, width, height):
+    """The whole pixels that `area` (points, as displayed) covers on a page drawn at `s` pixels to a point."""
+    return (max(int(math.floor(area[0] * s)), 0), max(int(math.floor(area[1] * s)), 0),
+            min(int(math.ceil(area[2] * s)), int(math.ceil(width * s))), min(int(math.ceil(area[3] * s)), int(math.ceil(height * s))))
+
+
+def part_pdfium(doc, i, area, s):
+    page = doc[i]
+    width, height = page.get_width(), page.get_height()
+    # PDFium is given the size of the whole page in pixels, and what to leave off on each side
+    full_width, full_height = math.ceil(width * s), math.ceil(height * s)
+    x0, y0, x1, y1 = part_pixels(area, s, width, height)
+    crop = ((x0 - 0.25) / s, (full_height - y1 - 0.25) / s, (full_width - x1 - 0.25) / s, (y0 - 0.25) / s)
+    arr = page.render(scale=s, crop=crop, may_draw_forms=False, draw_annots=False).to_numpy().copy()
+    page.close()
+    if arr.shape[0] != y1 - y0 or arr.shape[1] != x1 - x0:
+        raise ValueError("PDFium drew %s for %s" % (arr.shape, (x0, y0, x1, y1)))
+    return Part(arr[:, :, [2, 1, 0]], full_width / width, full_height / height, x0, y0)
+
+
+def part_mupdf(mu_doc, i, area, s):
+    page = mu_doc[i]
+    x0, y0, x1, y1 = part_pixels(area, s, page.rect.width, page.rect.height)
+    clip = pymupdf.Rect((x0 + 0.01) / s, (y0 + 0.01) / s, (x1 - 0.01) / s, (y1 - 0.01) / s)
+    pix = page.get_pixmap(matrix=pymupdf.Matrix(s, s), clip=clip, alpha=False, annots=False)
+    arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)[:, :, :3].copy()
+    return Part(arr, s, s, pix.x, pix.y)
+
+
+def part_poppler(path, i, area, s, width, height):
+    x0, y0, x1, y1 = part_pixels(area, s, width, height)
+    with tempfile.TemporaryDirectory() as tmp:
+        out = os.path.join(tmp, "part")
+        subprocess.run([PDFTOPPM, "-r", repr(72 * s), "-f", str(i + 1), "-l", str(i + 1), "-cropbox", "-singlefile",
+                        "-x", str(x0), "-y", str(y0), "-W", str(x1 - x0), "-H", str(y1 - y0),
+                        "-hide-annotations", "-png", path, out], check=True, capture_output=True)
+        pix = pymupdf.Pixmap(out + ".png")
+        a = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
+        arr = a[:, :, :3].copy() if pix.n >= 3 else np.repeat(a[:, :, :1], 3, axis=2)
+    return Part(arr, s, s, x0, y0)
+
+
+def additions(data, start):
+    """
+    Where every addition to a file ends. A file this app has edited is the document as it was
+    (`start` bytes) and then one addition for every edit, each closed by an end-of-file mark;
+    cut off after any of them, the file is the document as it was after that edit.
+    """
+    ends = []
+    at = start
+    while True:
+        mark = data.find(b"%%EOF", at)
+        if mark < 0:
+            return ends
+        at = mark + 5
+        while data[at:at + 1] in (b"\r", b"\n"):
+            at += 1
+        ends.append(at)
+
+
+def check_picture(name, item, picture, earlier_path, later_path):
+    """
+    One placed picture: `later_path` is the file with it, `earlier_path` the file as it was just
+    before. The part of the page with the picture must show the picture laid over what was
+    there, and the rest of the page must be what it was. That is asked of every renderer,
+    compared with its own drawing of the earlier file - what the app asks of the phone's
+    renderer before it keeps a signature.
+    """
+    global pictures_checked
+    i, b = int(item["page"]), item["box"]
+    docs = [pdfium.PdfDocument(earlier_path), pdfium.PdfDocument(later_path)]
+    mus = [pymupdf.open(earlier_path), pymupdf.open(later_path)]
+    try:
+        page = docs[0][i]
+        page_width, page_height = page.get_width(), page.get_height()
+        page.close()
+        area = [b[0] - PICTURE_MARGIN, b[1] - PICTURE_MARGIN, b[2] + PICTURE_MARGIN, b[3] + PICTURE_MARGIN]
+        zoom = min(PICTURE_FINEST, PICTURE_SIDE / max(area[2] - area[0], area[3] - area[1]))
+        parts = [("PDFium", part_pdfium(docs[0], i, area, zoom), part_pdfium(docs[1], i, area, zoom)),
+                 ("MuPDF", part_mupdf(mus[0], i, area, zoom), part_mupdf(mus[1], i, area, zoom))]
+        if PDFTOPPM:
+            parts.append(("Poppler", part_poppler(earlier_path, i, area, zoom, page_width, page_height),
+                          part_poppler(later_path, i, area, zoom, page_width, page_height)))
+        for engine, before, after in parts:
+            if before.pixels.shape != after.pixels.shape:
+                fail(name, "page %d changed size according to %s" % (i, engine))
+                continue
+            box = before.box(b)
+
+            def expected_at(dx, dy, before=before, box=box):
+                return lay_over(before.pixels, picture, [box[0] + dx, box[1] + dy, box[2] + dx, box[3] + dy])
+
+            where_placed, off = shows_picture(before.pixels, after.pixels, expected_at, box)
+            picture_error[engine] = max(picture_error.get(engine, 0.0), where_placed)
+            if off < where_placed:
+                pictures_looked_for[engine] = pictures_looked_for.get(engine, 0) + 1
+            if report_pictures:
+                print("  %-8s %5.1f%%%s  %s page %d, %.0f x %.0f pt drawn at %.1f px/pt" % (
+                    engine, where_placed * 100, "" if off == where_placed else " (%.1f%% a pixel beside)" % (off * 100),
+                    name, i, b[2] - b[0], b[3] - b[1], zoom))
+            if off > PICTURE_LIMIT:
+                fail(name, "page %d: %s does not show the picture placed at (%.0f, %.0f)-(%.0f, %.0f) pt as it should "
+                           "(off by %.0f%% of what the picture adds)" % (i, engine, b[0], b[1], b[2], b[3], off * 100))
+        pictures_checked += 1
+        # and outside the picture the page is what it was, for these renderers too
+        drawings = [("PDFium", render(docs[0], i, False)[:, :, :3], render(docs[1], i, False)[:, :, :3]),
+                    ("MuPDF", render_mupdf(mus[0], i), render_mupdf(mus[1], i))]
+        if PDFTOPPM:
+            drawings.append(("Poppler", render_poppler(earlier_path, i), render_poppler(later_path, i)))
+        for engine, before, after in drawings:
+            if before.shape != after.shape:
+                fail(name, "page %d changed size according to %s" % (i, engine))
+                continue
+            different = np.abs(before.astype(np.int32) - after.astype(np.int32)).max(axis=2) > 40
+            margin = 6 * SCALE
+            different[max(int(b[1] * SCALE - margin), 0):int(b[3] * SCALE + margin) + 1,
+                      max(int(b[0] * SCALE - margin), 0):int(b[2] * SCALE + margin) + 1] = False
+            count = int(different.sum())
+            if count > max(24, different.size // 4000):
+                ys, xs = np.nonzero(different)
+                fail(name, "page %d: according to %s, %d pixels differ outside the picture placed at (%.0f, %.0f)-(%.0f, %.0f) pt, "
+                           "around (%.0f..%.0f, %.0f..%.0f) pt" % (
+                               i, engine, count, b[0], b[1], b[2], b[3],
+                               xs.min() / SCALE, xs.max() / SCALE, ys.min() / SCALE, ys.max() / SCALE))
+    finally:
+        for d in docs:
+            d.close()
+        for m in mus:
+            m.close()
 
 
 def unpacked_streams(data):
@@ -394,6 +698,33 @@ def check(json_path):
                 fail(name, "page %d: %d pixels differ from the original outside the edited area, around (%.0f..%.0f, %.0f..%.0f) pt" % (
                     i, count, xs.min() / SCALE, xs.max() / SCALE, ys.min() / SCALE, ys.max() / SCALE))
         before_doc.close()
+
+    # --- pictures that were put on pages --------------------------------------------------------
+    pictures = spec.get("pictures", [])
+    if pictures and "original" not in spec:
+        fail(name, "pictures given without the document as it was")
+    elif pictures:
+        # Every picture is looked at the way the app looks at one: the file as it was just
+        # before the picture was placed against the file just after. Both are in the artifact,
+        # which is the document as it was and then one addition for every edit.
+        ends = additions(data, len(original))
+        if not data.startswith(original) or len(ends) != len(pictures) or ends[-1] != len(data):
+            fail(name, "%d pictures, but the file is the original and %d additions: every picture must be one addition, "
+                       "and nothing else may have been done" % (len(pictures), len(ends)))
+        else:
+            loaded = {}
+            with tempfile.TemporaryDirectory() as states:
+                earlier = os.path.join(folder, spec["original"])
+                for n, item in enumerate(pictures):
+                    later = path
+                    if n < len(pictures) - 1:
+                        later = os.path.join(states, "%d.pdf" % n)
+                        with open(later, "wb") as f:
+                            f.write(data[:ends[n]])
+                    if item["file"] not in loaded:
+                        loaded[item["file"]] = load_picture(os.path.join(folder, item["file"]))
+                    check_picture(name, item, loaded[item["file"]], earlier, later)
+                    earlier = later
 
     # --- pages that moved, and pages that came from another file ------------------------------
     def same_page(what, ours, theirs_doc, theirs):
@@ -628,6 +959,54 @@ def check_probe():
     return True
 
 
+def check_turned_probe():
+    """
+    The one-page PDF the app renders to find out whether a device's renderer forgets how a
+    page is turned, and where it begins, once it is handed a transform (app: TurnedPages).
+    Written by TurnedPagesTest. The page is 40 x 20 points beginning at (10, 10) and shown
+    turned by a quarter, with a black square that belongs in the top left corner. The app
+    takes a renderer that draws it there for one that needs no telling - so that is where
+    every renderer here must draw it, and nowhere else.
+    """
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "app", "build", "probe", "turned-page-probe.pdf")
+    if not os.path.exists(path):
+        return False
+    name = "turned-page-probe.pdf"
+    try:
+        with pikepdf.open(path, attempt_recovery=False) as pdf:
+            problems = pdf.check_pdf_syntax()
+            if problems:
+                fail(name, "qpdf reports: %s" % problems)
+    except Exception as e:  # noqa: BLE001
+        fail(name, "qpdf cannot open it without recovery: %r" % e)
+        return True
+
+    def judge(renderer, a):
+        a = a.astype(int)
+        if a.shape[:2] != (40, 20):
+            fail(name, "%s draws the page %d x %d, expected 20 x 40" % (renderer, a.shape[1], a.shape[0]))
+            return
+        dark = a[:, :, :3].sum(axis=2) < 384
+        if not dark[1:9, 1:9].all():
+            fail(name, "%s does not draw the square in the top left corner" % renderer)
+        elsewhere = dark.copy()
+        elsewhere[0:11, 0:11] = False
+        if elsewhere.any():
+            fail(name, "%s draws something outside the top left corner" % renderer)
+
+    judge("PDFium", np.asarray(pdfium.PdfDocument(path)[0].render(scale=1).to_pil().convert("RGB")))
+    pix = pymupdf.open(path)[0].get_pixmap()
+    judge("MuPDF", np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n))
+    if PDFTOPPM:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = os.path.join(tmp, "probe")
+            subprocess.run([PDFTOPPM, "-r", "72", "-cropbox", "-singlefile", "-png", path, out], check=True, capture_output=True)
+            pix = pymupdf.Pixmap(out + ".png")
+            a = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
+            judge("Poppler", a if pix.n >= 3 else np.repeat(a[:, :, :1], 3, axis=2))
+    return True
+
+
 def main():
     specs = []
     for dirpath, _, files in os.walk(ROOT):
@@ -643,10 +1022,21 @@ def main():
         except Exception as e:  # noqa: BLE001
             fail(os.path.relpath(s, ROOT), "validator crashed: %r" % e)
     print("Cross-validated %d files with qpdf, PDFium, MuPDF%s." % (checked, " and Poppler" if PDFTOTEXT else ""))
+    if pictures_checked:
+        print("%d placed pictures looked at as the app looks at a signature (refused above %.0f%%); furthest off where placed: %s; "
+              "looked for a pixel around: %s." % (
+                  pictures_checked, PICTURE_LIMIT * 100,
+                  ", ".join("%s %.1f%%" % (k, v * 100) for k, v in sorted(picture_error.items())),
+                  ", ".join("%s %d" % (k, pictures_looked_for.get(k, 0)) for k in sorted(picture_error))))
     if check_probe():
         print("The renderer self-test document behaves as designed in qpdf, PDFium and MuPDF.")
     else:
         print("(annotation-probe.pdf not found - run the app unit tests to check it too)")
+    if check_turned_probe():
+        print("The turned-page self-test document is drawn turned, from where it begins, by PDFium, MuPDF%s." % (
+            " and Poppler" if PDFTOPPM else ""))
+    else:
+        print("(turned-page-probe.pdf not found - run the app unit tests to check it too)")
     if failures:
         print("%d PROBLEM(S):" % len(failures))
         for f in failures:

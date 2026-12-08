@@ -11,6 +11,8 @@ that reads or changes the *content* of a PDF is done by an engine module that ha
 │ view/PdfPagesView     scroll · zoom · taps · overlays         │
 │ render/PageRasterizer pixels (Android PdfRenderer)            │
 │ doc/DocumentSource    reads the document, writes edits back   │
+│ sign/                 the signature picture: read, freed of   │
+│                       its paper, kept on the device           │
 └───────────────┬─────────────────────────────────────────────┘
                 │ public Kotlin API (PdfSession, data classes)
 ┌───────────────▼────────────────── pdfcore ───────────────────┐
@@ -24,6 +26,7 @@ that reads or changes the *content* of a PDF is done by an engine module that ha
 │ GraphCopy, PageImport bringing in the pages of another PDF    │
 │ Exporter              a clean file to hand on (all or some    │
 │                       pages)                                  │
+│ ContentEnd, ImageStamp a picture put on a page                │
 │ IncrementWriter       incremental save                        │
 └──────────────────────────────────────────────────────────────┘
         PdfBox-Android (Apache 2.0) · Liberation & DejaVu fonts
@@ -38,10 +41,12 @@ that reads or changes the *content* of a PDF is done by an engine module that ha
 | **Android `PdfRenderer` for pixels** | It is PDFium, maintained by Google and updated with the system. Nothing to bundle, so the APK stays small, and pages look the same as in other apps on the device. |
 | **PdfBox-Android for content** | The only mature, permissively licensed (Apache 2.0) library that exposes PDF internals at the level needed to edit text. MuPDF and iText are AGPL. |
 | **Edits are incremental updates, one per edit** | The original bytes of the user's file are never rewritten, and every earlier state of the document is the same file cut off at an earlier point. That is all Undo needs – see [Saving](#saving). |
-| **Every save is verified by a second PDF implementation** | The engine writes with PdfBox; the result is only accepted if Android's PDFium opens it, can draw the changed pages and – after a paragraph edit – draws the page *identically to before* everywhere outside the edited paragraph. After pages were removed or added, the pages around them must look exactly as they did, and added pages exactly like the pages they were copied from. |
+| **Every save is verified by a second PDF implementation** | The engine writes with PdfBox; the result is only accepted if Android's PDFium opens it, can draw the changed pages and – after a paragraph edit – draws the page *identically to before* everywhere outside the edited paragraph. After pages were removed or added, the pages around them must look exactly as they did, and added pages exactly like the pages they were copied from. After a picture was placed, the page must look like the page as it was with the picture laid over it. |
+| **A signature is page content, not an annotation** | Page content is shown and printed by every PDF program. Annotations are not: Android's own renderer leaves stamps out, and editors let them be dragged away. The price – nothing but Undo removes it again – is the point of a signature. See [Putting a picture on a page](#putting-a-picture-on-a-page-contentend-imagestamp). |
 | **The file that is edited and the file that is handed on are two things** | Appending makes saving safe and Undo exact, but leaves everything that was removed inside the file. So "Save copy" and "Share" write a new file from scratch once something has been taken out (`Exporter`), while the document's own file keeps its history. See [Copies to hand on](#copies-to-hand-on-exporter). |
 | **The release build is not code-shrunk** | With R8 on, the on-device tests cannot run against the release APK. Unshrunk, the APK that ships is the one the whole device suite ran against. Costs 3.5 MB. See BUILD_AND_RELEASE.md → Size. |
 | **All platform renderers are created in one place** (`RendererFactory`) | Android 7 crashes some time after a renderer fails to open a file. The workaround – one spare renderer kept open per failure – only works if every creation goes through it. |
+| **What a device's renderer does is measured, not looked up** (`AnnotationProbe`, `TurnedPages`) | The renderer is a system component with a history: it draws no annotations on one Android version and form fields on another, and on Android 7 it forgets how a page is turned when it is handed a transform. Each is found out once per run by drawing a tiny PDF the app carries in code and looking at the result. A table of versions would be wrong for the versions nobody tested. |
 | **No Bouncy Castle** | The PDF library's cryptography dependency (2 MB) is only used for certificate-encrypted PDFs, which Android's renderer cannot open anyway. It is excluded from the build. |
 
 ## The document life cycle
@@ -80,6 +85,9 @@ app, and it starts it again to deliver what was chosen. Two things make that saf
 The chosen PDF is copied into the document's working folder (`incoming.pdf`) before the
 engine sees it, for the same reason the document itself is: PDF libraries need a real file.
 
+The picture chosen for a signature needs nothing remembered: if it arrives in an app that
+was started afresh, "Your signature" opens with it (`DocumentViewModel.choosePicture`).
+
 ## Threads
 
 | Thread | Does | Why |
@@ -99,6 +107,18 @@ All engine results are in **page display space**: points (1/72 in), origin at th
 the page as displayed (rotation and crop box applied), y downwards. This is exactly the space
 `PdfRenderer` draws in, so the view converts with one scale factor. `PageGeometry` holds the
 conversion to and from PDF user space; it is the only place page rotation is handled.
+
+One renderer has to be helped into that space. Asked for a whole page, Android 7's
+`PdfRenderer` lays the page out as every renderer does. Handed a transform – the only way to
+ask for the part of a page that is on the screen – it leaves out the page's own matrix: a
+point (x, y) of the page's coordinates is put at (x, H − y), H being the displayed height,
+whatever `/Rotate` and the boxes say. `TurnedPages` finds out by trying whether the device's
+renderer does this (one page of 20 × 40 points, turned, beginning at (10, 10), with a black
+square that belongs top left), and if so `PlatformRasterizer` puts in front of its transform
+the mapping from (x, H − y) to where the point belongs. That mapping comes from `PageFrames`
+in `pdfcore`: `PageGeometry` for one page, read from the file without a session, page by page
+as pages are drawn. A page displayed as it is written needs nothing and gets nothing, so the
+common case is untouched.
 
 ## Reading text (`GlyphExtractor`, `LayoutAnalyzer`)
 
@@ -212,6 +232,113 @@ every new page that does not set them itself, with what PDF assumes when nothing
 
 Nothing here writes to the other file, and nothing of this document is rewritten: the new
 objects and the changed nodes go into one incremental update, like any other edit.
+
+## Putting a picture on a page (`ContentEnd`, `ImageStamp`)
+
+`PdfSession.placeImage` draws a picture on top of what a page shows. It is used for
+signatures, and knows nothing about them: it takes pixels, a place and a size.
+
+**What is written.** The page's list of content streams gets one more entry at its end, a
+stream of a few dozen bytes: `q`, a matrix that lays the unit square onto the wanted box,
+`/LSPIm1 Do`, `Q`. The streams the page had are neither changed nor copied. The picture is
+an image object with its colours (three bytes per pixel) and, unless every pixel is opaque,
+a second one with its opacity (a soft mask), which is how PDF stores see-through pictures.
+
+**Stored once.** Before a picture is written the document is searched for one that is the
+same, sample for sample. "One of ours" is not taken on trust from a name: a candidate
+qualifies only if its dictionary says nothing beyond what this code writes and its data
+unpacks to exactly the bytes to be placed.
+
+**The state at the end of a page.** What is added behind the content of a page meets
+whatever that content left in force: a coordinate system that was scaled or flipped and
+never set back (Chromium writes every page that way), a clipping area, a layer that was
+begun and not ended. `ContentEnd` reads the page's operators – without interpreting them –
+and reports what is still open: unclosed `q`, surplus `Q`, an unfinished text object, open
+marked content, and whether anything outside every `q … Q` pair changed the graphics state.
+Unless the content is clean, `ImageStamp` puts it between a `q` in a new stream *in front*
+and, in the new stream behind it, whatever closes what was left open followed by `Q`. After
+that the state is the one a page starts with, whatever the content did, and this is checked
+by reading the page again.
+
+One imbalance cannot be closed from outside: a surplus `Q` (which viewers ignore) *after*
+the state was changed and *before* something is drawn. The `q` put in front would be closed
+by it, and the rest of the page would be drawn in another state than before. Such a page is
+refused (`PAGE_CONTENT_UNREADABLE`), as is one whose content cannot be parsed.
+
+**On a turned page** the box is upright as the page is displayed; the matrix is worked out
+by sending the corners of the box through `PageGeometry`, so it carries the turn.
+
+**What lies on top.** `Markup.kindsDrawnOver` reports the kinds of annotation that draw
+something over a box: stamps, notes, drawings, and form fields that have a value, a frame
+or a background. The app uses it to warn (FEATURES.md → Sign).
+
+**Safety nets.** Inside the engine, the page's text is extracted before and after and must
+be the same glyphs in the same places. Outside it, the save verifier gets the box and the
+pixels (`PageChange.picture`) and checks two things with Android's renderer: outside the
+box the page looks exactly as before, and inside it like the page as it was with the picture
+laid over it.
+
+For the second, the part of the page with the picture is drawn before and after, 800 pixels
+on its longer side (but no finer than 8 pixels to a point), so that a signature is looked at
+in about the same number of pixels whatever its size on the page.
+`RenderComparison.pictureError` builds what should be there from the old drawing and the
+picture alone and compares that with the new drawing. Not pixel by pixel: renderers scale
+pictures in different ways, and they put them on whole pixels, up to a pixel from where they
+were asked for. And not cell by cell of a grid either, which is how it was first written (see
+the regression note in FEATURES.md → Sign): a thin line on the border between two cells is in
+one cell for one renderer and in the next cell for another. What is compared are the sums
+over *every* square of 16 × 16 pixels, wherever it lies. The result is a share of what the
+picture should have added: 0 for exactly right, 1 for "not there", more for "somewhere
+else". A drawing may be off by 0.3. If it is further off where it was placed, the best fit
+within one pixel of there counts (`pictureErrorNearby`): a thin stroke placed right beside a
+printed line is drawn *on* that line by a renderer that moves the picture by a pixel, where
+it adds nothing to the page. TESTING.md has what real renderers measure.
+
+*Where* on the drawing the picture should be is less obvious than it sounds. Android's
+`PdfRenderer` reports the size of a page in whole points (595 × 841 for A4, which is
+595.276 × 841.89), and depending on its version draws the page fitted into that size or
+true to size with the fraction left off. Fitted, everything is up to most of a point nearer
+the top left corner than the engine's coordinates say – at the scale of this check up to
+seven pixels. The renderer offers no way to ask which it does, so
+`RenderComparison.placesAsDrawn` gives both places and the picture counts as shown in
+either. `RenderComparison.lookForPicture` measures it in *both* every time and takes the
+place where it fits best; nothing is remembered from one check to the next. (While this was
+being built the first place that was close enough was taken. In the middle of a page the two
+are only a pixel or two apart, so a picture passed where it was not, with little room left –
+see the regression note in FEATURES.md → Sign.) The engine itself always works with the
+page's true size; desktop renderers draw true to size, which the cross-check confirms for
+the same pages.
+
+## The signature picture (`app`, package `sign`)
+
+Everything about *signatures* is in the app; the engine only places pictures.
+
+- `PictureReader` reads what the user chose into plain pixels: the right way up, in sRGB,
+  at most 1,600 pixels on the longer side. Android 9 and later do all of that in
+  `ImageDecoder`; on Android 7 and 8 `BitmapFactory` reads the pixels and `JpegOrientation`
+  reads the camera's note about which way is up (the EXIF orientation: a small, bounded
+  parser that reads the segments before the picture data and nothing else).
+- `SignaturePicture` turns a photo into ink on nothing (see FEATURES.md → Sign for what it
+  does and cannot do). It works on arrays of pixels and has no Android in it, so it is
+  tested on the JVM against made-up photos whose right answer is known. In short: per colour
+  channel the paper is estimated by a grey-scale *closing* (the brightest value nearby, then
+  the darkest of those – one pass per row and column with a sliding-window queue, whatever
+  the window), after a 3-pixel median against bright specks, with the picture's edges drawn
+  out so that a shadow at the edge is not taken for a stroke; the photo is divided by the
+  paper; a threshold taken from the photo's own unevenness decides what is ink; opacity is
+  how dark a pixel is compared to full ink, and its colour is worked back from that.
+  Pixels that cannot be seen get the colour of the ink beside them, because a viewer that
+  scales the picture blends colour and opacity separately and would otherwise mix white
+  into the edges.
+- `SignatureStore` keeps the result as one file in the app's private storage: a short
+  header and the pixels, deflated. Written to a new file that then takes the old one's
+  place, so the kept signature is whole or the previous one.
+
+`DocumentViewModel` holds the signature and a `SignatureDraft` that "Your signature" shows;
+`placeSignature` turns a tap into `PdfSession.placeImage` through the same `edit { }` path
+as every other change, so saving, mirroring to the user's file, Undo and errors need
+nothing of their own. Smaller and Larger are `undo()` followed by `placeImage` inside one
+such block.
 
 ## Copies to hand on (`Exporter`)
 

@@ -589,6 +589,29 @@ def make_reportlab():
 # --------------------------------------------------------------------------------------------
 # Hand-written content streams
 # --------------------------------------------------------------------------------------------
+def make_a4():
+    # a4_turned.pdf: pages whose size is not a whole number of points. A4 is 595.276 x 841.89;
+    # here it is upright, turned each way and cropped, and there is a page whose media box
+    # starts somewhere else. Android's renderer counts in whole points - it calls A4
+    # 595 x 841 - and some of its versions draw the page fitted into that, a fraction of a
+    # percent smaller than it is. Whatever is checked against a drawing by its coordinates
+    # has to allow for that, and nowhere more than in the far corner of a page.
+    a4 = "[0 0 595.276 841.89]"
+    frame = "0.6 G 0.75 w 12.5 12.5 570.276 816.89 re S\n"
+    content = (para_stream(["A4 page text line one", "and a second line below it."], 72, 740)
+               + para_stream(["Bottom marker"], 72, 100) + frame)
+    raw_document([
+        {"content": content, "mediabox": a4},
+        {"content": content, "mediabox": a4, "extra": "/Rotate 90"},
+        {"content": content, "mediabox": a4, "extra": "/Rotate 180"},
+        {"content": content, "mediabox": a4, "extra": "/Rotate 270"},
+        {"content": content, "mediabox": a4, "extra": "/Rotate 90 /CropBox [20.4 30.7 570.15 811.6]"},
+        {"content": para_stream(["Offset media box text", "second offset line"], 60, 560)
+         + para_stream(["Bottom marker"], 60, 80) + "0.6 G 0.75 w 22.5 32.25 395.9 571.7 re S\n",
+         "mediabox": "[10.5 20.25 430.4 615.95]"},
+    ], out("a4_turned.pdf"))
+
+
 def make_raw():
     # rotated.pdf: same content on pages rotated 0/90/180/270, plus crop box and media box offsets
     content = (para_stream(["Rotated page text line one", "and a second line below it."], 72, 700)
@@ -603,6 +626,8 @@ def make_raw():
          "mediabox": "[100 100 712 892]"},
         {"content": content, "extra": "/Rotate -90"},
     ], out("rotated.pdf"))
+
+    make_a4()
 
     # operators.pdf: the less common ways of showing text
     p1 = "\n".join([

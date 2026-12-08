@@ -52,6 +52,14 @@ shown as one continuous vertical strip; the title bar shows the file name and "P
   contains such things, a message names them as it opens ("This PDF contains notes and
   stamps, which this app cannot display. Parts of a page may look empty."). Highlights,
   underlines and strike-outs are drawn by the app itself and are always shown.
+- **A page that is to be shown turned is drawn turned on every Android version.** A page can
+  say that it is displayed turned by a quarter or half (a scan fed in sideways, a landscape
+  slide), and its boxes need not begin where its coordinates begin. Android 7's renderer takes
+  both into account when asked for a whole page – and forgets both when asked for a part of
+  one, which is how the app asks. There the app tells the renderer what it left out
+  (`TurnedPages`), reading how each page is turned and cut from the file with the engine
+  (`PageFrames`). Whether a device needs this is found out by trying, once per run, with a
+  tiny turned page the app carries in code – not looked up by Android version.
 - **Nothing is backed up or moved to a new phone** (`allowBackup="false"` plus
   `res/xml/data_extraction_rules.xml` for Android 12+). The app's storage holds working copies
   of the user's documents, which are private, and links to recent documents, which only work
@@ -69,6 +77,14 @@ shown as one continuous vertical strip; the title bar shows the file name and "P
   does not draw them. Drawing them itself is possible future work.
 - Password-protected PDFs are not supported yet and are reported as such. So are PDFs
   encrypted for the holder of a certificate.
+- The engine and the device's renderer mean the same by "the page as displayed": the crop box
+  cut to the media box, turned by `/Rotate` in quarter turns. For everything a valid PDF can
+  say they do; a device test compares the two for every kind of turned and cut page in the
+  fixtures. Where the renderer has to be told (Android 7) and the engine cannot read a
+  document at all, the pages of that document are drawn as the renderer draws them left to
+  itself: a turned page not turned. Such a document cannot be selected from or edited either.
+- Android 7.1 has the renderer of 7.0 and is covered by the same measurement on the device,
+  but the suite has only been run on 7.0.
 - **Screen readers:** the bars, buttons, dialogs and messages are labelled, but the pages
   themselves are pictures to TalkBack – the text on them is not read out. Selecting by tapping
   words needs sight.
@@ -78,6 +94,9 @@ shown as one continuous vertical strip; the title bar shows the file name and "P
   file; a very large file; pages of mixed size and rotation; turning the phone; process death
   and return.
 - Rendering is correct and sharp at every zoom level; memory stays bounded on long documents.
+- A page looks the same whether the renderer is asked for all of it or for a part: turned
+  pages in every direction, with and without a crop box, boxes that do not begin at the
+  origin, sizes that are not whole points.
 
 **Tested today**
 - engine `ExtractionTest`: `basicDocumentIsSegmentedIntoItsParagraphs`,
@@ -103,6 +122,26 @@ shown as one continuous vertical strip; the title bar shows the file name and "P
   one annotation of each type; squares are read as the right kinds
 - cross-check: the probe document in qpdf, PDFium (four ways: without annotations, with them,
   with the form module only, with both) and MuPDF
+- engine `PageFramesTest` (4 tests): `aPageThatIsNeitherTurnedNorCutIsPlain`,
+  `aTurnedOrCutPageIsFramedByItsVisibleBoxAndTheWayItIsTurned` (22 pages of three fixtures:
+  each corner of the visible box, read from the file directly, is where the frame says it is
+  displayed), `everyQuarterTurnIsThere`, `whatCannotBeToldIsNotMadeUp` (no such page, not a
+  PDF, a file that needs a password; nothing is left behind)
+- engine `ImagePlacementTest`: every picture placed on a turned or cut page is found, by an
+  interpreter of the page's content, where the page's frame says its corners are displayed
+- app `TurnedPagesTest` (5 tests): `aPageDisplayedAsItIsWrittenNeedsNothing`,
+  `toldTheRendererPutsEveryPointOfATurnedOrCutPageWhereItIsDisplayed` (the defect as
+  arithmetic, 12 pages, as a whole page and as a part zoomed in),
+  `withoutBeingToldThatRendererDrawsATurnedPageElsewhere`,
+  `theProbeIsAStrictlyWellFormedPdfOfOneTurnedPageThatBeginsAwayFromTheOrigin`,
+  `theProbeLooksForItsSquareWhereTheEngineAndTheDefectPutIt`
+- cross-check: the turned-page probe in qpdf, PDFium, MuPDF and Poppler – all four draw its
+  square top left, where the app expects it from a renderer that needs no telling
+- device: `everyPageIsDrawnAsThePlatformDrawsAWholePage` (28 pages of seven documents, 12 of
+  them turned or not beginning at the origin: each as a whole and, three times as large, the
+  ninth of it with the most on it; and the other way round – the renderer left to itself with
+  a turned page, which on Android 7 gives another picture altogether),
+  `rotatedPagesAndOtherProducersRenderWithOverlaysInPlace` (the words are under the highlight)
 - device: `opensADocumentAndDrawsItsPages` (checks real pixels: white paper, ink on the title),
   `aFileThatIsNotAPdfShowsAnErrorInsteadOfCrashing`,
   `aLargeDocumentOpensAndCanBeEditedOnALaterPage`,
@@ -124,6 +163,20 @@ shown as one continuous vertical strip; the title bar shows the file name and "P
 > the lost count back by keeping one small spare renderer open for every failure. Guarded by
 > the device test `afterFilesThatCannotBeOpenedTheNextDocumentStillOpens`, which only proves
 > something when run on Android 7.
+
+> **Regression note.** Up to version 1.0.1, pages that are displayed turned (`/Rotate`) and
+> pages whose boxes do not begin at the origin were drawn wrongly on Android 7.0 and 7.1: not
+> turned, shifted and partly cut off – while highlights and the selection, which the app
+> draws, were in the right place and so not on the words. Paragraph edits on such pages were
+> refused there ("would also change other parts of page …"), so nothing was written wrongly.
+> The cause is that Android version's renderer (see Decisions); Android 8 and later were never
+> affected. It went unnoticed because the one device test that opened a turned page looked at
+> the colour of the highlight, which the app draws, and not at the words under it. Found by
+> the on-device tests for signing: on Android 7 all 55 signatures placed on turned and cut
+> pages were refused by the check every edit passes. Guarded by the device tests
+> `everyPageIsDrawnAsThePlatformDrawsAWholePage` and
+> `rotatedPagesAndOtherProducersRenderWithOverlaysInPlace`, which only prove something about
+> the defect when run on Android 7, and by `TurnedPagesTest` and `PageFramesTest`.
 
 > **Regression note.** The first on-device rotation test (Android 16) found that turning the
 > phone left the end of the previous page showing above the page being read: the place was
@@ -457,7 +510,7 @@ paragraph's text. **Save** replaces the paragraph in the PDF, immediately and in
 
 ## Saving ("these edits are saved instantly over the same file")
 
-Applies to every feature that changes the document: 5, 6, 8 and 9.
+Applies to every feature that changes the document: 5, 6, 8, 9 and 11.
 
 **Decisions**
 - Each edit is written as a PDF incremental update of its own – the file as it was, followed
@@ -479,8 +532,9 @@ Applies to every feature that changes the document: 5, 6, 8 and 9.
 - **Nothing is kept unless it verifies.** After writing, the file must open in Android's own
   PDF implementation with the same page count, and the changed pages must render. After a
   paragraph edit the page is additionally drawn before and after, and **outside the edited
-  paragraph the two pictures must be identical**. Otherwise the edit is rolled back and the
-  user is told the document was not changed. This costs two small page renders per edit and
+  paragraph the two pictures must be identical**. After a signature was placed the same holds
+  outside its box, and inside the box the signature must be there (feature 11). Otherwise the
+  edit is rolled back and the user is told the document was not changed. This costs two small page renders per edit and
   means an edit can be refused on a page where it would have been harmless – the safe side to
   err on with someone's document.
 - "Outside the edited paragraph" allows a margin around the old and the new text, because
@@ -516,8 +570,8 @@ Applies to every feature that changes the document: 5, 6, 8 and 9.
   `aProviderWithoutRandomAccessGetsTheWholeFileRewritten`
 - engine: `aFailedVerificationRollsTheEditBack`, `aFailedVerificationLeavesTheDocumentAsItWas`,
   `everyFileStructureCanBeEditedAndSaved`, `highlightsWorkOnEveryFileStructure`
-- app `RenderComparisonTest` (6 tests): the picture comparison itself, including the margin
-  for large type
+- app `RenderComparisonTest` (16 tests): the picture comparison itself, including the margin
+  for large type, and the check that a placed picture shows (feature 11)
 - device: `theSaveVerifierAcceptsACleanEditAndRejectsOneThatChangesSomethingElse` – the real
   verifier with the real renderer, including a change outside the declared area being refused
 - device: `theSaveVerifierComparesPagesThatMustStayAsTheyAreAndPagesThatWereCopied` – the
@@ -539,7 +593,7 @@ Applies to every feature that changes the document: 5, 6, 8 and 9.
 
 **What it does.** The **Undo** button in the tool bar takes back the last change made since
 the document was opened: a highlight, a removed highlight, a paragraph edit, a deleted page,
-the pages of an added PDF.
+the pages of an added PDF, a signature.
 Pressing it again takes back the one before, and so on until the document is as it was when it
 was opened. A message says what was undone, and the page it happened on is brought into view
 if it is not showing.
@@ -1015,6 +1069,404 @@ it (a phone held sideways with the keyboard up). A document of one page is not a
   copy still verifies in signing software (the bytes are equal, which is what a signature
   needs; no real signature is among the fixtures); files from programs that keep page
   content in places PDF does not define.
+
+---
+
+## 11. Sign: a picture of your signature
+
+**What it does.** **Sign** in the tool bar puts a picture of the user's signature on the page
+wherever the page is tapped, as often as wanted.
+
+- *The first time*, "Your signature" asks for a picture: a photo of the signature on white
+  paper, a scan, or an image file, chosen in the system's file screen. The app takes the
+  paper away, shows what is left on a white sheet, and **Use** keeps it for next time.
+- *While signing*, the tool bar makes room for **Smaller · Larger · Undo · Signature · Done**
+  and a line that says "Tap where your signature should go (size 5 of 8)". Every tap on a
+  page places the signature with its middle at that spot. Scrolling and pinching work as
+  always, so several places on several pages can be signed one after the other.
+- **Smaller** and **Larger** change the size for what is placed next – and place the
+  signature that was placed last again in the new size, as long as nothing else was done
+  since. That is how a signature is fitted to its line: tap, look, adjust.
+- **Undo** takes the last signature away again. **Done**, the Sign button or Back end
+  signing. **Signature** opens "Your signature" again, to choose another picture or to
+  **remove** the kept one **from this device**.
+
+**Decisions**
+- **A picture, and it says so.** What was asked for is a signature *image* that is placed by
+  tapping. That is not a digital signature made with a certificate, which proves who signed
+  and that nothing was changed afterwards; the dialog says so in as many words, so that
+  nobody takes one for the other.
+- **The signature becomes part of the page**, as if it had been printed there – not a stamp
+  or note laid on top (an annotation). Every PDF program shows and prints what is on a page;
+  annotations are shown by some, hidden by others (Android's own renderer among them, see
+  "Opening and viewing") and can be moved or deleted with a slip of the finger in many
+  editors.
+- **Nothing that is in the file is rewritten.** The page gets one small addition behind its
+  content that draws the picture. The picture itself is stored once per document, however
+  often it is placed: a second signature costs a few hundred bytes. This also holds across
+  days – the app keeps the signature as the very pixels it places, so the document
+  recognises the picture it already has.
+- **Whatever the page left open is closed first.** Programs that write PDFs need not tidy up
+  at the end of a page, and many leave the page scaled, mirrored, clipped or inside a layer.
+  A picture simply added behind that would come out small, upside down, cut off or not at
+  all. So unless the page's content demonstrably leaves nothing behind, it is bracketed off
+  before the picture is drawn. **A page where that cannot be done safely is not signed**
+  ("A signature cannot be added to this page…"): content that is out of balance in a way
+  that would make bracketing it change how the page itself looks, or that cannot be read.
+- **Upright as the reader sees the page.** On a page that is shown turned (scans often are)
+  the signature is upright on the screen, which in the page's own terms means turned the
+  other way.
+- **Where it goes:** its middle where the page was tapped – or as near to that as the edges
+  allow, because a signature is always on the page whole.
+- **Eight sizes, measured against the page**, not the screen: from a tenth to just under
+  half of the page's shorter side, each step a quarter more; on A4 or Letter from about 2 cm
+  to about 10 cm wide. It starts at about 5 cm, the size of a signature written with a pen.
+  A picture that is tall for its width (initials, a seal) is limited by its height instead:
+  45 % of that width. The size last used is remembered.
+- **A size is tried on the page, not in a preview.** Smaller and Larger take the last
+  signature back and place it again at the same spot. In the document that is one signature,
+  not two, and one Undo removes it. Only the signature placed *last* follows the size, and
+  only until something else is done; earlier ones stay as they are.
+- **A tap counts at once while signing.** Outside Sign the app waits a moment after a tap to
+  see whether a second one follows (double tap edits a paragraph). While signing there is
+  nothing to wait for; and the second of two quick taps is taken for a slip, not for a wish
+  to sign twice in the same place. Sign and Select switch each other off.
+- **A tap that comes while the signature before it is still being saved is not lost**; it is
+  dealt with when the save is through.
+- **Taking the paper away.** A photo of a signature is a grey sheet under uneven light, not
+  black on white. The app works out what the paper looks like at every spot from the
+  brightest surroundings, divides the photo by that – which turns shadows and warm lamp light
+  into even white – and makes everything see-through that is about as light as its
+  surroundings. Ink keeps its own colour (blue stays blue), with the tint of the light taken
+  out. The soft edge of a pen stroke becomes ink that covers partly, not a grey rim, so the
+  signature sits on coloured or printed ground as ink would. How much unevenness counts as
+  "paper" is read off each photo, so a grainy photo taken in poor light loses its grain too.
+- **The switch "Remove the paper around it"** is on for photos and scans. A picture that is
+  see-through already (a signature saved as a PNG without background) is used as it is and
+  the switch starts off. Switching it off for a photo places the photo as a rectangle, paper
+  and all – for a stamp on coloured paper, say, where the paper belongs to it.
+- **The picture is cut down to the signature** (with a little air around it), so that the
+  tap is the middle of the ink and not of a mostly empty photo, and is made no larger than
+  1,200 pixels on its longer side: enough for print at every size offered.
+- **Photos are read the right way up.** A phone camera stores a photo as its sensor saw it
+  and adds a note saying how to turn it. Android 9 and later follow the note themselves; on
+  Android 7 and 8 the app reads it (`JpegOrientation`, a few dozen lines of its own rather
+  than a library, and not the system's older reader, which Android's tooling warns against).
+- **The signature is kept on this device only**: one file in the app's private storage, which
+  other apps cannot read and which is in no backup and no transfer to a new phone (see
+  "Opening and viewing"). It leaves the device only inside documents the user signs and hands
+  on. **Remove from this device** deletes it; signatures already placed in documents stay
+  there. If it cannot be kept (storage full), it can still be used for now, and a message
+  says so.
+- **Checked like every edit, and for being visible.** Before a signature counts as placed
+  the engine reads the page again – every letter must be where it was – and Android's
+  renderer draws the page before and after: outside the signature's box nothing may differ,
+  and **inside the box the page must now look like the page as it was with the signature
+  laid over it**. A signature that would be in the file but not on the screen is refused and
+  the document is not changed.
+- **"Looks like" is measured, with room for how renderers differ.** No two renderers turn a
+  picture into the same pixels, and each puts it on whole pixels, up to a pixel from where
+  it was asked for. So the part of the page with the signature is drawn large – 800 pixels
+  on its longer side, whatever the size of the signature – and what is compared is not
+  single pixels but the amount of ink in every square of 16 × 16 pixels, wherever the
+  square lies. The answer is a share of the signature: 0 % is exactly as expected, 100 % is
+  "not there", more is "something else is there". **30 % is the most that still counts as
+  shown** – in plain words, nearly a third of the ink may be missing or misplaced.
+  A signature that is drawn as it should be measures 10 % or less with Android's renderer
+  on the versions tested, and 14 % or less with the three desktop renderers of the
+  cross-check. A signature with a third of it hidden measures 33 % or more; one that is
+  mirrored, upside down, in another size or a couple of points off measures far more
+  (TESTING.md → "What renderers make of a placed picture").
+- **A pixel's benefit.** If a signature is further off than that exactly where it was
+  placed, the best fit within one pixel of there counts. That is for one case: a thin stroke
+  placed right beside a printed line – signing on the line is what people do. A renderer
+  that puts the picture one pixel lower draws that stroke *on* the line, where dark ink
+  adds nothing to the page that a comparison could see.
+- **Where the phone draws the page, not only where the file says.** Android's renderer
+  counts the size of a page in whole points. A4 is 595.28 × 841.89 points; Android calls it
+  595 × 841. Android 7 draws the page true to size all the same and leaves the fraction off
+  the edge. Android 14 draws it fitted into those whole points: everything a fraction of a
+  percent smaller, which in the bottom right corner of the page is most of a point up and
+  to the left of where the file says. Nobody sees that on a screen. A check
+  that looks at eight pixels to the point does: it is seven pixels, in the corner where
+  signatures go. Which way a given phone draws cannot be asked of it, so the check looks in
+  both places – fitted into the size the renderer reports, and true to size – and a
+  signature found in either is shown. It is measured in both every time, and the place
+  where it fits best is the one that counts.
+- **Form fields, stamps and notes lie on top of a page**, in every PDF program that shows
+  them, so a signature placed under one is covered there. The app looks at what the
+  document has at the spot:
+  - *something this device draws* (filled-in form fields on Android 15 and later): the reader
+    sees it. If it hides the signature, the check above refuses the edit and the message
+    names the reason ("Your signature would not show here: the PDF has a form field at this
+    spot. Nothing was placed.");
+  - *something this device does not draw* (stamps and notes everywhere, form fields before
+    Android 15): the signature looks fine here and may be covered elsewhere. It is placed,
+    and a warning with an **Undo** button says so ("Careful: at this spot the PDF has a
+    stamp, which this app cannot display. Other PDF apps may show that on top of your
+    signature."). Adjusting the size at the same spot does not repeat the warning unless the
+    signature now reaches something new.
+  - A form field that is empty and has neither frame nor background draws nothing and
+    covers nothing; signing on the line of such a field is the normal case and needs no
+    warning.
+- **Protected (encrypted) documents are not signed** – view-only, as everywhere.
+- **A document that cannot be written to** (a mail attachment) is signed in the app's copy;
+  the banner says the change is not in the original, and "Save as…" stores it.
+- **Handing on.** Adding a signature takes nothing out of the document, so Save copy and
+  Share still hand on the file as it is (feature 10). A signature that was undone is not in
+  the file any more: Undo cuts it off (feature 7).
+- **Adding to a document that carries a digital signature** leaves that signature's bytes
+  alone, like every edit here; signing software will report, correctly, that the document
+  was changed after it was signed.
+
+**Assumptions**
+- The photo shows **dark ink on light paper, and more paper than ink**. Then at least half
+  of the picture is paper, and its middle pixel by darkness tells how dark paper gets.
+  A picture of light ink on a dark ground gives "No signature was found in that picture" –
+  or is used as it is with the switch off.
+- **What taking the paper away cannot do:**
+  - a pen stroke that runs along the very edge of the photo is lost (the app assumes that
+    what touches the edge goes on beyond it – a shadow, the table – which is what keeps the
+    edge of a shadow from being taken for ink);
+  - where a stroke crosses the *sharp, slanting* edge of a shadow, a few pixels of the
+    stroke come out lighter, by no more than the shadow was dark. Shadows in real photos
+    have soft edges, where this is too small to see. The tests use a hard edge and count the
+    pixels (20 of about 5,100 in the stroke);
+  - a filled shape wider *and* taller than roughly a tenth of the photo (a solid logo, a
+    block of ink) is taken for a dark patch of paper in its middle and comes out hollow.
+    Signatures and stamps are made of lines, however thick the pen;
+  - lines printed on the paper (ruled or squared paper) are ink to the app.
+- **One signature is kept.** Initials *and* a signature, or the signatures of two people,
+  mean choosing another picture in between.
+- **A signature can only be taken off again with Undo, in the session it was placed in.**
+  Afterwards it is part of the page; this app has no tool that removes page content.
+- **Any picture can be placed** – the app does not judge whether it shows a signature. With
+  the switch off this also places a coloured stamp or a logo.
+- **Drawing a signature with a finger and taking the photo from inside the app are not
+  offered.** The first gives a poorer signature than pen and paper; the second would need
+  the camera permission, and the app asks for none. The system's file screen shows photos
+  already taken.
+- Pictures are read at no more than 1,600 pixels on their longer side. Working on one takes
+  roughly 50 MB for a moment; if the device cannot give the app that, the picture is
+  reported as unreadable and nothing else is affected.
+- The app cannot know what *other* programs draw on top of page content beyond what PDF
+  defines (form fields, stamps, notes, drawings). A viewer with its own overlays could cover
+  a signature without the app having warned.
+- A file's identifier (a number PDF keeps in the file's last lines) changes with every
+  save. A signature placed again in a size it had before therefore gives the same file *but
+  for that number* – which is how the tests compare.
+- **The check sees a signature that is missing or largely hidden, not one with an edge
+  covered.** With the limit at 30 %, a signature of which a fifth is hidden still counts as
+  shown. What is on the screen is what the phone's renderer draws, so the user sees such a
+  signature exactly as it is; the check is there for what the user cannot be expected to
+  work out – why nothing, or only half of something, appeared.
+- **A renderer lays out a page in one of two ways**: true to its size, or fitted into the
+  whole points it reports. Those are the two Android has been seen to do. A renderer that
+  did a third thing would have small signatures refused near the far corner of pages whose
+  size is not whole points ("The picture would not show…") – annoying, and visible at once,
+  but no document would be harmed.
+- **The check costs time**: the page is drawn four times (twice whole, twice the part with
+  the signature) and compared, on a page whose size is not whole points in two places. On
+  the emulators used for testing – which run without hardware acceleration and are many
+  times slower than a phone – placing a signature took 3.7 seconds on average on Android 7
+  (at most 10.8) and 5.9 seconds on Android 14 (at most 13.5). No real phone has been timed
+  (see "Not automated").
+
+**Should be tested**
+- The engine: the picture is where it was asked for, in its proportions, whole on the page,
+  upright on turned and cropped pages; nothing else on the page changes, in the file or as
+  drawn; pages that leave something open; pages without content; pages that cannot be added
+  to; every kind of document; the picture stored once; colour and opacity kept exactly;
+  wrong input; undo to the byte; what lies on top is reported; protected documents; text on
+  a signed page can still be selected, highlighted and edited.
+- Taking the paper away: uneven light, coloured light, shadows, grain, thick and thin
+  strokes, light strokes; nothing of the paper left, nothing of the ink lost; the colour of
+  the ink; edges; pictures that are see-through already; pictures without a signature; large
+  pictures.
+- Reading pictures on real devices: every orientation a camera can note, large pictures,
+  see-through pictures, files that are no pictures.
+- Keeping the signature: comes back exactly; replaced; removed; a damaged file; a full
+  device.
+- The app: the first use; choosing, the preview, the switch, errors; tapping; the user's
+  file after each step; sizes and placing again; warnings and refusals; read-only and
+  protected documents; Undo; leaving Sign; the screen (bar, hint, buttons enabled or not) –
+  also on a narrow phone and with large text.
+- The check that the picture shows: accepted on every kind of page with the device's real
+  renderer, in every size, for broad strokes and for the thin lines of a pen, on plain
+  paper, over print and along a printed line, in the far corner of pages whose size is not
+  a whole number of points; no size and no place on the pixels that stands out; refused
+  when the picture is missing, elsewhere, mirrored, upside down, resized, another picture,
+  or partly covered.
+- The result in other PDF software.
+
+**Tested today**
+- engine `ImagePlacementTest` (19 tests): `aPictureIsDrawnWhereItWasPlacedAndNothingElseChanges`,
+  `thePictureIsUprightOnPagesThatAreShownTurnedOrCropped` (also on A4 pages, whose size is
+  not a whole number of points, and in their far corner),
+  `whateverThePageLeftOpenIsClosedBeforeThePictureIsDrawn`, `aPageWithoutAnyContentTakesAPicture`,
+  `aPageThatCannotBeAddedToSafelyIsLeftAsItIs`, `theSamePictureIsStoredOnceHoweverOftenItIsPlaced`,
+  `colourAndOpacityAreStoredAsTheyWereGiven`, `aPictureStaysOnThePageWhole`,
+  `aPictureMustBeWhatItSaysItIs`, `undoTakesThePictureAwayAndTheFileIsAsItWas`,
+  `whatAStampOrAFilledInFieldWouldCoverIsReported`, `aFormFieldThatDrawsNothingCoversNothing`,
+  `whatLiesOnTopIsFoundOnTurnedPagesAndInDamagedLists`,
+  `aProtectedDocumentAndAPageThatIsNotThereAreRefused`,
+  `theVerifierIsToldWhereThePictureIsAndCanRefuseIt`, `everyKindOfDocumentTakesAPicture`,
+  `aLargePictureOfFineLinesIsDrawnMuchSmallerInEverySize` (a 1,200-pixel picture of thin pen
+  lines in each of the app's eight sizes – what a real signature is, and the hard case for
+  whoever draws it: the picture is shrunk to between a seventh and two thirds – and twelve
+  times on ruled paper, its long stroke a little further across a printed line each time),
+  `textOnASignedPageCanStillBeEditedHighlightedAndSignedAgain`,
+  `aSignedDocumentIsHandedOnAsItIsAndItsPagesKeepThePicture`
+- app `SignaturePictureTest` (9 tests), on made-up photos with a known answer (a stroke of
+  known shape and colour under fading, tinted light, a shadow and grain):
+  `thePaperGoesAndTheInkStaysWhateverTheLight`, `whatIsMadeLooksLikeThePhotoOnEvenPaper`,
+  `aGrainyPhotoLeavesNoSpecks`, `aThickMarkerOnASmallPictureHasNoHoles`,
+  `whatCannotBeSeenTakesTheColourOfTheInkBesideIt`, `aPictureThatIsSeeThroughAlreadyIsUsedAsItIs`,
+  `aPhotoCanAlsoBeUsedWithItsPaper`, `aPictureWithoutASignatureGivesNone`,
+  `aLargePictureIsMadeSmallerAndKeepsItsShape`
+- app `JpegOrientationTest` (4 tests): `theOrientationIsReadWhicheverWayTheCameraWroteIt`,
+  `aStreamThatDeliversLittleAtATimeIsReadJustTheSame`, `withoutANoteThePictureIsAsItIs`,
+  `aFileThatIsNotWhatItClaimsDoesNoHarm` (cut-off files, offsets that lead nowhere, random
+  bytes)
+- app `SignatureStoreTest` (5 tests): `whatIsKeptComesBackExactly`,
+  `aNewSignatureTakesThePlaceOfTheOldOne`, `forgettingRemovesTheFile`,
+  `aFileThatIsNotASignatureIsAsGoodAsNone`, `whenItCannotBeKeptThatIsSaidAndWhatWasKeptStays`
+- app `SigningTest` (16 tests), with the real engine, the real store and the real paper
+  removal: `signAsksForASignatureFirstAndAPhotoOfOneBecomesIt`,
+  `aPictureThatIsSeeThroughAlreadyIsTakenAsItIs`,
+  `aPictureThatCannotBeReadOrShowsNoSignatureIsExplained`,
+  `aPictureChosenWhileTheAppWasComingBackIsShownAllTheSame`,
+  `whenTheSignatureCannotBeKeptItCanStillBeUsedNow`,
+  `aTapPlacesTheSignatureThereAndItIsSavedInTheUsersFile`,
+  `aDocumentThatCannotBeWrittenToKeepsTheSignatureInTheAppUntilItIsSavedElsewhere`,
+  `smallerAndLargerPlaceTheLastSignatureAgainInThatSize`, `onlyTheSignaturePlacedLastFollowsTheSize`,
+  `aSignatureUnderSomethingThisDeviceDoesNotShowComesWithAWarning`,
+  `whatThisDeviceShowsOnTopNeedsNoWarning`,
+  `whereTheSignatureWouldNotShowNothingIsPlacedAndTheReasonIsGiven`,
+  `whenASignatureCannotBePlacedAgainInAnotherSizeThatIsSaid`,
+  `aProtectedDocumentAndAPageThatCannotBeAddedToAreNotSigned`,
+  `theSignatureIsKeptOnTheDeviceUntilItIsRemoved`, `signingAndSelectingTextExcludeEachOther`
+- app `RenderComparisonTest`: `aPictureLaidOverAPageMixesWithWhatWasThere`,
+  `aPictureDrawnWhereItWasPlacedIsRecognisedHoweverTheRendererScalesIt`,
+  `aPictureThatIsMissingMisplacedTurnedOrCoveredIsNot`, `whereNothingCanBeToldNothingIsClaimed`,
+  and with a signature as a pen writes it (thin loops, a long stroke underneath):
+  `aSignatureOfThinLinesIsRecognisedWhereverItFallsOnThePixels`,
+  `aSignatureIsAsCloseInOneSizeAsInTheNext` (60 sizes half a pixel apart, each drawn on whole
+  pixels and half a pixel beside), `aLineBesideAPrintedLineIsFoundAPixelFurtherOn`,
+  `aPageThatIsNotWholePointsIsLookedAtBothWaysARendererMayDrawIt`,
+  `aSignatureInTheCornerOfAnA4PageIsFoundWhicheverWayTheRendererDrawsThePage` (and one that
+  is in neither place is not),
+  `aPictureIsMeasuredWhereItFitsBestAndNotInTheFirstPlaceThatWillDo` (where the two places
+  are two pixels apart and the signature would pass in either; and looking a pixel around
+  when it is close enough in neither),
+  `aSignatureThatIsTurnedMovedResizedOrPartlyHiddenIsNotThatSignature`
+- app `PdfPagesViewTest.whileSigningATapCountsAtOnceAndASecondQuickTapNotAtAll`
+- device: `signPlacesTheSignatureWhereThePageIsTappedAndUndoTakesItAway` (the whole way
+  through the screen: the dialog, the system's file screen, the switch, Use, two taps, the
+  ink and the paper around it read off the screen pixel by pixel, Larger and Smaller, a
+  double tap, Larger after an Undo (which leaves the page alone), turning the phone, Undo,
+  Done, removing the signature),
+  `aSignatureIsUprightOnPagesThatAreShownTurnedAndIsKeptForTheNextTime`,
+  `aSignatureUnderSomethingThisDeviceDoesNotShowComesWithAWarningOrIsNotPlaced`,
+  `aPhotoOfASignatureIsReadTheRightWayUpAndItsPaperIsTakenAway` (the device's own picture
+  readers with all eight orientations a camera can note, a large photo, a half see-through
+  PNG, files that are no pictures; and how long the paper takes),
+  `theSaveVerifierSeesAPlacedPictureAndRefusesOneThatDoesNotShowAsItShould` (the real
+  renderer on every kind of fixture: a broad signature, a photo, and a signature of thin pen
+  lines in all eight sizes, small in the bottom right corner of every page, and across the
+  lines of ruled paper. The distances measured are written down and must stay under three
+  quarters of the limit; so is how long a placement takes and which way the device lays
+  out a page that is not whole points in size – it must be one way throughout. Six false
+  claims are refused),
+  `theToolsFitOnANarrowPhoneAndInAnotherTextSize`
+- cross-check: for every file with a picture placed – qpdf finds no problems; the original
+  is an untouched prefix; and the file is cut back to what it was before and after each
+  picture, and **PDFium, MuPDF and Poppler each draw the later page, inside the picture's
+  box, like the earlier page with the picture laid over it, and outside the box pixel for
+  pixel as before** – measured the way the app measures it, so that the figures (printed per
+  renderer, and listed in TESTING.md) say something about the app's limit.
+- **Not automated:** choosing a picture in the system's file screen (opened and left again
+  where the device has one; the choice is then handed to the app as that screen would);
+  photos from real cameras – all photos in the tests are made up, with light, shadow and
+  grain put in on purpose, so that the right answer is known; picture formats other than
+  JPEG and PNG; how a signature *looks* at each size (by eye, from the screenshots the
+  device tests write); other apps drawing a stamp over a signature (the warning is tested,
+  the other app is not); how long signing takes on a real phone (timed on emulators only,
+  which are far slower); how the renderers of the Android versions between those tested
+  lay out a page (the check allows for both ways seen, see "Where the phone draws the
+  page").
+
+> **Regression note.** The screenshots of the first on-device run showed the warning for a
+> signature under a stamp cut off after two lines: "Careful: at this spot the PDF has a
+> stamp, which this app cannot display. Other PDF …". Android's message bar does that to any
+> text that needs more room, and the sentence it dropped was the one that mattered. The test
+> had passed, because it asked whether the text was on the screen, and as far as Android is
+> concerned it was. Messages are now shown whole (up to eight lines), and the two longest
+> stay for ten seconds instead of six. The notice a document opens with when it has content
+> the app cannot show had the same fault since version 1.0.1, unnoticed: where it names
+> several kinds ("…filled-in form fields, notes and stamps…") it needs three lines on an
+> ordinary phone, and its last words, "a page may look empty", were dropped. Guarded by
+> `aSignatureUnderSomethingThisDeviceDoesNotShowComesWithAWarningOrIsNotPlaced` and
+> `theToolsFitOnANarrowPhoneAndInAnotherTextSize`, which now read the message bar's own
+> layout: every character laid out, nothing replaced by an ellipsis, all lines inside the
+> bar – on an ordinary phone, a narrow one, and in large print.
+>
+> **Regression note.** The check that a signature shows first compared the two drawings in
+> the cells of a fixed grid, 8 × 8 pixels each. A test with a signature as a pen writes it –
+> thin loops and a long stroke underneath, which the broad test picture used until then was
+> not – measured 23 %, 27 % and 30 % with the three renderers of the cross-check: at the
+> limit, for a signature that was drawn perfectly well. The cause was the grid. A renderer
+> puts a picture on whole pixels, about half a pixel from where it is expected; a long thin
+> line on the border between two rows of cells is then in the upper row for the one and in
+> the lower row for the other, and counts as missing here and as something else there.
+> Whether a signature hit that case depended on nothing but the size it was drawn in. On a
+> phone, a real signature in an unlucky size would have been refused with "The picture
+> would not show…". The comparison now sums over every square of 16 pixels, not over the
+> cells of a grid, on a drawing of a fixed size. Guarded by
+> `RenderComparisonTest.aSignatureIsAsCloseInOneSizeAsInTheNext` (sixty sizes half a pixel
+> apart: at most 8 % now; against the old comparison the test fails with "furthest off:
+> 0.28 at 495 pixels wide"), `aSignatureOfThinLinesIsRecognisedWhereverItFallsOnThePixels`
+> and `aLineBesideAPrintedLineIsFoundAPixelFurtherOn`, by the thin-pen signatures of
+> `ImagePlacementTest.aLargePictureOfFineLinesIsDrawnMuchSmallerInEverySize`, which the
+> cross-check measures with three renderers, and on devices by `theSaveVerifierSees…`.
+>
+> **Regression note.** The first run of that device test with the new comparison measured
+> 38 % for a thin-pen signature on a page written by Chromium – accepted only because a
+> pixel around is looked at – where desktop PDFium, the same renderer, had measured 11 %.
+> The page is 595.92 × 842.88 points. Android reports that as 595 × 842 and, on Android 14,
+> draws the page fitted into it; at the place of that signature this is 2.6 pixels of the
+> check, and in the bottom right corner 7. A small signature in that corner of an A4 page –
+> the most likely thing anyone does with this feature – would have been refused. It was
+> measured with a black block placed at a known spot, its edges read off Android's drawing:
+> 6.2 to 6.8 pixels from where the file says, where "fitted into whole points" predicts 6.1
+> to 6.9, and none on a page of 612 × 792 points. The check now also looks where a renderer
+> that fits the page draws the signature. Guarded by
+> `RenderComparisonTest.aSignatureInTheCornerOfAnA4PageIsFoundWhicheverWayTheRendererDrawsThePage`
+> and `aPageThatIsNotWholePointsIsLookedAtBothWaysARendererMayDrawIt`, by a new fixture,
+> `a4_turned.pdf` (A4 pages upright, turned each way and cropped), and on devices by
+> `theSaveVerifierSees…`, which now signs small in the bottom right corner of every page.
+> The first comparison, at two pixels to the point, had been too coarse to show it: its
+> largest value, 16 %, had been at just such a spot.
+>
+> **Regression note.** The first run on Android 7 – once its turned pages were put right
+> (see "Opening and viewing") – measured 24 % for thin-pen signatures in the upper half of
+> a letter on A4, where Android 14 had measured under 10 % for the same ones. All were
+> accepted; the limit is 30 %. Android 7, it turned out, had drawn every one of them exactly
+> where the file says. It was the check that looked somewhere else. Android 7 draws a page
+> that is not whole points in size true to size, Android 14 fitted into whole points, and
+> the check looked in the "fitted" place first and took the first place in which the picture
+> was close enough. In the corner of a page the two places are seven pixels apart, and only
+> the right one will do. In the middle of a page they are a pixel or two apart, and a
+> signature passes in the wrong one, measured as a quarter off. Nothing wrong was accepted
+> because of it – but a signature that Android 7 had drawn a little less exactly than these
+> would have been refused there for no reason, and the figures the limit rests on were not
+> the device's. The check now measures the picture in both places every time and takes the
+> one where it fits best, and remembers nothing from one signature to the next; on the same
+> pages Android 7 measures at most 7.4 %. Guarded by
+> `RenderComparisonTest.aPictureIsMeasuredWhereItFitsBestAndNotInTheFirstPlaceThatWillDo`
+> (a thin-pen signature two pixels from the other place: 17 % there, 4 % where it is) and
+> on devices by `theSaveVerifierSees…`, whose rule that honest signatures stay under three
+> quarters of the limit is what failed.
 
 ---
 

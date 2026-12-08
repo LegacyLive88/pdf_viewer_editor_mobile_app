@@ -1,10 +1,12 @@
 package io.github.legacylive88.simplepdfs
 
 import android.app.Application
+import android.content.Context
 import android.graphics.Bitmap
 import android.net.Uri
 import androidx.annotation.PluralsRes
 import androidx.annotation.StringRes
+import androidx.core.content.edit
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import io.github.legacylive88.simplepdfs.doc.DocumentSource
@@ -20,10 +22,14 @@ import io.github.legacylive88.simplepdfs.pdfcore.PdfPoint
 import io.github.legacylive88.simplepdfs.pdfcore.PdfSession
 import io.github.legacylive88.simplepdfs.pdfcore.Quad
 import io.github.legacylive88.simplepdfs.pdfcore.SaveVerifier
+import io.github.legacylive88.simplepdfs.pdfcore.StampImage
 import io.github.legacylive88.simplepdfs.pdfcore.TextSelection
 import io.github.legacylive88.simplepdfs.render.PageRasterizer
 import io.github.legacylive88.simplepdfs.render.PasswordProtectedException
 import io.github.legacylive88.simplepdfs.render.PlatformRasterizer
+import io.github.legacylive88.simplepdfs.sign.PictureReader
+import io.github.legacylive88.simplepdfs.sign.SignaturePicture
+import io.github.legacylive88.simplepdfs.sign.SignatureStore
 import io.github.legacylive88.simplepdfs.view.PdfPagesView
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
@@ -47,6 +53,7 @@ import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import kotlin.math.abs
+import kotlin.math.min
 
 private const val TAG = "SimplePdfs"
 
@@ -85,6 +92,31 @@ data class UiState(
     /** Bumped when pages were added or removed; [showPage] is the page to bring into view then. */
     val structureVersion: Int = 0,
     val showPage: Int = 0,
+    /** Sign is switched on: a tap on a page puts the signature there. */
+    val signMode: Boolean = false,
+    /** Which of [DocumentViewModel.SIGNATURE_SIZES] a signature is placed in. */
+    val signSize: Int = DocumentViewModel.DEFAULT_SIGNATURE_SIZE,
+)
+
+/**
+ * What the "Your signature" dialog shows.
+ *
+ * @property image the signature as it would be placed; null when there is none
+ * @property isNew [image] was made from a picture chosen just now and is not kept yet
+ * @property canRemovePaper the chosen picture is at hand, so its paper can be taken away or left
+ * @property removePaper whether the paper was taken away to make [image]
+ * @property busy a picture is being read or worked on
+ * @property error what went wrong with the picture that was chosen, or 0
+ * @property kept a signature is kept on this device
+ */
+data class SignatureDraft(
+    val image: StampImage? = null,
+    val isNew: Boolean = false,
+    val canRemovePaper: Boolean = false,
+    val removePaper: Boolean = true,
+    val busy: Boolean = false,
+    @param:StringRes val error: Int = 0,
+    val kept: Boolean = false,
 )
 
 /** One-off things for the screen to do. */
@@ -129,6 +161,7 @@ class DocumentViewModel(
     private val rasterizers: PageRasterizer.Factory,
     private val verifier: SaveVerifier?,
     private val ioDispatcher: CoroutineDispatcher,
+    private val pictures: PictureReader = PictureReader.platform(app),
 ) : AndroidViewModel(app), PdfPagesView.PageSource {
 
     /** Used by the framework: the real renderer and verifier. */
@@ -185,10 +218,38 @@ class DocumentViewModel(
 
         /** Kinds of content the reader has been told are not displayed. */
         val warnedKinds: MutableSet<AnnotationKind> = java.util.Collections.synchronizedSet(HashSet())
+
+        /** The signature that was placed last, for as long as it is the last edit. Engine thread only. */
+        var lastSignature: Signed? = null
     }
+
+    /**
+     * A signature on a page.
+     *
+     * @property centre where it was asked for, in the engine's page coordinates
+     * @property step which of [SIGNATURE_SIZES] it has
+     * @property depth [PdfSession.undoDepth] right after it was placed
+     * @property warned what the reader was told lies over it
+     */
+    private class Signed(
+        val page: Int,
+        val centre: PdfPoint,
+        val step: Int,
+        val image: StampImage,
+        val depth: Int,
+        val warned: Set<AnnotationKind>,
+    )
 
     private var doc: OpenDocument? = null
     private var openJob: Job? = null
+
+    /** The state for another document, or none: what belongs to the device rather than to a document stays. */
+    private fun UiState.fresh(
+        phase: Phase = Phase.EMPTY,
+        title: String = "",
+        @StringRes error: Int = 0,
+        toolsVisible: Boolean = this.toolsVisible,
+    ) = UiState(phase = phase, title = title, error = error, toolsVisible = toolsVisible, signSize = signSize)
 
     /** URI of the open document, for restoring after the process was killed. */
     val currentUri: Uri? get() = doc?.source?.uri
@@ -215,7 +276,7 @@ class DocumentViewModel(
         openJob?.cancel()
         closeDocument()
         val source = DocumentSource(getApplication(), uri)
-        _state.value = UiState(phase = Phase.OPENING, title = source.displayName, toolsVisible = _state.value.toolsVisible)
+        _state.update { it.fresh(phase = Phase.OPENING, title = source.displayName) }
 
         openJob = viewModelScope.launch {
             val workDir = File(File(getApplication<Application>().cacheDir, "documents"), "doc-" + System.nanoTime())
@@ -272,7 +333,7 @@ class DocumentViewModel(
     private suspend fun fail(workDir: File, rasterizer: PageRasterizer?, @StringRes error: Int, title: String) {
         rasterizer?.let { r -> withContext(renderThread) { r.close() } }
         withContext(ioDispatcher) { workDir.deleteRecursively() }
-        _state.update { UiState(phase = Phase.FAILED, title = title, error = error, toolsVisible = true) }
+        _state.update { it.fresh(phase = Phase.FAILED, title = title, error = error, toolsVisible = true) }
     }
 
     /** Working copies of documents from earlier runs are of no further use. */
@@ -376,12 +437,12 @@ class DocumentViewModel(
     /** Closes the document and returns to the start screen. */
     fun closeDocument() {
         val d = doc ?: run {
-            if (_state.value.phase != Phase.EMPTY) _state.value = UiState(toolsVisible = _state.value.toolsVisible)
+            if (_state.value.phase != Phase.EMPTY) _state.update { it.fresh() }
             return
         }
         doc = null
         d.closed = true
-        _state.value = UiState(toolsVisible = _state.value.toolsVisible)
+        _state.update { it.fresh() }
         release(d)
     }
 
@@ -514,7 +575,10 @@ class DocumentViewModel(
             _state.update { it.copy(selectMode = SelectMode.OFF, anchorPage = -1, anchorQuads = emptyList()) }
         } else {
             _state.update {
-                it.copy(selectMode = SelectMode.FIRST_POINT, selection = null, anchorPage = -1, anchorQuads = emptyList())
+                it.copy(
+                    selectMode = SelectMode.FIRST_POINT, selection = null, anchorPage = -1, anchorQuads = emptyList(),
+                    signMode = false,
+                )
             }
         }
     }
@@ -536,6 +600,10 @@ class DocumentViewModel(
      */
     fun onTap(pageIndex: Int, x: Float, y: Float) {
         val s = _state.value
+        if (s.signMode) {
+            placeSignature(pageIndex, x, y)
+            return
+        }
         if (s.selectMode == SelectMode.OFF) {
             if (s.selection != null) clearSelection()
             return
@@ -610,6 +678,8 @@ class DocumentViewModel(
     /** A double tap on a page. While selecting, it simply counts as a tap. */
     fun onDoubleTap(pageIndex: Int, x: Float, y: Float) {
         val s = _state.value
+        // while signing, the second of two quick taps is a slip, not another signature
+        if (s.signMode) return
         if (s.selectMode != SelectMode.OFF) {
             onTap(pageIndex, x, y)
             return
@@ -653,6 +723,322 @@ class DocumentViewModel(
             }
             if (result.changed) Refresh.Content(paragraph.pageIndex) else null
         }
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Sign: a picture of a signature, placed where the page is tapped
+    // ---------------------------------------------------------------------------------------------
+
+    private val signatureStore = SignatureStore(app)
+    private val settings = app.getSharedPreferences("settings", Context.MODE_PRIVATE)
+
+    /** The signature that is placed. Written on the main thread only. */
+    @Volatile
+    private var signature: StampImage? = null
+
+    /** The picture chosen in the dialog, as it was read, while the dialog is open. */
+    private var chosenPicture: StampImage? = null
+    private var draftJob: Job? = null
+
+    private val _signatureDraft = MutableStateFlow<SignatureDraft?>(null)
+
+    /** What the "Your signature" dialog shows; null while it is closed. */
+    val signatureDraft: StateFlow<SignatureDraft?> = _signatureDraft
+
+    /** What is kept on the device is fetched once, in the background. */
+    private val signatureLoaded: Job = viewModelScope.launch {
+        val (kept, size) = withContext(ioDispatcher) {
+            Pair(signatureStore.load(), settings.getInt(KEY_SIGNATURE_SIZE, DEFAULT_SIGNATURE_SIZE))
+        }
+        signature = kept
+        _state.update { it.copy(signSize = size.coerceIn(0, SIGNATURE_SIZES.lastIndex)) }
+    }
+
+    /** The Sign button: starts placing signatures, or stops. Without a signature yet, asks for one first. */
+    fun toggleSignMode() {
+        val s = _state.value
+        if (s.phase != Phase.READY) return
+        if (s.signMode) {
+            stopSigning()
+            return
+        }
+        viewModelScope.launch {
+            signatureLoaded.join()
+            if (signature == null) editSignature() else startSigning()
+        }
+    }
+
+    private fun startSigning() = _state.update {
+        if (it.phase != Phase.READY || signature == null) {
+            it
+        } else {
+            it.copy(signMode = true, selectMode = SelectMode.OFF, anchorPage = -1, anchorQuads = emptyList(), selection = null)
+        }
+    }
+
+    fun stopSigning() = _state.update { it.copy(signMode = false) }
+
+    /** Opens the "Your signature" dialog. */
+    fun editSignature() {
+        viewModelScope.launch {
+            signatureLoaded.join()
+            if (_signatureDraft.value == null) {
+                chosenPicture = null
+                _signatureDraft.value = SignatureDraft(image = signature, kept = signature != null)
+            }
+        }
+    }
+
+    /**
+     * A picture was chosen to make the signature from. It is read and worked on in the
+     * background; the dialog shows the result, and nothing is kept until it is accepted.
+     */
+    fun choosePicture(uri: Uri) {
+        draftJob?.cancel()
+        chosenPicture = null
+        // Also reached without the dialog: when Android had to restart the app while the
+        // file screen was showing, the chosen picture is all that comes back.
+        val before = _signatureDraft.value ?: SignatureDraft(image = signature, kept = signature != null)
+        _signatureDraft.value = before.copy(busy = true, error = 0)
+        draftJob = viewModelScope.launch {
+            signatureLoaded.join()
+            var picture: StampImage? = null
+            var made: StampImage? = null
+            var removePaper = true
+            try {
+                withContext(ioDispatcher) {
+                    val read = pictures.read(uri)
+                    picture = read
+                    // a picture that is see-through already has no paper to take away
+                    removePaper = !SignaturePicture.hasTransparency(read)
+                    made = SignaturePicture.make(read, removePaper)
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                logFailure("signature picture", e)
+            } catch (e: OutOfMemoryError) {
+                logFailure("signature picture", e)
+                picture = null
+            }
+            chosenPicture = picture
+            _signatureDraft.update { draft ->
+                when {
+                    draft == null -> null
+                    // nothing could be read: what was there before stays
+                    picture == null -> SignatureDraft(
+                        image = signature, kept = signature != null, error = R.string.err_picture_unreadable,
+                    )
+                    else -> SignatureDraft(
+                        image = made, isNew = made != null, canRemovePaper = true, removePaper = removePaper,
+                        error = if (made == null) R.string.err_signature_empty else 0, kept = signature != null,
+                    )
+                }
+            }
+            if (_signatureDraft.value == null) chosenPicture = null
+        }
+    }
+
+    /** The switch "Remove the paper" in the dialog: makes the signature again from the chosen picture. */
+    fun setRemovePaper(remove: Boolean) {
+        val picture = chosenPicture ?: return
+        val draft = _signatureDraft.value ?: return
+        if (draft.busy || draft.removePaper == remove) return
+        _signatureDraft.value = draft.copy(busy = true, removePaper = remove, error = 0)
+        draftJob = viewModelScope.launch {
+            val made = try {
+                withContext(ioDispatcher) { SignaturePicture.make(picture, remove) }
+            } catch (e: OutOfMemoryError) {
+                logFailure("signature picture", e)
+                null
+            }
+            _signatureDraft.update {
+                it?.copy(
+                    image = made, isNew = made != null, busy = false,
+                    error = if (made == null) R.string.err_signature_empty else 0,
+                )
+            }
+        }
+    }
+
+    /** "Use": the signature in the dialog is the one that is placed from now on, and placing starts. */
+    fun useSignature() {
+        val draft = _signatureDraft.value ?: return
+        val image = draft.image ?: return
+        if (draft.busy) return
+        if (!draft.isNew) {
+            closeSignatureDraft()
+            startSigning()
+            return
+        }
+        _signatureDraft.value = draft.copy(busy = true)
+        draftJob = viewModelScope.launch {
+            val kept = try {
+                withContext(ioDispatcher + NonCancellable) { signatureStore.save(image) }
+                true
+            } catch (e: Exception) {
+                logFailure("keep signature", e)
+                false
+            }
+            // It can be used now even if it could not be kept for next time.
+            signature = image
+            closeSignatureDraft()
+            if (!kept) message(R.string.msg_signature_not_kept, long = true)
+            startSigning()
+        }
+    }
+
+    /** The dialog was closed without accepting what it showed. */
+    fun cancelSignature() {
+        draftJob?.cancel()
+        closeSignatureDraft()
+    }
+
+    private fun closeSignatureDraft() {
+        chosenPicture = null
+        _signatureDraft.value = null
+    }
+
+    /** "Remove from this device": the kept signature is forgotten. What was placed in documents stays there. */
+    fun removeSignature() {
+        draftJob?.cancel()
+        chosenPicture = null
+        signature = null
+        _state.update { it.copy(signMode = false) }
+        _signatureDraft.update { if (it == null) null else SignatureDraft() }
+        viewModelScope.launch {
+            signatureLoaded.join()
+            withContext(ioDispatcher + NonCancellable) { signatureStore.clear() }
+        }
+        message(R.string.msg_signature_removed)
+    }
+
+    /**
+     * Puts the signature on a page, its middle where the page was tapped ([x], [y] in the
+     * page view's page coordinates) – or as near to it as the page's edges allow.
+     */
+    fun placeSignature(pageIndex: Int, x: Float, y: Float) {
+        val image = signature ?: return
+        val d = doc ?: return
+        val s = _state.value
+        if (!s.signMode) return
+        val step = s.signSize
+        edit { session ->
+            val k = coordinateScale(d, session, pageIndex)
+            val placed = place(d, session, image, pageIndex, PdfPoint(x / k, y / k), step, emptySet()) ?: return@edit null
+            d.lastSignature = placed
+            Refresh.Content(pageIndex)
+        }
+    }
+
+    /**
+     * Places [image] and tells the reader what they need to know about the spot. Engine thread.
+     *
+     * A signature becomes part of the page, and PDF viewers draw form fields, stamps and
+     * notes on top of the page. Where one of those lies, the signature is under it. If this
+     * device draws it, the reader sees that for themselves – and when it hides the signature
+     * altogether, the check of the result refuses the edit. If this device does not draw it,
+     * the signature looks fine here and may be covered elsewhere: that has to be said.
+     *
+     * @param told kinds the reader has been warned about at this spot already
+     * @return null when nothing was placed and the reader has been told why
+     */
+    private fun place(
+        d: OpenDocument, session: PdfSession, image: StampImage, page: Int, centre: PdfPoint, step: Int,
+        told: Set<AnnotationKind>,
+    ): Signed? {
+        val size = session.pageSize(page)
+        val width = SIGNATURE_SIZES[step] * min(size.width, size.height)
+        val height = width * SIGNATURE_HEIGHT
+        val box = session.imageBox(page, centre, width, height, image)
+        val over = session.annotationKindsOver(page, box)
+        val drawn = d.rasterizer.drawnAnnotationKinds
+        try {
+            session.placeImage(page, centre, width, height, image)
+        } catch (e: PdfEditException) {
+            val hiding = over.filter { it in drawn }
+            if (e.reason == PdfEditException.Reason.VERIFICATION_FAILED && hiding.isNotEmpty()) {
+                logFailure("sign (${e.reason})", e)
+                message(R.string.msg_sign_hidden, spotNames(hiding), long = true)
+                return null
+            }
+            throw e
+        }
+        val unseen = over.filter { it !in drawn }
+        if (unseen.any { it !in told }) message(R.string.msg_sign_under, spotNames(unseen), long = true, undoable = true)
+        return Signed(page, centre, step, image, session.undoDepth, told + unseen)
+    }
+
+    /** "a form field and a stamp": what lies at a spot, for a sentence. */
+    private fun spotNames(kinds: Collection<AnnotationKind>): String {
+        val names = AnnotationKind.entries.filter { it in kinds }.map { kind ->
+            getApplication<Application>().getString(
+                when (kind) {
+                    AnnotationKind.FORM_FIELD -> R.string.spot_form_field
+                    AnnotationKind.NOTE -> R.string.spot_note
+                    AnnotationKind.STAMP -> R.string.spot_stamp
+                    AnnotationKind.DRAWING -> R.string.spot_drawing
+                    AnnotationKind.OTHER -> R.string.spot_other
+                },
+            )
+        }
+        return if (names.size == 1) {
+            names[0]
+        } else {
+            getApplication<Application>().getString(R.string.list_and, names.dropLast(1).joinToString(", "), names.last())
+        }
+    }
+
+    /**
+     * Smaller or Larger: changes the size signatures are placed in. The signature placed
+     * last, if nothing has been done since, is placed again in the new size: this is how its
+     * size is adjusted after seeing it on the page.
+     */
+    fun resizeSignature(larger: Boolean) {
+        val s = _state.value
+        val step = (s.signSize + if (larger) 1 else -1).coerceIn(0, SIGNATURE_SIZES.lastIndex)
+        if (step == s.signSize || s.working) return
+        setSignatureSize(step)
+        val d = doc ?: return
+        edit { session ->
+            val last = d.lastSignature
+            if (last == null || last.step == step || session.undoDepth != last.depth || session.lastEditKind != EditKind.IMAGE_PLACED) {
+                return@edit null
+            }
+            session.undo()
+            cutBack(session)
+            // From here on the document has changed, whatever happens next: nothing may leave
+            // this block except by its end, where the screen is told to look again.
+            var now: Signed? = null
+            var failed = false
+            try {
+                now = place(d, session, last.image, last.page, last.centre, step, last.warned)
+            } catch (e: Exception) {
+                logFailure("resize signature", e)
+                failed = true
+            }
+            if (now == null) {
+                // not in the new size, then: back to the size it had
+                now = try {
+                    place(d, session, last.image, last.page, last.centre, last.step, last.warned)
+                } catch (e: Exception) {
+                    logFailure("restore signature", e)
+                    null
+                }
+                setSignatureSize(last.step)
+                when {
+                    now == null -> message(R.string.msg_sign_lost, long = true)
+                    failed -> message(R.string.msg_sign_size_failed, long = true)
+                }
+            }
+            d.lastSignature = now
+            Refresh.Content(last.page, reveal = true)
+        }
+    }
+
+    private fun setSignatureSize(step: Int) {
+        _state.update { it.copy(signSize = step) }
+        settings.edit { putInt(KEY_SIGNATURE_SIZE, step) }
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -815,6 +1201,15 @@ class DocumentViewModel(
         fun update(change: (UiState) -> UiState) {
             if (doc === d) _state.update(change)
         }
+
+        /**
+         * To be called when an edit made the document's file shorter and goes on to add to it:
+         * what the user's file has in common with it ends where it was cut (see
+         * [OpenDocument.shared]).
+         */
+        fun cutBack(session: PdfSession) {
+            d.shared = minOf(d.shared, session.currentFile.length())
+        }
     }
 
     /** What the screen has to do after an edit. */
@@ -919,6 +1314,7 @@ class DocumentViewModel(
                     PdfEditException.Reason.LAST_PAGE -> error = R.string.msg_last_page
                     PdfEditException.Reason.SOURCE_UNREADABLE -> error = R.string.msg_add_pdf_unreadable
                     PdfEditException.Reason.SOURCE_PROTECTED -> error = R.string.msg_add_pdf_protected
+                    PdfEditException.Reason.PAGE_CONTENT_UNREADABLE -> error = R.string.msg_sign_page_unreadable
                     else -> error = R.string.msg_edit_failed
                 }
                 // A failed edit rolled the engine back; what the screen shows is still correct,
@@ -1269,9 +1665,23 @@ class DocumentViewModel(
         android.util.Log.w(TAG, "$what failed: $chain")
     }
 
-    private companion object {
+    companion object {
         /** How many newly added pages are measured before the screen is updated. */
-        const val MEASURE_AT_ONCE = 40
+        private const val MEASURE_AT_ONCE = 40
+
+        /**
+         * The widths a signature can be placed in, as shares of the page's shorter side: on a
+         * sheet of A4 or Letter from about 2 cm to about 10 cm, each step a quarter more.
+         */
+        val SIGNATURE_SIZES: FloatArray = floatArrayOf(0.10f, 0.125f, 0.155f, 0.195f, 0.24f, 0.30f, 0.375f, 0.47f)
+
+        /** About 5 cm wide on A4 or Letter: the size of a signature written with a pen. */
+        const val DEFAULT_SIGNATURE_SIZE = 4
+
+        /** How high a signature may be for its width; a picture that is higher is placed narrower. */
+        private const val SIGNATURE_HEIGHT = 0.45f
+
+        private const val KEY_SIGNATURE_SIZE = "signature_size"
     }
 
     private fun safeFileName(name: String): String {

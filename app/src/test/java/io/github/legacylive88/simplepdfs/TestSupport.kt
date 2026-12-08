@@ -14,6 +14,7 @@ import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.pdmodel.encryption.InvalidPasswordException
 import io.github.legacylive88.simplepdfs.pdfcore.AnnotationKind
 import io.github.legacylive88.simplepdfs.pdfcore.SaveVerifier
+import io.github.legacylive88.simplepdfs.pdfcore.StampImage
 import io.github.legacylive88.simplepdfs.render.PageRasterizer
 import io.github.legacylive88.simplepdfs.render.PasswordProtectedException
 import org.robolectric.Shadows.shadowOf
@@ -50,6 +51,9 @@ class FakeRasterizer(
 
         /** Set to make the renderer see fewer pages than the file has, as with a damaged page list. */
         var pageLimit = Int.MAX_VALUE
+
+        /** The file that was opened last: after an edit, the app's own copy of the document. */
+        @Volatile var lastOpened: File? = null
         override fun open(file: File): PageRasterizer {
             val sizes = try {
                 PDDocument.load(file).use { doc ->
@@ -69,6 +73,7 @@ class FakeRasterizer(
                 throw IOException("not a PDF", e)
             }
             synchronized(log) { log.add("open ${file.name}") }
+            lastOpened = file
             return FakeRasterizer(file, sizes.take(pageLimit), log, drawnAnnotationKinds)
         }
     }
@@ -91,6 +96,36 @@ val reloadVerifier = SaveVerifier { candidate, previous, check ->
             }
         }
     }
+}
+
+/**
+ * A photo of a signature, as a phone takes it: a wave of ink with soft edges on a sheet of
+ * paper that is not quite white.
+ *
+ * @param paper the colour of the sheet, or null for a picture that has no background at all
+ *   (see-through wherever there is no ink)
+ */
+fun signaturePhoto(width: Int = 400, height: Int = 200, paper: Int? = 0xE6E6E6, ink: Int = 0x1A237E): StampImage {
+    val pixels = IntArray(width * height)
+    val period = width / 3.0
+    for (y in 0 until height) for (x in 0 until width) {
+        val inside = x >= width / 8 && x < width - width / 8
+        val wave = height / 2.0 + height / 4.0 * kotlin.math.sin((x - width / 8) * 2 * Math.PI / period)
+        val slope = height / 4.0 * 2 * Math.PI / period * kotlin.math.cos((x - width / 8) * 2 * Math.PI / period)
+        val distance = kotlin.math.abs(y - wave) / kotlin.math.sqrt(1 + slope * slope)
+        val cover = if (inside) (3.5 - distance).coerceIn(0.0, 1.0) else 0.0
+        pixels[y * width + x] = if (paper == null) {
+            ((cover * 255).toInt() shl 24) or ink
+        } else {
+            var pixel = 0xFF shl 24
+            for (shift in intArrayOf(16, 8, 0)) {
+                val value = ((paper shr shift) and 0xFF) * (1 - cover) + ((ink shr shift) and 0xFF) * cover
+                pixel = pixel or (value.toInt() shl shift)
+            }
+            pixel
+        }
+    }
+    return StampImage(width, height, pixels)
 }
 
 /** Runs queued main-thread work until [condition] holds. */

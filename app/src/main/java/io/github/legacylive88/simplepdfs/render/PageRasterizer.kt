@@ -2,11 +2,14 @@ package io.github.legacylive88.simplepdfs.render
 
 import android.graphics.Bitmap
 import android.graphics.Color
-import android.graphics.Matrix
 import android.graphics.pdf.PdfRenderer
 import android.os.ParcelFileDescriptor
+import android.os.SystemClock
 import androidx.core.graphics.createBitmap
 import io.github.legacylive88.simplepdfs.pdfcore.AnnotationKind
+import io.github.legacylive88.simplepdfs.pdfcore.PageFrames
+import io.github.legacylive88.simplepdfs.pdfcore.PageSize
+import io.github.legacylive88.simplepdfs.pdfcore.PlacedPicture
 import io.github.legacylive88.simplepdfs.pdfcore.SaveVerifier
 import java.io.Closeable
 import java.io.File
@@ -55,9 +58,17 @@ class PasswordProtectedException : Exception("This PDF is password protected")
 class PlatformRasterizer private constructor(
     private val renderer: PdfRenderer,
     override val drawnAnnotationKinds: Set<AnnotationKind>,
+    /**
+     * How each page is turned and cut for display, where the renderer has to be told
+     * (Android 7, see [TurnedPages]); null where it works that out itself.
+     */
+    private val frames: PageFrames?,
 ) : PageRasterizer {
 
     override val pageCount: Int = renderer.pageCount
+
+    /** What the renderer is told about each page that was drawn so far; null for "nothing". */
+    private val told = HashMap<Int, FloatArray?>()
 
     override fun pageSize(pageIndex: Int): FloatArray = renderer.openPage(pageIndex).use { page ->
         floatArrayOf(page.width.toFloat(), page.height.toFloat())
@@ -66,12 +77,20 @@ class PlatformRasterizer private constructor(
     override fun render(pageIndex: Int, bitmap: Bitmap, scale: Float, offsetX: Float, offsetY: Float) {
         // A PDF page has no background of its own.
         bitmap.eraseColor(Color.WHITE)
+        val turned = correction(pageIndex)
         renderer.openPage(pageIndex).use { page ->
-            val matrix = Matrix()
-            matrix.setScale(scale, scale)
-            matrix.postTranslate(-offsetX, -offsetY)
-            page.render(bitmap, null, matrix, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+            page.render(bitmap, null, TurnedPages.transform(turned, scale, offsetX, offsetY), PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
         }
+    }
+
+    @Synchronized
+    private fun correction(pageIndex: Int): FloatArray? {
+        val frames = frames ?: return null
+        if (told.containsKey(pageIndex)) return told[pageIndex]
+        // A page the engine cannot make out is drawn as the renderer draws it left to itself.
+        val made = frames.frame(pageIndex)?.let { TurnedPages.correction(it) }
+        told[pageIndex] = made
+        return made
     }
 
     override fun close() {
@@ -79,6 +98,7 @@ class PlatformRasterizer private constructor(
             renderer.close()
         } catch (_: Exception) {
         }
+        frames?.close()
     }
 
     companion object {
@@ -91,8 +111,9 @@ class PlatformRasterizer private constructor(
             try {
                 // On success the renderer owns the descriptor and closes it.
                 val renderer = RendererFactory.create(pfd, scratchDir)
-                // What this device's renderer draws besides page content is measured, not assumed.
-                return PlatformRasterizer(renderer, AnnotationProbe.drawnKinds(scratchDir))
+                // What this device's renderer draws besides page content is measured, not assumed;
+                // and so is whether it has to be told how a page is turned.
+                return PlatformRasterizer(renderer, AnnotationProbe.drawnKinds(scratchDir), framesFor(file, scratchDir, renderer.pageCount))
             } catch (e: SecurityException) {
                 closeQuietly(pfd)
                 throw PasswordProtectedException()
@@ -103,6 +124,26 @@ class PlatformRasterizer private constructor(
                 closeQuietly(pfd)
                 throw IOException(e.message ?: "Cannot read this PDF", e)
             }
+        }
+
+        /**
+         * The page frames of [file] as the engine reads them, on a device whose renderer has
+         * to be told ([TurnedPages.rendererForgetsFrames]); null everywhere else, and when the
+         * engine cannot read the file or counts other pages than the renderer: then pages are
+         * drawn as the renderer draws them left to itself.
+         */
+        private fun framesFor(file: File, scratchDir: File, pageCount: Int): PageFrames? {
+            if (!TurnedPages.rendererForgetsFrames(scratchDir)) return null
+            val frames = try {
+                PageFrames.open(file, scratchDir)
+            } catch (_: Throwable) {
+                return null
+            }
+            if (frames.pageCount != pageCount) {
+                frames.close()
+                return null
+            }
+            return frames
         }
 
         private fun closeQuietly(pfd: ParcelFileDescriptor) {
@@ -157,6 +198,17 @@ class PlatformRasterizer private constructor(
                         if (different > pictures.tolerated) {
                             throw IOException("The edit would also change other parts of page ${change.pageIndex + 1} ($different pixels differ)")
                         }
+                        val picture = change.picture
+                        if (picture != null) {
+                            val off = pictureError(old, after, change.pageIndex, picture, change.pageSize, unitScale)
+                            lastPictureError = off
+                            // (written so that a figure that is no number does not pass either)
+                            if (!(off <= RenderComparison.PICTURE_TOLERANCE)) {
+                                throw IOException(
+                                    "The picture would not show on page ${change.pageIndex + 1} as it should (off by ${(off * 100).toInt()}%)",
+                                )
+                            }
+                        }
                     }
                     for (pair in check.unchanged) {
                         val old = before ?: open(previous).also { before = it }
@@ -181,8 +233,100 @@ class PlatformRasterizer private constructor(
             }
         }
 
+        /**
+         * Draws the part of the page where a picture was placed, before and after, in the
+         * same number of pixels whatever its size on the page ([PICTURE_SIDE]), and measures
+         * how far the result is from the picture laid over what was there (see
+         * [RenderComparison.pictureError]).
+         *
+         * Where on the drawing that is depends on how the renderer lays out a page whose size
+         * is not a whole number of points ([RenderComparison.placesAsDrawn]): the picture
+         * counts as shown if it is in either place. At the scale of this check the two are up
+         * to seven pixels apart, in the corner where most signatures go.
+         */
+        @Throws(IOException::class)
+        private fun pictureError(
+            old: PlatformRasterizer, new: PlatformRasterizer, pageIndex: Int, picture: PlacedPicture, pageSize: PageSize, unitScale: Float,
+        ): Float {
+            val began = SystemClock.elapsedRealtime()
+            val size = new.pageSize(pageIndex)
+            val box = picture.box
+            // as fitted into whole points and as true to size – or the one place there is
+            val places = RenderComparison.placesAsDrawn(
+                box.left, box.top, box.right, box.bottom, pageSize.width, pageSize.height, size[0], size[1], unitScale,
+            )
+            // the part to draw: the picture, wherever it may be, and a little around it, as far as the page goes
+            val fromX = maxOf(0f, places.minOf { it[0] } - PICTURE_MARGIN)
+            val fromY = maxOf(0f, places.minOf { it[1] } - PICTURE_MARGIN)
+            val toX = minOf(size[0], places.maxOf { it[2] } + PICTURE_MARGIN)
+            val toY = minOf(size[1], places.maxOf { it[3] } + PICTURE_MARGIN)
+            if (toX - fromX < 1f || toY - fromY < 1f) throw IOException("The picture is not on page ${pageIndex + 1}")
+            val scale = minOf(PICTURE_SCALE_MAX, PICTURE_SIDE / maxOf(toX - fromX, toY - fromY))
+            val width = maxOf(1, kotlin.math.ceil((toX - fromX) * scale).toInt())
+            val height = maxOf(1, kotlin.math.ceil((toY - fromY) * scale).toInt())
+            val before = IntArray(width * height)
+            val after = IntArray(width * height)
+            val bitmap = createBitmap(width, height)
+            try {
+                old.render(pageIndex, bitmap, scale, fromX * scale, fromY * scale)
+                bitmap.getPixels(before, 0, width, 0, 0, width, height)
+                new.render(pageIndex, bitmap, scale, fromX * scale, fromY * scale)
+                bitmap.getPixels(after, 0, width, 0, 0, width, height)
+            } finally {
+                bitmap.recycle()
+            }
+            val seen = RenderComparison.lookForPicture(
+                before, after, width, height, picture.image,
+                places.map { floatArrayOf((it[0] - fromX) * scale, (it[1] - fromY) * scale, (it[2] - fromX) * scale, (it[3] - fromY) * scale) },
+            )
+            lastPictureErrorWherePlaced = seen.offWherePlaced
+            lastPictureDrawnFitted = if (places.size > 1) seen.place == 0 else null
+            lastPictureCheckMillis = SystemClock.elapsedRealtime() - began
+            return seen.off
+        }
+
+        /**
+         * What the last check of a placed picture measured, for the tests that calibrate
+         * [RenderComparison.PICTURE_TOLERANCE] on real devices.
+         */
+        @Volatile
+        internal var lastPictureError = Float.NaN
+
+        /** The same before a pixel around the place was looked at; equal to it when that was not needed. */
+        @Volatile
+        internal var lastPictureErrorWherePlaced = Float.NaN
+
+        /** How long that check took, in milliseconds: drawing the part of the page twice and comparing. */
+        @Volatile
+        internal var lastPictureCheckMillis = 0L
+
+        /**
+         * Where that check found the picture, on a page whose size is not a whole number of
+         * points: where a renderer that fits the page into whole points draws it (true), or
+         * where one that draws the page true to size does (false). Null where the two are the
+         * same place. This is how the tests learn which of the two a device does; the check
+         * itself looks in both places every time and keeps nothing from one time to the next.
+         */
+        @Volatile
+        internal var lastPictureDrawnFitted: Boolean? = null
+
         private const val COMPARE_WIDTH = 520f
         private const val COMPARE_MAX_HEIGHT = 1400f
+
+        /** Points drawn around a placed picture when it is checked. */
+        private const val PICTURE_MARGIN = 4f
+
+        /**
+         * Pixels the part of the page with a placed picture is drawn on, along its longer
+         * side, when it is checked. Sizes are relative to the page, so a small signature on a
+         * small page may be a few points wide; drawn at a fixed scale it would be a few
+         * pixels of thinned-out lines, where one pixel more or less is a large share. Every
+         * picture is looked at in about the same number of pixels instead.
+         */
+        private const val PICTURE_SIDE = 800f
+
+        /** … but no finer than this many pixels per point, which is past what the screen shows zoomed in. */
+        private const val PICTURE_SCALE_MAX = 8f
     }
 
     /** Small pictures of two pages that are expected to look alike. */

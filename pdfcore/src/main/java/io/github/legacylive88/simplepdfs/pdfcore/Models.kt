@@ -204,9 +204,40 @@ class PdfEditException(val reason: Reason, message: String, cause: Throwable? = 
         SOURCE_UNREADABLE,
         /** The document whose pages were to be added is protected (password or other restrictions). */
         SOURCE_PROTECTED,
+        /** The content of the page cannot be read well enough to add something to it safely. */
+        PAGE_CONTENT_UNREADABLE,
         /** Anything else (I/O, malformed PDF structures…). */
         FAILED,
     }
+}
+
+/**
+ * How the coordinates a page's content is written in relate to the page as it is displayed:
+ * turned by its `/Rotate`, cut to its crop box, measured from the top left corner with y
+ * running down.
+ * ```
+ * display x = a·x + c·y + e
+ * display y = b·x + d·y + f
+ * ```
+ * A renderer works this out for itself. This is for one that has to be told – see
+ * [PageFrames], and `TurnedPages` in the app for the renderer that needs it.
+ *
+ * @property width width of the page as displayed, in points
+ * @property height height of the page as displayed, in points
+ */
+class PageFrame(
+    val a: Float, val b: Float, val c: Float, val d: Float, val e: Float, val f: Float,
+    val width: Float, val height: Float,
+) {
+    /**
+     * True when the page is displayed just as it is written: not turned, and with its bottom
+     * left corner where its coordinates begin. Most pages are.
+     */
+    val isPlain: Boolean get() = a == 1f && b == 0f && c == 0f && d == -1f && e == 0f && f == height
+
+    /** Where a point of the page's own coordinates is on the displayed page. */
+    fun displayX(x: Float, y: Float): Float = a * x + c * y + e
+    fun displayY(x: Float, y: Float): Float = b * x + d * y + f
 }
 
 /**
@@ -218,6 +249,8 @@ class PdfEditException(val reason: Reason, message: String, cause: Throwable? = 
  *   paragraph, or the selection of a highlight. Everything outside it must look exactly as before.
  * @property overhang how far, in points, ink may reach beyond [area]. Glyphs overhang their
  *   boxes (italics, accents, long descenders), and the larger the type the further.
+ * @property picture set when the edit put a picture on the page: besides nothing having
+ *   changed outside [area], the picture must be there
  */
 class PageChange(
     val pageIndex: Int,
@@ -226,6 +259,7 @@ class PageChange(
     val contentChanged: Boolean,
     val area: List<Quad>,
     val overhang: Float = MIN_OVERHANG,
+    val picture: PlacedPicture? = null,
 ) {
     companion object {
         /** Overhang assumed for ordinary text sizes, in points. */
@@ -238,6 +272,34 @@ class PageChange(
         fun overhangFor(fontSize: Float): Float = (fontSize * 0.35f).coerceIn(MIN_OVERHANG, MAX_OVERHANG)
     }
 }
+
+/**
+ * A picture to put on a page with [PdfSession.placeImage].
+ *
+ * @property width number of pixels in a row
+ * @property height number of rows
+ * @property pixels row by row from the top left, each `0xAARRGGBB`. The colour is as it is,
+ *   not multiplied by the opacity (what Android's `Bitmap.getPixels` hands out). The array is
+ *   used as it is and must not be changed afterwards.
+ */
+class StampImage(val width: Int, val height: Int, val pixels: IntArray) {
+    init {
+        require(width in 1..MAX_SIDE && height in 1..MAX_SIDE) { "A picture must be 1 to $MAX_SIDE pixels wide and high" }
+        require(width.toLong() * height <= MAX_PIXELS) { "A picture may have $MAX_PIXELS pixels at most" }
+        require(pixels.size == width * height) { "A picture of $width x $height needs ${width * height} pixels" }
+    }
+
+    companion object {
+        const val MAX_SIDE = 4096
+        const val MAX_PIXELS = 4_000_000
+    }
+}
+
+/**
+ * A picture that an edit has put on a page, as told to a [SaveVerifier]: inside [box] the page
+ * must now look like the page as it was with [image] laid over it.
+ */
+class PlacedPicture(val box: Quad, val image: StampImage)
 
 /**
  * Two pages that must look the same: page [before] of the document as it was and page [after]

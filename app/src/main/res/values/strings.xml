@@ -52,6 +52,43 @@
     <string name="reason_unreadable">This PDF does not say which characters these are, so the paragraph cannot be edited</string>
     <string name="reason_direction">Right-to-left and vertical text cannot be edited yet</string>
 
+    <!-- Sign -->
+    <string name="action_sign">Sign: place your signature on the page</string>
+    <string name="label_sign">Sign</string>
+    <!-- %1$d is the size chosen, %2$d the number of sizes there are -->
+    <string name="hint_sign">Tap where your signature should go (size %1$d of %2$d)</string>
+    <string name="label_sign_smaller">Smaller</string>
+    <string name="label_sign_larger">Larger</string>
+    <string name="label_sign_picture">Signature</string>
+    <string name="action_sign_smaller">Make the signature smaller</string>
+    <string name="action_sign_larger">Make the signature larger</string>
+    <string name="action_sign_picture">Change your signature</string>
+    <string name="action_sign_done">Stop signing</string>
+    <string name="dialog_signature_title">Your signature</string>
+    <string name="dialog_signature_body">Choose a picture of your signature: a photo of it on white paper, a scan, or an image file. Wherever you then tap a page, it is placed as a picture.</string>
+    <string name="dialog_signature_note">Your signature is kept only on this device, inside this app. A picture of a signature is not a digital signature with a certificate.</string>
+    <string name="signature_none">No signature yet</string>
+    <string name="signature_preview">Your signature as it will be placed</string>
+    <string name="signature_remove_paper">Remove the paper around it</string>
+    <string name="action_choose_picture">Choose picture…</string>
+    <string name="action_use_signature">Use</string>
+    <string name="action_remove_signature">Remove from this device</string>
+    <string name="err_picture_unreadable">That file could not be read as a picture</string>
+    <string name="err_signature_empty">No signature was found in that picture. Use a dark pen on white paper, in good light.</string>
+    <string name="msg_signature_removed">Your signature was removed from this device</string>
+    <string name="msg_signature_not_kept">The signature can be used now, but could not be kept for next time</string>
+    <string name="msg_sign_page_unreadable">A signature cannot be added to this page: the way the page is written does not allow adding to it safely. The document was not changed.</string>
+    <!-- %1$s is what lies at the spot, such as "a form field" or "a stamp and a note" -->
+    <string name="msg_sign_under">Careful: at this spot the PDF has %1$s, which this app cannot display. Other PDF apps may show that on top of your signature.</string>
+    <string name="msg_sign_hidden">Your signature would not show here: the PDF has %1$s at this spot. Nothing was placed.</string>
+    <string name="msg_sign_lost">The signature could not be put back. Tap the page to place it again.</string>
+    <string name="msg_sign_size_failed">The signature could not be placed in that size, so it has the size it had</string>
+    <string name="spot_form_field">a form field</string>
+    <string name="spot_note">a note</string>
+    <string name="spot_stamp">a stamp</string>
+    <string name="spot_drawing">a drawing</string>
+    <string name="spot_other">an annotation</string>
+
     <!-- Undo -->
     <string name="msg_nothing_to_undo">There is nothing to undo</string>
     <string name="msg_undone_highlight">Undone: the highlight is gone again</string>
@@ -124,7 +161,7 @@
 
     <!-- About -->
     <string name="about_title">About</string>
-    <string name="about_body">%1$s %2$s\n\nA simple, free PDF viewer with a few tricks: select, copy, highlight, and edit paragraphs. Changes are saved straight into the PDF.\n\nBuilt with PdfBox-Android (Apache License 2.0). Edited text is written with Liberation Fonts (SIL Open Font License 1.1) and DejaVu Fonts.</string>
+    <string name="about_body">%1$s %2$s\n\nA simple, free PDF viewer with a few tricks: select, copy and highlight text, edit paragraphs, sign, delete pages and add the pages of another PDF. Changes are saved straight into the PDF, and Undo takes them back.\n\nBuilt with PdfBox-Android (Apache License 2.0). Edited text is written with Liberation Fonts (SIL Open Font License 1.1) and DejaVu Fonts.</string>
     <string name="action_ok">OK</string>
     <string name="action_licences">Open-source licences</string>
     <string name="licences_title">Open-source licences</string>

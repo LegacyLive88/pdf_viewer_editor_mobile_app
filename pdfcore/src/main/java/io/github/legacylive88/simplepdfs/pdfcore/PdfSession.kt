@@ -13,6 +13,7 @@ import io.github.legacylive88.simplepdfs.pdfcore.internal.BundledFontMapper
 import io.github.legacylive88.simplepdfs.pdfcore.internal.Exporter
 import io.github.legacylive88.simplepdfs.pdfcore.internal.FontBook
 import io.github.legacylive88.simplepdfs.pdfcore.internal.Glyph
+import io.github.legacylive88.simplepdfs.pdfcore.internal.ImageStamp
 import io.github.legacylive88.simplepdfs.pdfcore.internal.IncrementWriter
 import io.github.legacylive88.simplepdfs.pdfcore.internal.Markup
 import io.github.legacylive88.simplepdfs.pdfcore.internal.PageGeometry
@@ -104,6 +105,12 @@ class PdfSession private constructor(
 
     /** True when [undo] has something to take back. */
     val canUndo: Boolean get() = states.size > 1
+
+    /** How many edits [undo] can take back, one after the other. */
+    val undoDepth: Int get() = states.size - 1
+
+    /** What the edit was that [undo] would take back next; null when there is none. */
+    val lastEditKind: EditKind? get() = states[states.size - 1].kind
 
     /** The note this app leaves in a file it appends edits to; see [IncrementWriter.HISTORY]. */
     private fun history(): Int = doc.document.trailer?.getInt(IncrementWriter.HISTORY, 0) ?: 0
@@ -211,7 +218,6 @@ class PdfSession private constructor(
         return sb.toString()
     }
 
-    /** Highlights and other text markup on the page, for drawing on top of the rendered page. */
     /**
      * The kinds of annotation in the document other than text markup and links: form fields
      * (with what was typed into them), notes, stamps, drawings. A viewer whose renderer leaves
@@ -232,6 +238,28 @@ class PdfSession private constructor(
         return kinds
     }
 
+    /**
+     * The kinds of annotation that draw something over [box] on a page: a filled-in or framed
+     * form field, a stamp, a note, a drawing.
+     *
+     * A picture placed with [placeImage] becomes part of the page, and viewers draw
+     * annotations on top of the page. Where one of these lies over the picture it covers it,
+     * in every viewer that shows annotations of that kind – which the one the picture was
+     * placed with may not.
+     */
+    fun annotationKindsOver(pageIndex: Int, box: Quad): Set<AnnotationKind> {
+        checkOpen(); checkPage(pageIndex)
+        val kinds = java.util.EnumSet.noneOf(AnnotationKind::class.java)
+        val page = doc.getPage(pageIndex)
+        try {
+            Markup.kindsDrawnOver(page, PageGeometry.of(page), box, kinds)
+        } catch (_: Exception) {
+            // a damaged annotation list shows nothing in any viewer
+        }
+        return kinds
+    }
+
+    /** Highlights and other text markup on the page, for drawing on top of the rendered page. */
     fun markups(pageIndex: Int): List<MarkupInfo> {
         checkOpen(); checkPage(pageIndex)
         val page = doc.getPage(pageIndex)
@@ -513,6 +541,78 @@ class PdfSession private constructor(
             try {
                 source.close()
             } catch (_: Exception) {
+            }
+        }
+    }
+
+    /**
+     * Where [placeImage] would put a picture, in display space, without putting it there.
+     *
+     * @throws PdfEditException with [PdfEditException.Reason.STALE] when there is no such page
+     */
+    @Throws(PdfEditException::class)
+    fun imageBox(pageIndex: Int, center: PdfPoint, maxWidth: Float, maxHeight: Float, image: StampImage): Quad {
+        checkOpen()
+        if (pageIndex !in 0 until pageCount) {
+            throw PdfEditException(PdfEditException.Reason.STALE, "There is no such page")
+        }
+        return ImageStamp.boxFor(pageSize(pageIndex), center, maxWidth, maxHeight, image.width, image.height)
+    }
+
+    /**
+     * Puts a picture on a page, on top of what the page shows, and saves.
+     *
+     * The picture becomes part of the page's content, as if it had been printed there: every
+     * PDF viewer shows it, and none offers to move or remove it. It is drawn upright as the
+     * page is displayed, as large as fits into [maxWidth] × [maxHeight] with its proportions
+     * kept, and with its middle at [center] – or as near to it as the page allows, because the
+     * picture is kept on the page whole.
+     *
+     * The same picture placed again, on this page or another, is stored in the file only once.
+     *
+     * @return where the picture now is, in display space
+     * @throws PdfEditException with [PdfEditException.Reason.PAGE_CONTENT_UNREADABLE] when the
+     *   page's content cannot be read well enough to add to it; nothing has happened then
+     */
+    @Throws(PdfEditException::class)
+    fun placeImage(pageIndex: Int, center: PdfPoint, maxWidth: Float, maxHeight: Float, image: StampImage): Quad {
+        checkOpen()
+        requireAllowed(capabilities.canEditContent)
+        val box = imageBox(pageIndex, center, maxWidth, maxHeight, image)
+        val size = pageSize(pageIndex)
+        val before = pageText(pageIndex)
+        return transact(EditKind.IMAGE_PLACED, pageIndex) {
+            val page = doc.getPage(pageIndex)
+            ImageStamp.place(doc, page, PageGeometry.of(page), box, image)
+            dirty.add(page.cosObject)
+            revisions[pageIndex]++
+            textCache.remove(pageIndex)
+            verifySameText(before, pageText(pageIndex))
+            onPage(box, PageChange(pageIndex, size, true, listOf(box), PICTURE_OVERHANG, PlacedPicture(box, image)))
+        }
+    }
+
+    /**
+     * Safety net for adding to a page: every glyph must still be there, in the same order and
+     * in the same place. What is added goes behind the page's content and must not reach back
+     * into it.
+     */
+    private fun verifySameText(before: PageText, after: PageText) {
+        if (before.glyphs.size != after.glyphs.size) {
+            throw PdfEditException(
+                PdfEditException.Reason.VERIFICATION_FAILED,
+                "The change would have altered the text of the page (${before.glyphs.size} glyphs before, ${after.glyphs.size} after)",
+            )
+        }
+        for (i in before.glyphs.indices) {
+            val e = before.glyphs[i]
+            val a = after.glyphs[i]
+            val tol = 0.05f + 1e-4f * (abs(e.ox) + abs(e.oy))
+            if (e.text != a.text || abs(e.ox - a.ox) > tol || abs(e.oy - a.oy) > tol) {
+                throw PdfEditException(
+                    PdfEditException.Reason.VERIFICATION_FAILED,
+                    "The change would have moved the text of the page (glyph $i '${e.text}')",
+                )
             }
         }
     }
@@ -905,6 +1005,9 @@ class PdfSession private constructor(
 
         /** How many pages of a kind (copied, moved) a verifier is asked to compare at most. */
         private const val MAX_PAGE_CHECKS = 8
+
+        /** A picture is drawn inside its box; only the smoothing of its edges reaches beyond. */
+        private const val PICTURE_OVERHANG = 1f
 
         /** Up to [limit] of the numbers 0 until [count], evenly spread, with both ends. */
         private fun spread(count: Int, limit: Int): List<Int> =

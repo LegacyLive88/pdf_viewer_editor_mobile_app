@@ -20,8 +20,9 @@ engine module in this repository. It asks for no permissions and never goes onli
 | 8 | **Delete this page** | In the menu; removes the page named in the title bar, after asking |
 | 9 | **Add a PDF after this page** | In the menu; puts all pages of another PDF behind the page named in the title bar |
 | 10 | **Only some pages** | Save copy and Share ask "all pages, or from page … to page …" |
+| 11 | **Sign** | Choose a picture of your signature once; then tap *Sign* and tap the page wherever it should go, as often as needed. *Smaller* and *Larger* fit it to its line |
 
-Every change (5 to 9) is **saved instantly over the same file**. Highlights are standard PDF
+Every change (5 to 9, and 11) is **saved instantly over the same file**. Highlights are standard PDF
 annotations, so other PDF apps show them too. Paragraph edits really replace the text in the
 PDF – the old text is no longer part of the page, it is not just covered up.
 
@@ -57,6 +58,14 @@ PDF – the old text is no longer part of the page, it is not just covered up.
   from which nothing was taken out is handed on byte for byte, signatures intact.
 - **Adding a PDF brings its pages, not its bookmarks, attachments or signatures.** Protected
   PDFs cannot be added.
+- **Sign places a picture of your signature; it is not a digital signature.** A photo of
+  your signature on white paper is enough: the app takes the paper away and keeps the ink.
+  The picture becomes part of the page, so every PDF app shows and prints it – and only Undo,
+  before the document is closed, takes it off again. It is kept on your phone only, inside
+  the app, until you remove it there.
+- **Signing under a stamp or a filled-in form field.** Other PDF apps draw those on top of
+  the page, and so on top of a signature. The app warns when it places a signature under
+  something it cannot show itself, and does not place one that would not be visible.
 
 The reasoning behind each of these is in [docs/FEATURES.md](docs/FEATURES.md).
 
@@ -91,7 +100,7 @@ Needs JDK 21 and the Android SDK (platform 36). Everything else is downloaded by
 ```
 app/        the Android app: screen, page view, document handling
 pdfcore/    the PDF engine (no UI): text, selection, highlights, paragraph editing, pages,
-            saving, clean copies
+            pictures on pages, saving, clean copies
 tools/      fixture generator and the cross-validation script used by the tests
 docs/       documentation
 ```
@@ -120,5 +129,6 @@ wrapper app"). The PDF engine is a separate module with no UI code, so it could 
 React Native native module later.
 
 Asked for afterwards (version 1.1): an Undo button, deleting the current page, adding a PDF
-after the current page, saving or sharing only pages X to Y, and removing the zoom buttons of
-feature 4 in favour of the pinch gesture.
+after the current page, saving or sharing only pages X to Y, a signature image that is placed
+by tapping the page, and removing the zoom buttons of feature 4 in favour of the pinch
+gesture.

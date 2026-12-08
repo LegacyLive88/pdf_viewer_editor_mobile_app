@@ -288,6 +288,34 @@ class PdfPagesViewTest {
     }
 
     @Test
+    fun whileSigningATapCountsAtOnceAndASecondQuickTapNotAtAll() {
+        view.immediateTaps = true
+        view.secondTapIgnored = true
+        val p = view.pageToScreen(0, 300f, 400f)
+        tapAt(p[0], p[1])
+        assertEquals("no waiting while signing", listOf("tap 0 300,400"), taps.log)
+        tapAt(p[0] + 3f, p[1] + 2f, gapBefore = 100)
+        idle(400)
+        assertEquals("a slip of the finger is not a second signature", listOf("tap 0 300,400"), taps.log)
+
+        // a tap that is not part of a double tap counts again, wherever it is
+        tapAt(p[0], p[1])
+        val q = view.pageToScreen(0, 100f, 150f)
+        tapAt(q[0], q[1], gapBefore = 500)
+        idle(400)
+        assertEquals(listOf("tap 0 300,400", "tap 0 300,400", "tap 0 100,150"), taps.log)
+
+        // and once signing is over, two quick taps are a double tap as always
+        view.immediateTaps = false
+        view.secondTapIgnored = false
+        taps.log.clear()
+        tapAt(p[0], p[1], gapBefore = 500)
+        tapAt(p[0], p[1], gapBefore = 100)
+        idle(400)
+        assertEquals(listOf("double 0 300,400"), taps.log)
+    }
+
+    @Test
     fun tapsBetweenPagesGoToTheNearerPageAndTapsBesideAPageAreClamped() {
         val bottomOfFirst = view.pageToScreen(0, 300f, 792f)
         tapAt(bottomOfFirst[0], bottomOfFirst[1] + 3f) // in the gap, nearer page 0

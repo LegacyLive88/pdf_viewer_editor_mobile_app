@@ -132,6 +132,10 @@ abstract class PdfTestBase {
      * @param layers for layers, by name: whether the layer is shown when the document is opened
      * @param attachments the names of the files attached to the document
      * @param tagged whether the document carries a structure for screen readers
+     * @param pictures pictures that were put on pages since the earlier document, in the order
+     *   they were placed and with nothing else done in between: the cross check cuts the file
+     *   back to what it was before and after each of them, and the later page must look like
+     *   the earlier one with the picture on it
      */
     protected fun publish(
         label: String,
@@ -157,6 +161,7 @@ abstract class PdfTestBase {
         layers: Map<String, Boolean>? = null,
         attachments: List<String>? = null,
         tagged: Boolean? = null,
+        pictures: List<Shown> = emptyList(),
     ) {
         val dir = artifactDir()
         val target = File(dir, "$label.pdf")
@@ -209,10 +214,32 @@ abstract class PdfTestBase {
             if (layers != null) append(",\"layers\":" + layers.entries.joinToString(",", "{", "}") { "\"${esc(it.key)}\":${it.value}" })
             if (attachments != null) append(",\"attachments\":${strings(attachments)}")
             if (tagged != null) append(",\"tagged\":$tagged")
+            if (pictures.isNotEmpty()) {
+                val files = IdentityHashMap<StampImage, String>()
+                append(",\"pictures\":" + pictures.joinToString(",", "[", "]") { shown ->
+                    val name = files.getOrPut(shown.image) {
+                        "$label.picture${files.size}.rgba".also { writePicture(File(dir, it), shown.image) }
+                    }
+                    "{\"page\":${shown.page},\"box\":[${quadBox(shown.box)}],\"file\":\"${esc(name)}\"}"
+                })
+            }
             append("}")
         }
         File(dir, "$label.json").writeText(json)
         expectations.add(json)
+    }
+
+    /** A picture that was put on a page: where it is, in display space. */
+    protected class Shown(val page: Int, val box: Quad, val image: StampImage)
+
+    /** The picture as the cross check reads it: width and height, then red, green, blue and opacity of every pixel. */
+    private fun writePicture(target: File, image: StampImage) {
+        val out = java.nio.ByteBuffer.allocate(8 + image.pixels.size * 4)
+        out.putInt(image.width).putInt(image.height)
+        for (p in image.pixels) {
+            out.put((p shr 16).toByte()).put((p shr 8).toByte()).put(p.toByte()).put((p ushr 24).toByte())
+        }
+        target.writeBytes(out.array())
     }
 
     /**

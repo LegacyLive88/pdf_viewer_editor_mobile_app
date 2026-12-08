@@ -91,6 +91,12 @@ class PdfPagesView @JvmOverloads constructor(
      */
     var immediateTaps: Boolean = false
 
+    /**
+     * With [immediateTaps]: the second of two quick taps is not reported at all. Used while
+     * a tap puts something on the page, where a slip of the finger must not put it there twice.
+     */
+    var secondTapIgnored: Boolean = false
+
     // --- document ---------------------------------------------------------------------------------
 
     private var source: PageSource? = null
@@ -222,7 +228,7 @@ class PdfPagesView @JvmOverloads constructor(
 
         override fun onDoubleTapEvent(e: MotionEvent): Boolean {
             // Reported at the position of the second tap, when the finger lifts.
-            if (e.actionMasked == MotionEvent.ACTION_UP) dispatchTap(e, !immediateTaps)
+            if (e.actionMasked == MotionEvent.ACTION_UP && !(immediateTaps && secondTapIgnored)) dispatchTap(e, !immediateTaps)
             return true
         }
     })
