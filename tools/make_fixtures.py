@@ -123,6 +123,137 @@ def raw_document(pages, path, fonts=None):
     pdf.write(path, catalog)
 
 
+def make_page_tree():
+    """
+    page_tree.pdf: six pages in a page tree with several levels, for the tests of deleting,
+    adding and exporting pages.
+
+      root  (fonts and the page size are inherited from here)
+       +- A        -> page 1 "alpha", page 2 "bravo" (rotated by 90 degrees)
+       +- B        (its list of children is an object of its own; smaller page size inherited)
+       |   +- C    -> page 3 "charlie"   (the only page of its node)
+       |   +- D    -> page 4 "delta"
+       |   +- page 5 "echo" (its own page size)
+       +- page 6 "foxtrot"
+
+    Page labels: i, ii for the first two pages, then 1, 2, 3, 4.
+
+    Bookmarks (the page each leads to in brackets):
+
+      Front matter [1]               unfolded
+        Alpha section [1]
+        Bravo section [2]            through an action instead of a destination
+      Chapter charlie [3]            folded; its destination is given by name
+        Charlie details [3]
+      Chapter delta [4]              unfolded
+        Echo inside delta [5]
+      Chapter foxtrot [6]
+      Website                        opens a web address
+
+    Links: on page 1 to page 3; on page 6 to page 4 (written into the annotation list itself,
+    and that list is an object of its own), to a web address, and to the named destination
+    "charlie". The document opens on page 3.
+    """
+    pdf = RawPdf()
+    catalog = pdf.reserve()
+    root = pdf.reserve()
+    f1 = pdf.add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>")
+    node_a, node_b, node_c, node_d = pdf.reserve(), pdf.reserve(), pdf.reserve(), pdf.reserve()
+    b_kids = pdf.reserve()
+    words = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot"]
+    parents = [node_a, node_a, node_c, node_d, node_b, root]
+    extras = ["", "/Rotate 90", "", "", "/MediaBox [0 0 500 700]", ""]
+    ys = [700, 700, 520, 520, 620, 700]
+    pages = [pdf.reserve() for _ in words]
+    link = pdf.add("<< /Type /Annot /Subtype /Link /Rect [72 640 300 660] /Border [0 0 0] /Dest [%d 0 R /Fit] >>" % pages[2])
+    web_link = pdf.add("<< /Type /Annot /Subtype /Link /Rect [72 560 300 580] /Border [0 0 0] "
+                       "/A << /S /URI /URI (https://example.org/) >> >>")
+    named_link = pdf.add("<< /Type /Annot /Subtype /Link /Rect [72 520 300 540] /Border [0 0 0] /Dest (charlie) >>")
+    last_annots = pdf.add("[ << /Type /Annot /Subtype /Link /Rect [72 600 300 620] /Border [0 0 0] "
+                          "/A << /S /GoTo /D [%d 0 R /Fit] >> >> %d 0 R %d 0 R ]" % (pages[3], web_link, named_link))
+    for i, word in enumerate(words):
+        content = pdf.stream("BT /F1 16 Tf 72 %d Td (Tree page %d %s) Tj ET\n"
+                             "BT /F1 11 Tf 72 %d Td (Only page %d says %s here.) Tj ET\n"
+                             % (ys[i], i + 1, word, ys[i] - 30, i + 1, word.upper()))
+        annots = " /Annots [%d 0 R]" % link if i == 0 else " /Annots %d 0 R" % last_annots if i == 5 else ""
+        pdf.set(pages[i], "<< /Type /Page /Parent %d 0 R /Contents %d 0 R %s%s >>" % (parents[i], content, extras[i], annots))
+    pdf.set(node_a, "<< /Type /Pages /Parent %d 0 R /Count 2 /Kids [%d 0 R %d 0 R] >>" % (root, pages[0], pages[1]))
+    pdf.set(node_b, "<< /Type /Pages /Parent %d 0 R /Count 3 /Kids %d 0 R /MediaBox [0 0 400 600] >>" % (root, b_kids))
+    pdf.set(b_kids, "[%d 0 R %d 0 R %d 0 R]" % (node_c, node_d, pages[4]))
+    pdf.set(node_c, "<< /Type /Pages /Parent %d 0 R /Count 1 /Kids [%d 0 R] >>" % (node_b, pages[2]))
+    pdf.set(node_d, "<< /Type /Pages /Parent %d 0 R /Count 1 /Kids [%d 0 R] >>" % (node_b, pages[3]))
+    pdf.set(root, "<< /Type /Pages /Count 6 /Kids [%d 0 R %d 0 R %d 0 R] /MediaBox [0 0 612 792] "
+                  "/Resources << /Font << /F1 %d 0 R >> >> >>" % (node_a, node_b, pages[5], f1))
+
+    outlines = pdf.reserve()
+    front, alpha, bravo, charlie, details, delta, echo, foxtrot, web = [pdf.reserve() for _ in range(9)]
+    pdf.set(front, "<< /Title (Front matter) /Parent %d 0 R /Next %d 0 R /First %d 0 R /Last %d 0 R /Count 2 "
+                   "/Dest [%d 0 R /Fit] >>" % (outlines, charlie, alpha, bravo, pages[0]))
+    pdf.set(alpha, "<< /Title (Alpha section) /Parent %d 0 R /Next %d 0 R /Dest [%d 0 R /XYZ 72 700 0] >>" % (front, bravo, pages[0]))
+    pdf.set(bravo, "<< /Title (Bravo section) /Parent %d 0 R /Prev %d 0 R /A << /S /GoTo /D [%d 0 R /Fit] >> >>" % (front, alpha, pages[1]))
+    pdf.set(charlie, "<< /Title (Chapter charlie) /Parent %d 0 R /Prev %d 0 R /Next %d 0 R /First %d 0 R /Last %d 0 R "
+                     "/Count -1 /Dest (charlie) >>" % (outlines, front, delta, details, details))
+    pdf.set(details, "<< /Title (Charlie details) /Parent %d 0 R /Dest [%d 0 R /Fit] >>" % (charlie, pages[2]))
+    pdf.set(delta, "<< /Title (Chapter delta) /Parent %d 0 R /Prev %d 0 R /Next %d 0 R /First %d 0 R /Last %d 0 R "
+                   "/Count 1 /Dest [%d 0 R /Fit] >>" % (outlines, charlie, foxtrot, echo, echo, pages[3]))
+    pdf.set(echo, "<< /Title (Echo inside delta) /Parent %d 0 R /Dest [%d 0 R /Fit] >>" % (delta, pages[4]))
+    pdf.set(foxtrot, "<< /Title (Chapter foxtrot) /Parent %d 0 R /Prev %d 0 R /Next %d 0 R /Dest [%d 0 R /Fit] >>" % (
+        outlines, delta, web, pages[5]))
+    pdf.set(web, "<< /Title (Website) /Parent %d 0 R /Prev %d 0 R /A << /S /URI /URI (https://example.org/) >> >>" % (
+        outlines, foxtrot))
+    pdf.set(outlines, "<< /Type /Outlines /First %d 0 R /Last %d 0 R /Count 8 >>" % (front, web))
+    pdf.set(catalog, "<< /Type /Catalog /Pages %d 0 R /Outlines %d 0 R /OpenAction [%d 0 R /Fit] "
+                     "/Names << /Dests << /Names [(charlie) [%d 0 R /Fit]] >> >> "
+                     "/PageLabels << /Nums [0 << /S /r >> 2 << /S /D /St 1 >>] >> >>" % (root, outlines, pages[2], pages[2]))
+    pdf.write(out("page_tree.pdf"), catalog)
+
+
+def make_form_pages():
+    """
+    form_pages.pdf: three pages of a form, for the tests of what happens to form fields when
+    their page leaves the document.
+
+      name          text field on page 1 (field and widget in one object)
+      agree         check box shown twice: on page 1 and on page 2
+      notes         text field on page 2, also listed in the calculation order
+      group.child   text field on page 3   } two fields under one parent
+      group.other   text field on page 1   }
+
+    The list of fields is an object of its own, and so is the form.
+    """
+    pdf = RawPdf()
+    catalog = pdf.reserve()
+    root = pdf.reserve()
+    f1 = pdf.add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>")
+    pages = [pdf.reserve() for _ in range(3)]
+    form, fields = pdf.reserve(), pdf.reserve()
+    name, agree, agree_1, agree_2, notes, group, child, other = [pdf.reserve() for _ in range(8)]
+
+    def text_field(obj, title, value, page, rect, parent=None):
+        pdf.set(obj, "<< /Type /Annot /Subtype /Widget /FT /Tx /T (%s) /V (%s) /Rect %s /P %d 0 R /F 4 "
+                     "/DA (/Helv 12 Tf 0 g)%s >>" % (title, value, rect, page, " /Parent %d 0 R" % parent if parent else ""))
+
+    text_field(name, "name", "Alice Example", pages[0], "[72 600 300 624]")
+    text_field(notes, "notes", "A private note", pages[1], "[72 600 300 624]")
+    text_field(child, "child", "Typed on page three", pages[2], "[72 600 300 624]", group)
+    text_field(other, "other", "Typed on page one", pages[0], "[72 500 300 524]", group)
+    pdf.set(group, "<< /T (group) /Kids [%d 0 R %d 0 R] >>" % (child, other))
+    pdf.set(agree, "<< /FT /Btn /T (agree) /V /Off /Kids [%d 0 R %d 0 R] >>" % (agree_1, agree_2))
+    for widget, page in ((agree_1, pages[0]), (agree_2, pages[1])):
+        pdf.set(widget, "<< /Type /Annot /Subtype /Widget /Parent %d 0 R /Rect [72 550 86 564] /P %d 0 R /F 4 /AS /Off >>" % (agree, page))
+    pdf.set(fields, "[%d 0 R %d 0 R %d 0 R %d 0 R]" % (name, agree, notes, group))
+    pdf.set(form, "<< /Fields %d 0 R /CO [%d 0 R] /NeedAppearances true /DA (/Helv 12 Tf 0 g) "
+                  "/DR << /Font << /Helv %d 0 R >> >> >>" % (fields, notes, f1))
+    annots = ["[%d 0 R %d 0 R %d 0 R]" % (name, agree_1, other), "[%d 0 R %d 0 R]" % (agree_2, notes), "[%d 0 R]" % child]
+    for i, page in enumerate(pages):
+        content = pdf.stream("BT /F1 16 Tf 72 700 Td (Form page %d) Tj ET\n" % (i + 1))
+        pdf.set(page, "<< /Type /Page /Parent %d 0 R /Contents %d 0 R /Annots %s >>" % (root, content, annots[i]))
+    pdf.set(root, "<< /Type /Pages /Count 3 /Kids [%s] /MediaBox [0 0 612 792] /Resources << /Font << /F1 %d 0 R >> >> >>" % (
+        " ".join("%d 0 R" % p for p in pages), f1))
+    pdf.set(catalog, "<< /Type /Catalog /Pages %d 0 R /AcroForm %d 0 R >>" % (root, form))
+    pdf.write(out("form_pages.pdf"), catalog)
+
+
 def esc(s):
     return s.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
 
@@ -683,6 +814,8 @@ def main():
     print("Writing fixtures to", OUT)
     make_reportlab()
     make_raw()
+    make_page_tree()
+    make_form_pages()
     if make_libreoffice():
         make_cairo()
     make_chromium()

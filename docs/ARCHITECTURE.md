@@ -19,6 +19,8 @@ that reads or changes the *content* of a PDF is done by an engine module that ha
 │ LayoutAnalyzer        glyphs → lines → words → paragraphs     │
 │ Markup                highlight annotations                   │
 │ ParagraphEditor       content-stream rewrite + typesetting    │
+│ PageTree, PageRemoval taking pages out, and what pointed at   │
+│                       them                                    │
 │ IncrementWriter       incremental save                        │
 └──────────────────────────────────────────────────────────────┘
         PdfBox-Android (Apache 2.0) · Liberation & DejaVu fonts
@@ -32,8 +34,8 @@ that reads or changes the *content* of a PDF is done by an engine module that ha
 | **Two modules** | `pdfcore` knows nothing about screens. That keeps it testable on a plain JVM and means it can later be wrapped as a React Native native module (or reused in another app) without untangling UI code. |
 | **Android `PdfRenderer` for pixels** | It is PDFium, maintained by Google and updated with the system. Nothing to bundle, so the APK stays small, and pages look the same as in other apps on the device. |
 | **PdfBox-Android for content** | The only mature, permissively licensed (Apache 2.0) library that exposes PDF internals at the level needed to edit text. MuPDF and iText are AGPL. |
-| **Edits are incremental updates** | The original bytes of the user's file are never rewritten – see [Saving](#saving). |
-| **Every save is verified by a second PDF implementation** | The engine writes with PdfBox; the result is only accepted if Android's PDFium opens it, can draw the changed pages and – after a paragraph edit – draws the page *identically to before* everywhere outside the edited paragraph. |
+| **Edits are incremental updates, one per edit** | The original bytes of the user's file are never rewritten, and every earlier state of the document is the same file cut off at an earlier point. That is all Undo needs – see [Saving](#saving). |
+| **Every save is verified by a second PDF implementation** | The engine writes with PdfBox; the result is only accepted if Android's PDFium opens it, can draw the changed pages and – after a paragraph edit – draws the page *identically to before* everywhere outside the edited paragraph. After pages were removed, the pages around the gap must look exactly as they did. |
 | **The release build is not code-shrunk** | With R8 on, the on-device tests cannot run against the release APK. Unshrunk, the APK that ships is the one the whole device suite ran against. Costs 3.5 MB. See BUILD_AND_RELEASE.md → Size. |
 | **All platform renderers are created in one place** (`RendererFactory`) | Android 7 crashes some time after a renderer fails to open a file. The workaround – one spare renderer kept open per failure – only works if every creation goes through it. |
 | **No Bouncy Castle** | The PDF library's cryptography dependency (2 MB) is only used for certificate-encrypted PDFs, which Android's renderer cannot open anyway. It is excluded from the build. |
@@ -47,10 +49,15 @@ that reads or changes the *content* of a PDF is done by an engine module that ha
    pages are measured in the background.
 3. **Text engine.** In parallel `PdfSession.open` parses the copy. Until it is ready the
    document can be read, zoomed, shared and copied; taps that need text are queued.
-4. **Edit.** An edit runs on the engine thread: change in memory → write `original + update`
-   to a new file → verify → publish. If any step fails the session reloads the last good file,
-   so memory and disk never disagree.
+4. **Edit.** An edit runs on the engine thread: change in memory → write `file so far +
+   update` to a new file → verify → load that file and carry on from it. If any step fails the
+   session reloads the last good file, so memory and disk never disagree.
 5. **Mirror back.** The app writes the new tail over the original URI (see below).
+6. **Undo.** The engine's file is cut back to its length before the last edit and loaded
+   again; the user's file is cut back the same way.
+7. **Pages added or removed.** The renderer opens the new file, the list of page sizes is
+   rearranged, everything remembered per page number (highlights, coordinate scales, bitmaps)
+   is dropped, and the page view lays the pages out afresh.
 
 ## Threads
 
@@ -133,25 +140,56 @@ This is a real edit, not white paint over old text.
 A bundled font is used because PDFs normally embed only the glyphs they use; the original font
 simply cannot draw newly typed characters.
 
+## Removing pages (`PageTree`, `PageRemoval`)
+
+A PDF lists its pages in a tree whose inner nodes carry counts and attributes that their pages
+inherit (size, rotation, fonts). `PageTree.remove` takes a page out of its node, removes nodes
+that are left empty, corrects the counts up to the root, and always writes the changed list of
+children as a new array inside its node – a list that was an object of its own, or shared, is
+never edited in place. The page object itself is left alone: it is merely no longer listed.
+
+`PageRemoval.detach` then deals with what pointed at the page: bookmarks, links on other pages,
+the document's open action and form fields (FEATURES.md → Delete this page). It first works out
+everything it is going to change and only then changes it, and whatever it cannot make sense of
+in a damaged file it leaves alone. `PageTree.shiftPageLabels` keeps page numbering continuous.
+
+Each of these returns the dictionaries it changed; they are what the incremental save writes.
+
 ## Saving
 
-`IncrementWriter` appends a PDF *incremental update*: the original file byte for byte, then
-only the objects that changed. All edits of a session go into **one** update that is rewritten
-on each save, so editing the same paragraph five times does not leave five copies behind.
+`IncrementWriter` appends a PDF *incremental update*: the file so far, byte for byte, then
+only the objects that changed. **Every edit is one update**, and after writing it the engine
+loads the written file and carries on from there. So the engine never holds a document that
+differs from a file on disk, and the history of a session is simply a list of file lengths:
+
+```
+[ document as opened ][ edit 1 ][ edit 2 ][ edit 3 ]
+                      ^         ^         ^         ^
+                      lengths the session remembers; Undo cuts back to the previous one
+```
+
+The price is that changing the same paragraph five times leaves five versions of it in the
+file (until the document is next written out in full). Earlier versions of the app rewrote one
+update per session instead; that kept files slightly smaller but had no way back.
 
 Two defects of PdfBox-Android's writer are corrected in this subclass (both found by checking
 its output with qpdf): the trailer `/Size` could shrink below the document's object count, and
 cross-reference streams lacked the entry for themselves.
 
-A side effect worth knowing: because updates are only ever appended, **the document as it was
-before the app touched it is still inside the file**. Cutting the file off at its original
-length gives the original back, and PDF tools that understand revisions can do the same.
+A side effect worth knowing: because updates are only ever appended, **everything the document
+ever contained is still inside the file** – the text a paragraph had before it was edited, a
+page that was deleted. Cutting the file off at an earlier length gives the earlier document
+back, and PDF tools that understand revisions can do the same.
 
-`DocumentSource.push` then makes the user's file identical to the engine's:
+`DocumentSource.push` then makes the user's file identical to the engine's. The view model
+keeps track of how many leading bytes the two are known to share (`OpenDocument.shared`: the
+shortest the engine's file has been since the last successful write):
 
 - if the provider gives a seekable descriptor and the remote file still has the expected
-  length, **only the tail** after the unchanged original is written – an interrupted save
-  cannot damage the original document;
+  length, **only what follows the shared bytes** is written and the file is cut to its new
+  length. After an edit that is an appended tail; after an undo nothing is written at all, the
+  end is just cut off. An interrupted save cannot damage the part of the document that was
+  already there;
 - otherwise the whole file is rewritten (`wt`, then `rwt`, and plain `w` only when the new
   content is not shorter);
 - if the location cannot be written at all (a mail attachment, say) the edit stays in the

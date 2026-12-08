@@ -67,6 +67,26 @@ class DocumentSourceTest {
     }
 
     @Test
+    fun undoingAnEditCutsTheEndOffAndRewritesNothing() {
+        // the remote copy holds the document with two edits; the local one is back to one edit
+        val remote = file("doc.pdf", "ORIGINAL-CONTENT|first edit|second edit")
+        val local = file("new.pdf", "XXXXXXXX-XXXXXXX|XXXXX XXXX")
+        val kind = DocumentSource(context, Uri.fromFile(remote)).push(local, unchangedPrefix = local.length(), remoteLength = remote.length())
+        assertEquals(DocumentSource.PushKind.TAIL, kind)
+        assertEquals("nothing was written, the end was cut off", "ORIGINAL-CONTENT|first edit", remote.readText())
+    }
+
+    @Test
+    fun anEditAfterAnUndoReplacesOnlyWhatFollowsTheSharedPart() {
+        // remote: original + edit A.  local: original + edit B (A was undone, then B was made)
+        val remote = file("doc.pdf", "ORIGINAL-CONTENT|edit A, which was rather long")
+        val local = file("new.pdf", "XXXXXXXX-XXXXXXX|edit B")
+        val kind = DocumentSource(context, Uri.fromFile(remote)).push(local, unchangedPrefix = 17, remoteLength = remote.length())
+        assertEquals(DocumentSource.PushKind.TAIL, kind)
+        assertEquals("ORIGINAL-CONTENT|edit B", remote.readText())
+    }
+
+    @Test
     fun providersWithoutRandomAccessGetAFullRewrite() {
         val remote = file("doc.pdf", "ORIGINAL-CONTENT|old")
         TestDocumentProvider.file = remote

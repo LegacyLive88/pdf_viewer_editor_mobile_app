@@ -201,18 +201,12 @@
                 app:icon="@drawable/ic_select" />
 
             <com.google.android.material.button.MaterialButton
-                android:id="@+id/toolZoomOut"
+                android:id="@+id/toolUndo"
                 style="@style/Widget.SimplePdfs.ToolButton"
-                android:contentDescription="@string/action_zoom_out"
-                android:text="@string/label_zoom_out"
-                app:icon="@drawable/ic_zoom_out" />
-
-            <com.google.android.material.button.MaterialButton
-                android:id="@+id/toolZoomIn"
-                style="@style/Widget.SimplePdfs.ToolButton"
-                android:contentDescription="@string/action_zoom_in"
-                android:text="@string/label_zoom_in"
-                app:icon="@drawable/ic_zoom_in" />
+                android:contentDescription="@string/action_undo"
+                android:enabled="false"
+                android:text="@string/label_undo"
+                app:icon="@drawable/ic_undo" />
 
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/toolSaveCopy"

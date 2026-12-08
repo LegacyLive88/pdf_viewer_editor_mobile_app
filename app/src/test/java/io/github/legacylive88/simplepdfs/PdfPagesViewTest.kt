@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.os.Looper
 import android.os.SystemClock
+import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.View
 import androidx.test.core.app.ApplicationProvider
@@ -22,12 +23,13 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import java.time.Duration
 
-/** Layout, scrolling, zooming (feature 4) and tap reporting of the page view. */
+/** Layout, scrolling, pinch zooming (feature 4) and tap reporting of the page view. */
 @RunWith(RobolectricTestRunner::class)
 @Config(qualifiers = "w360dp-h640dp-mdpi") // density 1: one dp is one pixel, which keeps the numbers readable
 class PdfPagesViewTest {
 
-    private class Source(private val sizes: List<FloatArray>) : PdfPagesView.PageSource {
+    private class Source(initial: List<FloatArray>) : PdfPagesView.PageSource {
+        val sizes = ArrayList(initial)
         val requests = ArrayList<String>()
         val pending = ArrayList<Pair<Bitmap, (Boolean) -> Unit>>()
         override val pageCount: Int get() = sizes.size
@@ -51,7 +53,7 @@ class PdfPagesViewTest {
         var viewport = ""
         override fun onTap(pageIndex: Int, x: Float, y: Float) { log.add("tap $pageIndex %.0f,%.0f".format(x, y)) }
         override fun onDoubleTap(pageIndex: Int, x: Float, y: Float) { log.add("double $pageIndex %.0f,%.0f".format(x, y)) }
-        override fun onViewportChanged(firstVisiblePage: Int, zoom: Float) { viewport = "$firstVisiblePage@%.2f".format(zoom) }
+        override fun onViewportChanged(currentPage: Int, zoom: Float) { viewport = "$currentPage@%.2f".format(zoom) }
     }
 
     private lateinit var view: PdfPagesView
@@ -145,7 +147,8 @@ class PdfPagesViewTest {
         assertEquals(1, back[0].toInt())
         assertEquals(100f, back[1], 0.05f)
         assertEquals(200f, back[2], 0.05f)
-        view.zoomIn(); idle(400)
+        pinch(180f, 320f, 180f, 300f)
+        assertTrue(view.zoom > 1.2f)
         val q = view.pageToScreen(1, 100f, 200f)
         val again = view.screenToPage(q[0], q[1])!!
         assertEquals(1, again[0].toInt())
@@ -153,34 +156,87 @@ class PdfPagesViewTest {
         assertEquals(200f, again[2], 0.05f)
     }
 
-    @Test
-    fun zoomButtonsStepWithinLimitsAndKeepTheCentreInPlace() {
-        assertTrue(view.canZoomIn && view.canZoomOut)
-        val centreBefore = view.screenToPage(180f, 320f)!!
-        view.zoomIn(); idle(400)
-        assertEquals(1.4f, view.zoom, 0.001f)
-        val centreAfter = view.screenToPage(180f, 320f)!!
-        assertEquals("the middle of the screen still shows the same spot", centreBefore[1], centreAfter[1], 0.6f)
-        assertEquals(centreBefore[2], centreAfter[2], 0.6f)
+    /**
+     * Two fingers on a horizontal line around a centre that move apart (or together): the
+     * pinch gesture. The fingers start far enough apart for the system to take them for one.
+     */
+    private fun pinch(centreX: Float, centreY: Float, fromSpan: Float, toSpan: Float, steps: Int = 12) {
+        clock += 1000
+        val start = clock
+        fun send(action: Int, span: Float, pointers: Int) {
+            val properties = Array(pointers) { i ->
+                MotionEvent.PointerProperties().apply { id = i; toolType = MotionEvent.TOOL_TYPE_FINGER }
+            }
+            val coordinates = Array(pointers) { i ->
+                MotionEvent.PointerCoords().apply {
+                    x = centreX + (if (i == 0) -span / 2 else span / 2)
+                    y = centreY
+                    pressure = 1f
+                    size = 1f
+                }
+            }
+            val e = MotionEvent.obtain(start, clock, action, pointers, properties, coordinates, 0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0)
+            view.dispatchTouchEvent(e)
+            e.recycle()
+        }
+        val second = 1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT
+        send(MotionEvent.ACTION_DOWN, fromSpan, 1)
+        clock += 20
+        send(MotionEvent.ACTION_POINTER_DOWN or second, fromSpan, 2)
+        for (i in 1..steps) {
+            clock += 20
+            send(MotionEvent.ACTION_MOVE, fromSpan + (toSpan - fromSpan) * i / steps, 2)
+        }
+        clock += 300 // the fingers rest before they lift, so nothing flings
+        send(MotionEvent.ACTION_MOVE, toSpan, 2)
+        clock += 20
+        send(MotionEvent.ACTION_POINTER_UP or second, toSpan, 2)
+        clock += 20
+        send(MotionEvent.ACTION_UP, toSpan, 1)
+        idle(500)
+    }
 
-        repeat(10) { view.zoomIn(); idle(400) }
+    @Test
+    fun pinchingZoomsWithinLimitsAndKeepsTheSpotBetweenTheFingersInPlace() {
+        assertEquals(1f, view.zoom, 0.0001f)
+        val spotBefore = view.screenToPage(180f, 320f)!!
+        pinch(180f, 320f, 180f, 320f)
+        assertTrue("spreading the fingers magnifies: ${view.zoom}", view.zoom > 1.4f && view.zoom < 1.8f)
+        assertEquals("0@%.2f".format(view.zoom), taps.viewport)
+        val spotAfter = view.screenToPage(180f, 320f)!!
+        assertEquals("what was between the fingers still is", spotBefore[1], spotAfter[1], 1.5f)
+        assertEquals(spotBefore[2], spotAfter[2], 1.5f)
+
+        val magnified = view.zoom
+        pinch(180f, 320f, 320f, 200f)
+        assertTrue("bringing the fingers together reduces again: ${view.zoom}", view.zoom < magnified - 0.3f)
+
+        repeat(12) { pinch(180f, 320f, 180f, 340f) }
         assertEquals(PdfPagesView.MAX_ZOOM, view.zoom, 0.001f)
-        assertFalse(view.canZoomIn)
-        repeat(20) { view.zoomOut(); idle(400) }
+        repeat(20) { pinch(180f, 320f, 340f, 180f) }
         assertEquals(PdfPagesView.MIN_ZOOM, view.zoom, 0.001f)
-        assertFalse(view.canZoomOut)
         // zoomed out, the narrower strip is centred
         assertEquals((360f - 360f * 0.5f) / 2f + 6f * 0.5f, view.pageToScreen(0, 0f, 0f)[0], 0.01f)
     }
 
     @Test
+    fun aPinchIsNotATapAndDoesNotScrollAway() {
+        view.scrollToPage(2)
+        pinch(180f, 320f, 180f, 300f)
+        idle(600)
+        assertTrue("no tap is reported for a pinch: ${taps.log}", taps.log.isEmpty())
+        assertEquals(2, view.currentPage())
+    }
+
+    @Test
     fun whenZoomedInTheVisiblePartIsRenderedSharply() {
         draw(); source.deliver(); source.requests.clear()
-        view.zoomIn(); idle(400)
-        view.zoomIn(); idle(400)
+        pinch(180f, 320f, 180f, 340f)
+        assertTrue(view.zoom > 1.5f)
         idle(400) // the detail patch is requested once things settle
-        val detail = source.requests.filter { it.contains("scale=1.11") }
-        assertTrue("a patch at the exact zoom (0.569 x 1.96) was requested: ${source.requests}", detail.isNotEmpty())
+        val exact = "scale=%.3f".format(scale * view.zoom)
+        val detail = source.requests.filter { it.contains(exact) }
+        assertTrue("a patch at the exact zoom ($exact) was requested: ${source.requests}", detail.isNotEmpty())
         // it is about the size of the screen, not the size of the whole magnified page
         val size = Regex("(\\d+)x(\\d+)").find(detail[0])!!
         assertTrue(size.groupValues[1].toInt() <= 360 * 3 / 2 + 2)
@@ -296,6 +352,68 @@ class PdfPagesViewTest {
         assertEquals("still on the same page although the one above it shrank", 2, view.firstVisiblePage())
     }
 
+    @Test
+    fun theCurrentPageIsTheOneThatFillsMostOfTheScreen() {
+        view.scrollToPage(1)
+        assertEquals(1, view.currentPage())
+        assertEquals("1@1.00", taps.viewport)
+        assertTrue(view.isPageVisible(1) && view.isPageVisible(2))
+        assertFalse(view.isPageVisible(0) || view.isPageVisible(3))
+        // page 2 starts 458 px down a 640 px screen; move it up until it covers more than page 1 does
+        dragBy(-100f)
+        assertEquals("page 1 still covers more of the screen", 1, view.currentPage())
+        dragBy(-140f)
+        assertEquals("the page at the top is still page 1", 1, view.firstVisiblePage())
+        assertEquals("but most of the screen now shows page 2", 2, view.currentPage())
+        assertEquals("2@1.00", taps.viewport)
+    }
+
+    @Test
+    fun whenPagesAreRemovedTheRestIsLaidOutAgainAndOldPicturesAreNotReused() {
+        view.scrollToPage(3)
+        draw()
+        val inFlight = ArrayList(source.pending)
+        assertTrue(inFlight.isNotEmpty())
+        pinch(180f, 320f, 180f, 280f)
+        val zoom = view.zoom
+
+        // page 3 (a tall one, to tell them apart) is all that is left behind page 1
+        source.sizes.clear()
+        source.sizes.addAll(listOf(floatArrayOf(612f, 792f), floatArrayOf(612f, 792f), floatArrayOf(612f, 1224f)))
+        source.requests.clear()
+        view.onDocumentChanged(showPage = 2)
+
+        assertEquals("the magnification is kept", zoom, view.zoom, 0.0001f)
+        assertEquals(2, view.currentPage())
+        assertEquals("2@%.2f".format(zoom), taps.viewport)
+        assertEquals("the page to show is at the top, one gap down", 8f * zoom, view.pageToScreen(2, 0f, 0f)[1], 0.5f)
+        assertNull("there is no fourth page any more", view.screenToPage(180f, 5000f)?.takeIf { it[0].toInt() > 2 })
+        assertFalse(view.isPageVisible(3))
+
+        // renders that were under way when the pages changed are for other pages now: they
+        // are cancelled, and an answer that still arrives is not shown as the new page
+        assertTrue("old requests were cancelled", source.pending.none { it in inFlight })
+        for ((_, done) in inFlight) done(true)
+        draw()
+        assertTrue("the visible page is requested afresh: ${source.requests}", source.requests.any { it.startsWith("page=2 348x696") })
+    }
+
+    @Test
+    fun whenPagesAreAddedTheyAppearAndTheViewShowsTheFirstOfThem() {
+        draw(); source.deliver()
+        source.sizes.addAll(1, listOf(floatArrayOf(400f, 600f), floatArrayOf(400f, 600f)))
+        source.requests.clear()
+        view.onDocumentChanged(showPage = 1)
+        assertEquals(1, view.currentPage())
+        assertEquals(8f, view.pageToScreen(1, 0f, 0f)[1], 0.5f)
+        draw()
+        // 400 x 600 pt at the width of the view is 348 x 522 px
+        assertTrue("${source.requests}", source.requests.any { it.startsWith("page=1 348x522") })
+        // the last page of seven can be reached
+        view.scrollToPage(6)
+        assertEquals(6, view.currentPage())
+    }
+
     /** Drags a finger vertically by [dy] pixels (negative: the pages move up), slowly, so nothing flings. */
     private fun dragBy(dy: Float) {
         clock += 1000
@@ -378,6 +496,9 @@ class PdfPagesViewTest {
     fun withoutADocumentNothingHappens() {
         view.setSource(null)
         assertEquals(-1, view.firstVisiblePage())
+        assertEquals(-1, view.currentPage())
+        assertFalse(view.isPageVisible(0))
+        view.onDocumentChanged(0)
         assertNull(view.screenToPage(100f, 100f))
         draw()
         tapAt(100f, 100f); idle(400)

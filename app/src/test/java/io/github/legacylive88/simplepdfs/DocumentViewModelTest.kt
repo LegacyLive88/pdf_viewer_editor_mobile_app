@@ -52,6 +52,7 @@ class DocumentViewModelTest {
         Robolectric.setupContentProvider(TestDocumentProvider::class.java, TestDocumentProvider.AUTHORITY)
         TestDocumentProvider.writable = true
         TestDocumentProvider.seekable = true
+        TestDocumentProvider.modes.clear()
     }
 
     @After
@@ -483,12 +484,25 @@ class DocumentViewModelTest {
 
         // and further edits are saved instantly over that new file
         val before = target.length()
+        val savedAs = target.readBytes()
         file = target
         select(0, "second", "blank")
         vm.highlightSelection()
         awaitMain("second edit written") { target.length() != before && !vm.state.value.working }
         inspect(target) { assertEquals(2, it.markups(0).size) }
         assertTrue(source.readBytes().contentEquals(original))
+
+        // Undo still reaches back past "Save as…", and it is the new file that follows.
+        vm.undo()
+        awaitMain("second highlight undone") { target.length() == before && !vm.state.value.working }
+        assertTrue("the new file is what was saved as", target.readBytes().contentEquals(savedAs))
+        vm.undo()
+        awaitMain("first highlight undone") {
+            !vm.state.value.canUndo && !vm.state.value.working && target.length() == original.size.toLong()
+        }
+        assertTrue("the new file is now the document as it was received", target.readBytes().contentEquals(original))
+        assertFalse(vm.state.value.editsNotInOriginal)
+        assertTrue("the read-only original was never written to", source.readBytes().contentEquals(original))
     }
 
     @Test
@@ -506,6 +520,232 @@ class DocumentViewModelTest {
         awaitMain("written") { source.length() > before && !vm.state.value.working }
         assertFalse(vm.state.value.editsNotInOriginal)
         inspect(source) { assertEquals(1, it.markups(0).size) }
+    }
+
+    // --- undo ---------------------------------------------------------------------------------------
+
+    private fun openThroughProvider(name: String, writable: Boolean = true): File {
+        val source = fixture(name)
+        TestDocumentProvider.file = source
+        TestDocumentProvider.writable = writable
+        TestDocumentProvider.displayName = name
+        file = source
+        vm.open(TestDocumentProvider.uri(), persist = false)
+        awaitMain("ready") { vm.state.value.phase == Phase.READY && vm.state.value.textReady }
+        return source
+    }
+
+    private fun message(text: Int): UiEvent.Message? = events.filterIsInstance<UiEvent.Message>().lastOrNull { it.text == text }
+
+    private fun editParagraph(page: Int, word: String, newText: String) {
+        val p = locate(page, word)
+        events.removeAll { it is UiEvent.EditParagraph || it is UiEvent.ParagraphResult }
+        vm.onDoubleTap(page, p[0], p[1])
+        awaitMain("editor requested") { lastEvent<UiEvent.EditParagraph>() != null }
+        vm.saveParagraph(lastEvent<UiEvent.EditParagraph>()!!.paragraph, newText)
+        awaitMain("result") { lastEvent<UiEvent.ParagraphResult>() != null }
+        assertEquals(0, lastEvent<UiEvent.ParagraphResult>()!!.error)
+        idle()
+    }
+
+    @Test
+    fun undoTakesEditsBackOneByOneOnTheScreenAndInTheUsersFile() {
+        val source = openThroughProvider("basic.pdf")
+        val original = source.readBytes()
+        assertFalse(vm.state.value.canUndo)
+        vm.undo()
+        awaitMain("told there is nothing") { message(R.string.msg_nothing_to_undo) != null }
+        idle()
+        assertTrue(source.readBytes().contentEquals(original))
+
+        select(0, "Sales", "trend")
+        vm.highlightSelection()
+        awaitMain("highlight written") { source.length() > original.size && !vm.state.value.working }
+        assertTrue(vm.state.value.canUndo)
+        val withHighlight = source.readBytes()
+
+        editParagraph(0, "follows", "Rewritten from the app.")
+        awaitMain("edit written") { source.length() > withHighlight.size && !vm.state.value.working }
+        val withEdit = source.readBytes()
+        assertTrue("each edit is appended to the file as it was", withEdit.copyOf(withHighlight.size).contentEquals(withHighlight))
+        val opensBefore = synchronized(rasterizers.log) { rasterizers.log.count { it.startsWith("open ") } }
+
+        // first undo: the paragraph
+        events.clear()
+        vm.undo()
+        awaitMain("paragraph back in the file") { source.length() == withHighlight.size.toLong() && !vm.state.value.working }
+        assertTrue("the file is exactly what it was before the edit", source.readBytes().contentEquals(withHighlight))
+        assertNotNull(message(R.string.msg_undone_paragraph))
+        val redraw = lastEvent<UiEvent.PageChanged>()!!
+        assertEquals(0, redraw.pageIndex)
+        assertTrue("the page is brought into view", redraw.reveal)
+        assertEquals("the renderer reads the file again", opensBefore + 1, synchronized(rasterizers.log) { rasterizers.log.count { it.startsWith("open ") } })
+        assertTrue(vm.state.value.canUndo)
+        inspect(source) { s ->
+            assertTrue(s.pageTextContent(0).contains("A second paragraph follows"))
+            assertEquals(1, s.markups(0).size)
+        }
+
+        // second undo: the highlight
+        events.clear()
+        vm.undo()
+        awaitMain("highlight gone from the file") { source.length() == original.size.toLong() && !vm.state.value.working }
+        assertTrue("the file is exactly the file that was opened", source.readBytes().contentEquals(original))
+        assertNotNull(message(R.string.msg_undone_highlight))
+        assertEquals(0, lastEvent<UiEvent.RevealPage>()!!.pageIndex)
+        assertFalse(vm.state.value.canUndo)
+        assertTrue(vm.markups(0).isEmpty())
+        assertFalse(vm.state.value.editsNotInOriginal)
+
+        // The user's file was never rewritten as a whole: edits were appended and undo cut them off.
+        assertEquals("only the first reading and writes in place: ${TestDocumentProvider.modes}",
+            emptyList<String>(), TestDocumentProvider.modes.filter { it != "r" && it != "rw" })
+    }
+
+    @Test
+    fun afterAnUndoTheNextEditContinuesFromThere() {
+        val source = openThroughProvider("basic.pdf")
+        val original = source.readBytes()
+        select(0, "Sales", "trend")
+        vm.highlightSelection()
+        awaitMain("first highlight") { source.length() > original.size && !vm.state.value.working }
+        vm.undo()
+        awaitMain("undone") { source.length() == original.size.toLong() && !vm.state.value.working }
+        assertNull("the selection went with the undo", vm.state.value.selection)
+
+        select(0, "second", "blank")
+        vm.highlightSelection()
+        awaitMain("second highlight") { source.length() > original.size && !vm.state.value.working }
+        assertTrue(source.readBytes().copyOf(original.size).contentEquals(original))
+        inspect(source) { s ->
+            assertEquals("only the highlight that was not undone", 1, s.markups(0).size)
+        }
+        assertEquals(1, vm.markups(0).size)
+        assertTrue(vm.state.value.canUndo)
+        assertEquals(emptyList<String>(), TestDocumentProvider.modes.filter { it != "r" && it != "rw" })
+    }
+
+    @Test
+    fun undoingEverythingInAReadOnlyDocumentLeavesNothingUnsaved() {
+        val source = openThroughProvider("basic.pdf", writable = false)
+        val original = source.readBytes()
+        select(0, "Sales", "trend")
+        vm.highlightSelection()
+        awaitMain("flagged") { vm.state.value.editsNotInOriginal && !vm.state.value.working }
+        select(0, "second", "blank")
+        vm.highlightSelection()
+        awaitMain("second") { vm.markups(0).size == 2 && !vm.state.value.working }
+
+        vm.undo()
+        awaitMain("one undone") { vm.markups(0).size == 1 && !vm.state.value.working }
+        assertTrue("one edit is still only in the app", vm.state.value.editsNotInOriginal)
+        vm.undo()
+        awaitMain("all undone") { !vm.state.value.canUndo && !vm.state.value.working }
+        awaitMain("nothing is missing from the original any more") { !vm.state.value.editsNotInOriginal }
+        assertTrue(source.readBytes().contentEquals(original))
+    }
+
+    // --- pages --------------------------------------------------------------------------------------
+
+    private fun shownSizes(): List<String> = (0 until vm.pageCount).map { "%.0fx%.0f".format(vm.pageSize(it)[0], vm.pageSize(it)[1]) }
+
+    private fun pageWords(f: File): List<String> = inspect(f) { s ->
+        (0 until s.pageCount).map { i -> Regex("Tree page \\d (\\w+)").find(s.pageTextContent(i))!!.groupValues[1] }
+    }
+
+    @Test
+    fun deletingAPageUpdatesTheScreenAndTheUsersFileAndUndoBringsItBack() {
+        val source = openThroughProvider("page_tree.pdf")
+        val original = source.readBytes()
+        awaitMain("pages measured") { shownSizes() == listOf("612x792", "792x612", "400x600", "400x600", "500x700", "612x792") }
+        // a highlight on "delta", the fourth page, and a selection that is still open
+        select(3, "delta", "delta")
+        vm.highlightSelection()
+        awaitMain("highlight written") { source.length() > original.size && !vm.state.value.working }
+        val beforeDelete = source.readBytes()
+        select(4, "echo", "echo")
+        assertNotNull(vm.state.value.selection)
+
+        events.clear()
+        vm.deletePage(2) // "charlie"
+        awaitMain("deleted on screen") { vm.state.value.pageCount == 5 && !vm.state.value.working }
+        awaitMain("deleted in the file") { source.length() > beforeDelete.size }
+        val state = vm.state.value
+        assertEquals(1, state.structureVersion)
+        assertEquals("the page that moved up is shown", 2, state.showPage)
+        assertNull("a selection made before the pages moved is dropped", state.selection)
+        assertEquals(5, vm.pageCount)
+        assertEquals(listOf("612x792", "792x612", "400x600", "500x700", "612x792"), shownSizes())
+        val told = message(R.string.msg_page_deleted)!!
+        assertEquals("the page is named as the reader counts", "3", told.argument)
+        assertTrue("undo is offered with the message", told.undoable)
+        assertTrue(state.canUndo)
+        assertEquals(listOf("alpha", "bravo", "delta", "echo", "foxtrot"), pageWords(source))
+        assertTrue(source.readBytes().copyOf(beforeDelete.size).contentEquals(beforeDelete))
+        // highlights are looked up again under the new page numbers
+        vm.markups(2)
+        awaitMain("highlight follows its page") { vm.markups(2).size == 1 }
+        assertTrue(vm.markups(3).isEmpty())
+
+        events.clear()
+        vm.undo()
+        awaitMain("page back on screen") { vm.state.value.pageCount == 6 && !vm.state.value.working }
+        awaitMain("page back in the file") { source.length() == beforeDelete.size.toLong() }
+        assertTrue(source.readBytes().contentEquals(beforeDelete))
+        assertEquals(2, vm.state.value.structureVersion)
+        assertEquals(2, vm.state.value.showPage)
+        assertEquals("3", message(R.string.msg_undone_page_deleted)!!.argument)
+        awaitMain("sizes measured again") { shownSizes() == listOf("612x792", "792x612", "400x600", "400x600", "500x700", "612x792") }
+        assertEquals(listOf("alpha", "bravo", "charlie", "delta", "echo", "foxtrot"), pageWords(source))
+        vm.markups(3)
+        awaitMain("highlight back on the fourth page") { vm.markups(3).size == 1 }
+        assertEquals(emptyList<String>(), TestDocumentProvider.modes.filter { it != "r" && it != "rw" })
+    }
+
+    @Test
+    fun pagesCanBeDeletedDownToOneButNotFurther() {
+        val source = openThroughProvider("page_tree.pdf")
+        for (remaining in 5 downTo 1) {
+            vm.deletePage(0)
+            awaitMain("$remaining left") { vm.state.value.pageCount == remaining && !vm.state.value.working }
+        }
+        idle()
+        assertEquals(listOf("foxtrot"), pageWords(source))
+        assertEquals(listOf("612x792"), shownSizes())
+
+        events.clear()
+        val before = source.readBytes()
+        vm.deletePage(0)
+        awaitMain("explained") { message(R.string.msg_last_page) != null }
+        idle()
+        assertEquals(1, vm.state.value.pageCount)
+        assertTrue(source.readBytes().contentEquals(before))
+    }
+
+    @Test
+    fun pagesOfAProtectedDocumentCannotBeDeleted() {
+        open("encrypted_owner.pdf")
+        val before = file.readBytes()
+        vm.deletePage(0)
+        awaitMain("explained") { message(R.string.msg_protected) != null }
+        idle()
+        assertEquals(2, vm.state.value.pageCount)
+        assertFalse(vm.state.value.canUndo)
+        assertTrue(file.readBytes().contentEquals(before))
+    }
+
+    @Test
+    fun whenRendererAndEngineDisagreeAboutThePagesNoPageIsDeleted() {
+        // as with a damaged page list: the screen shows five pages, the engine finds six
+        rasterizers.pageLimit = 5
+        open("page_tree.pdf")
+        assertEquals(5, vm.state.value.pageCount)
+        val before = file.readBytes()
+        vm.deletePage(1)
+        awaitMain("refused") { message(R.string.msg_edit_failed) != null }
+        idle()
+        assertEquals(5, vm.state.value.pageCount)
+        assertTrue(file.readBytes().contentEquals(before))
     }
 
     // --- feature 1 and 2 ----------------------------------------------------------------------------

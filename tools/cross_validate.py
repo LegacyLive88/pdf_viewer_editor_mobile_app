@@ -21,6 +21,17 @@ PdfTestBase.publish) that states what must be true:
     original           file whose bytes the artifact must start with (incremental save)
     changed_areas      boxes "page:left,top,right,bottom" where an edit removed or put text
     unchanged_pages    pages that must look exactly like the original
+    same_pages         page of the artifact -> page of the earlier document it must look like
+                       (pages that moved because others were deleted or added)
+    reference          the earlier document, when the artifact is a rewritten copy and not
+                       that document with something appended
+    pages_from         page of the artifact -> [file, page] it was copied from
+    page_labels        the label every page must have ("ii", "7")
+    page_sizes         "widthxheight" of every page as displayed
+    bookmarks          "title>page" of every bookmark in order, one dot in front per level
+                       below the first, page -1 when it does not lead to a page
+    links              "page>target" of every link; target is a page or "uri"
+    fields             full names of the form fields, sorted
 
 Checks per artifact:
   * qpdf opens it without recovery and reports no structural problems
@@ -32,6 +43,9 @@ Checks per artifact:
   * rendered with PDFium, each highlight box is actually tinted and the text in it is still dark
   * rendered with PDFium, an edited page is pixel-identical to the original everywhere outside
     the edited area, and pages listed as unchanged are identical altogether
+  * pages that moved, or were copied from another file, look and read exactly like the page
+    they came from (PDFium), and page labels, page sizes and bookmarks are what the test
+    expects according to both PDFium and MuPDF
 
 Usage:
     ./gradlew :pdfcore:testDebugUnitTest
@@ -287,6 +301,107 @@ def check(json_path):
                 fail(name, "page %d: %d pixels differ from the original outside the edited area, around (%.0f..%.0f, %.0f..%.0f) pt" % (
                     i, count, xs.min() / SCALE, xs.max() / SCALE, ys.min() / SCALE, ys.max() / SCALE))
         before_doc.close()
+
+    # --- pages that moved, and pages that came from another file ------------------------------
+    def same_page(what, ours, theirs_doc, theirs):
+        if ours >= len(doc) or theirs >= len(theirs_doc):
+            fail(name, "page %d cannot be compared with %s: no such page" % (ours, what))
+            return
+        a = render(doc, ours, True)[:, :, :3].astype(np.int32)
+        b = render(theirs_doc, theirs, True)[:, :, :3].astype(np.int32)
+        if a.shape != b.shape:
+            fail(name, "page %d does not have the size of %s" % (ours, what))
+            return
+        different = np.abs(a - b).max(axis=2) > 40
+        count = int(different.sum())
+        if count > max(24, different.size // 4000):
+            ys, xs = np.nonzero(different)
+            fail(name, "page %d: %d pixels differ from %s, around (%.0f..%.0f, %.0f..%.0f) pt" % (
+                ours, count, what, xs.min() / SCALE, xs.max() / SCALE, ys.min() / SCALE, ys.max() / SCALE))
+        if norm(pdfium_text(doc, ours)) != norm(pdfium_text(theirs_doc, theirs)):
+            fail(name, "page %d does not have the text of %s" % (ours, what))
+
+    same = spec.get("same_pages", {})
+    earlier = spec.get("reference") or spec.get("original")
+    if same and not earlier:
+        fail(name, "same_pages given without a document to compare with")
+    elif same:
+        earlier_doc = pdfium.PdfDocument(os.path.join(folder, earlier))
+        for key in sorted(same, key=int):
+            same_page("page %d of the earlier document" % same[key], int(key), earlier_doc, same[key])
+        earlier_doc.close()
+    copied = spec.get("pages_from", {})
+    opened = {}
+    for key in sorted(copied, key=int):
+        source, source_page = copied[key]
+        if source not in opened:
+            opened[source] = pdfium.PdfDocument(os.path.join(folder, source))
+        same_page("page %d of the added document" % source_page, int(key), opened[source], source_page)
+    for d in opened.values():
+        d.close()
+
+    # --- page sizes, page labels, bookmarks -----------------------------------------------------
+    if "page_sizes" in spec:
+        by_pdfium = ["%dx%d" % tuple(round(v) for v in doc[i].get_size()) for i in range(len(doc))]
+        by_mupdf = ["%dx%d" % (round(p.rect.width), round(p.rect.height)) for p in mu]
+        for engine, actual in (("PDFium", by_pdfium), ("MuPDF", by_mupdf)):
+            if actual != spec["page_sizes"]:
+                fail(name, "%s sees page sizes %s, expected %s" % (engine, actual, spec["page_sizes"]))
+    if "page_labels" in spec:
+        actual = [p.get_label() for p in mu]
+        if actual != spec["page_labels"]:
+            fail(name, "MuPDF sees page labels %s, expected %s" % (actual, spec["page_labels"]))
+        by_pdfium = []
+        buffer = ctypes.create_string_buffer(256)
+        for i in range(len(doc)):
+            n = raw.FPDF_GetPageLabel(doc.raw, i, buffer, 256)
+            by_pdfium.append(buffer.raw[:max(n - 2, 0)].decode("utf-16-le"))
+        if by_pdfium != spec["page_labels"]:
+            fail(name, "PDFium sees page labels %s, expected %s" % (by_pdfium, spec["page_labels"]))
+    if "bookmarks" in spec:
+        by_mupdf = ["%s%s>%d" % ("." * (level - 1), title, page - 1 if page > 0 else -1)
+                    for level, title, page, *_ in mu.get_toc()]
+        by_pdfium = []
+        for item in doc.get_toc():
+            dest = raw.FPDFBookmark_GetDest(doc.raw, item.raw)
+            if not dest:
+                action = raw.FPDFBookmark_GetAction(item.raw)
+                if action and raw.FPDFAction_GetType(action) == raw.PDFACTION_GOTO:
+                    dest = raw.FPDFAction_GetDest(doc.raw, action)
+            index = raw.FPDFDest_GetDestPageIndex(doc.raw, dest) if dest else -1
+            by_pdfium.append("%s%s>%d" % ("." * item.level, item.get_title(), index))
+        for engine, actual in (("PDFium", by_pdfium), ("MuPDF", by_mupdf)):
+            if actual != spec["bookmarks"]:
+                fail(name, "%s sees bookmarks %s, expected %s" % (engine, actual, spec["bookmarks"]))
+    if "links" in spec:
+        actual = []
+        for p in mu:
+            for link in p.get_links():
+                if link["kind"] == pymupdf.LINK_URI:
+                    actual.append("%d>uri" % p.number)
+                elif link["kind"] in (pymupdf.LINK_GOTO, pymupdf.LINK_NAMED):
+                    actual.append("%d>%d" % (p.number, link.get("page", -1)))
+        if sorted(actual) != sorted(spec["links"]):
+            fail(name, "MuPDF sees links %s, expected %s" % (sorted(actual), sorted(spec["links"])))
+    if "fields" in spec:
+        def names(field, prefix):
+            title = str(field.get("/T", ""))
+            full = (prefix + "." + title) if prefix and title else (prefix or title)
+            kids = [k for k in field.get("/Kids", []) if "/T" in k]
+            if not kids:
+                return [full]
+            return [n for k in kids for n in names(k, full)]
+        with pikepdf.open(path) as pdf:
+            form = pdf.Root.get("/AcroForm")
+            actual = sorted(n for f in (form.get("/Fields", []) if form is not None else []) for n in names(f, ""))
+            order = [str(f.get("/T", "")) for f in (form.get("/CO", []) if form is not None else [])]
+        if actual != sorted(spec["fields"]):
+            fail(name, "qpdf sees form fields %s, expected %s" % (actual, sorted(spec["fields"])))
+        if any(n not in [a.split(".")[-1] for a in actual] for n in order):
+            fail(name, "the calculation order still lists a removed field: %s" % order)
+        shown = sorted(set(w.field_name for p in mu for w in p.widgets()))
+        if shown != sorted(spec["fields"]):
+            fail(name, "MuPDF shows form fields %s, expected %s" % (shown, sorted(spec["fields"])))
 
     # --- optional renders for looking at ------------------------------------------------------
     if render_dir:

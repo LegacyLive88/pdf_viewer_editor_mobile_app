@@ -156,6 +156,7 @@ class MainActivity : AppCompatActivity(), PdfPagesView.Listener {
         b.toolbar.setOnMenuItemClickListener { item ->
             when (item.itemId) {
                 R.id.menu_open -> openPicker()
+                R.id.menu_delete_page -> confirmDeletePage()
                 R.id.menu_close -> vm.closeDocument()
                 R.id.menu_about -> showAbout()
                 else -> return@setOnMenuItemClickListener false
@@ -166,9 +167,7 @@ class MainActivity : AppCompatActivity(), PdfPagesView.Listener {
 
         // Feature 5: select
         b.toolSelect.setOnClickListener { vm.toggleSelectMode() }
-        // Feature 4: zoom
-        b.toolZoomIn.setOnClickListener { b.pages.zoomIn() }
-        b.toolZoomOut.setOnClickListener { b.pages.zoomOut() }
+        b.toolUndo.setOnClickListener { vm.undo() }
         // Feature 1: save copy
         b.toolSaveCopy.setOnClickListener { askWhereToSave(adopt = false) }
         // Feature 2: share
@@ -220,15 +219,11 @@ class MainActivity : AppCompatActivity(), PdfPagesView.Listener {
 
     override fun onDoubleTap(pageIndex: Int, x: Float, y: Float) = vm.onDoubleTap(pageIndex, x, y)
 
-    override fun onViewportChanged(firstVisiblePage: Int, zoom: Float) {
-        updateSubtitle()
-        b.toolZoomIn.isEnabled = b.pages.canZoomIn
-        b.toolZoomOut.isEnabled = b.pages.canZoomOut
-    }
+    override fun onViewportChanged(currentPage: Int, zoom: Float) = updateSubtitle()
 
     private fun updateSubtitle() {
         val s = vm.state.value
-        val page = b.pages.firstVisiblePage()
+        val page = b.pages.currentPage()
         b.toolbar.subtitle = if (s.phase == Phase.READY && page >= 0) {
             getString(R.string.page_indicator, page + 1, s.pageCount)
         } else {
@@ -251,7 +246,11 @@ class MainActivity : AppCompatActivity(), PdfPagesView.Listener {
             attachedDocument = uri
             b.pages.setSource(if (ready) vm else null)
         } else if (ready && old != null) {
-            if (old.layoutVersion != s.layoutVersion) b.pages.onPageSizesChanged()
+            when {
+                // pages were added or removed: everything is laid out afresh
+                old.structureVersion != s.structureVersion -> b.pages.onDocumentChanged(s.showPage)
+                old.layoutVersion != s.layoutVersion -> b.pages.onPageSizesChanged()
+            }
             if (old.markupVersion != s.markupVersion) b.pages.onMarkupsChanged()
         }
         b.pages.isVisible = ready
@@ -277,6 +276,7 @@ class MainActivity : AppCompatActivity(), PdfPagesView.Listener {
         // Title bar
         b.toolbar.title = if (s.title.isNotEmpty()) s.title else getString(R.string.app_name)
         b.toolbar.menu.findItem(R.id.menu_close)?.isVisible = ready
+        b.toolbar.menu.findItem(R.id.menu_delete_page)?.isVisible = ready
         b.progress.isVisible = s.working || s.textBusy || s.phase == Phase.OPENING
         b.banner.isVisible = ready && s.editsNotInOriginal
         updateSubtitle()
@@ -304,8 +304,9 @@ class MainActivity : AppCompatActivity(), PdfPagesView.Listener {
         // A selection must stay reachable even if the tools were hidden.
         if (ready && !s.toolsVisible && (selecting || sel != null)) vm.setToolsVisible(true)
 
-        b.toolZoomIn.isEnabled = b.pages.canZoomIn
-        b.toolZoomOut.isEnabled = b.pages.canZoomOut
+        val canUndo = s.canUndo && !s.working
+        b.toolUndo.isEnabled = canUndo
+        b.toolUndo.alpha = if (canUndo) 1f else DISABLED_ALPHA
         backCallback.isEnabled = ready && (selecting || sel != null || !s.toolsVisible)
 
         b.root.post { updatePageInsets() }
@@ -345,10 +346,15 @@ class MainActivity : AppCompatActivity(), PdfPagesView.Listener {
             is UiEvent.Message -> snack(
                 if (event.argument != null) getString(event.text, event.argument) else getString(event.text),
                 event.long,
+                event.undoable,
             )
             is UiEvent.CopyToClipboard -> copy(event.text)
             is UiEvent.Share -> share(event.file)
-            is UiEvent.PageChanged -> b.pages.invalidatePage(event.pageIndex)
+            is UiEvent.PageChanged -> {
+                b.pages.invalidatePage(event.pageIndex)
+                if (event.reveal) reveal(event.pageIndex)
+            }
+            is UiEvent.RevealPage -> reveal(event.pageIndex)
             is UiEvent.EditParagraph -> {
                 editor?.dismiss()
                 editor = EditorDialog(event.paragraph).also { it.show() }
@@ -357,10 +363,37 @@ class MainActivity : AppCompatActivity(), PdfPagesView.Listener {
         }
     }
 
-    private fun snack(text: String, long: Boolean) {
-        val bar = Snackbar.make(b.root, text, if (long) LONG_MESSAGE_MS else Snackbar.LENGTH_SHORT)
+    private fun snack(text: String, long: Boolean, undoable: Boolean = false) {
+        val bar = Snackbar.make(b.root, text, if (long || undoable) LONG_MESSAGE_MS else Snackbar.LENGTH_SHORT)
+        if (undoable) bar.setAction(R.string.action_undo_short) { vm.undo() }
         if (b.bottomArea.isVisible) bar.anchorView = b.bottomArea
         bar.show()
+    }
+
+    /** Brings a page into view if none of it is: something on it has just changed. */
+    private fun reveal(pageIndex: Int) {
+        if (!b.pages.isPageVisible(pageIndex)) b.pages.scrollToPage(pageIndex)
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Pages
+    // ---------------------------------------------------------------------------------------------
+
+    /** "Delete this page": this page is the one the title bar names. */
+    private fun confirmDeletePage() {
+        val s = vm.state.value
+        val page = b.pages.currentPage()
+        if (s.phase != Phase.READY || page < 0) return
+        if (s.pageCount <= 1) {
+            snack(getString(R.string.msg_last_page), true)
+            return
+        }
+        MaterialAlertDialogBuilder(this)
+            .setTitle(getString(R.string.dialog_delete_page_title, (page + 1).toString()))
+            .setMessage(getString(R.string.dialog_delete_page_body, (page + 1).toString(), s.pageCount.toString()))
+            .setPositiveButton(R.string.action_delete) { _, _ -> vm.deletePage(page) }
+            .setNegativeButton(R.string.action_cancel, null)
+            .show()
     }
 
     private fun copy(text: String) {
@@ -477,5 +510,8 @@ class MainActivity : AppCompatActivity(), PdfPagesView.Listener {
 
         /** Long messages are a sentence or two; the stock "long" (2.75 s) is too short to read them. */
         const val LONG_MESSAGE_MS = 6000
+
+        /** How a tool that cannot be used right now is shown. */
+        const val DISABLED_ALPHA = 0.38f
     }
 }

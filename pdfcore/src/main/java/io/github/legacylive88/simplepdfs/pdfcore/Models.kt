@@ -198,6 +198,8 @@ class PdfEditException(val reason: Reason, message: String, cause: Throwable? = 
         NOT_EDITABLE,
         /** The change was applied in memory but the result failed verification and was discarded. */
         VERIFICATION_FAILED,
+        /** A document must keep at least one page, so its only page cannot be deleted. */
+        LAST_PAGE,
         /** Anything else (I/O, malformed PDF structures…). */
         FAILED,
     }
@@ -234,19 +236,58 @@ class PageChange(
 }
 
 /**
+ * Two pages that must look the same: page [before] of the document as it was and page [after]
+ * of the newly written file. After a page has been deleted, for example, what was page 5 must
+ * now be page 4 and look exactly as it did.
+ */
+class PagePair(val before: Int, val after: Int)
+
+/**
+ * A page of the newly written file that must look like a page of another file: page
+ * [sourcePage] of [source] was brought in as page [page].
+ */
+class CopiedPage(val source: java.io.File, val sourcePage: Int, val page: Int)
+
+/**
+ * What a newly written file has to satisfy before the engine accepts it.
+ *
+ * @property expectedPageCount number of pages the file must have
+ * @property changes pages whose own content or annotations were changed (same page number
+ *   before and after)
+ * @property unchanged pages that only moved, or did not change at all, and must look the same
+ * @property copied pages that came from another document
+ */
+class SaveCheck(
+    val expectedPageCount: Int,
+    val changes: List<PageChange> = emptyList(),
+    val unchanged: List<PagePair> = emptyList(),
+    val copied: List<CopiedPage> = emptyList(),
+)
+
+/**
  * Checks a freshly written file before the engine accepts it as the new document state.
  * The app supplies an implementation backed by an independent PDF implementation (Android's
  * PdfRenderer), so an edit is only ever kept if a second implementation can open the result
- * and agrees that nothing outside the edited area changed.
+ * and agrees that nothing changed except what was meant to.
  */
 fun interface SaveVerifier {
     /**
      * @param candidate the newly written file
      * @param previous the document as it was before this edit
-     * @param expectedPageCount number of pages the document must have
-     * @param changes what was changed
+     * @param check what the candidate must satisfy
      * @throws Exception if the candidate is not acceptable
      */
     @Throws(Exception::class)
-    fun verify(candidate: java.io.File, previous: java.io.File, expectedPageCount: Int, changes: List<PageChange>)
+    fun verify(candidate: java.io.File, previous: java.io.File, check: SaveCheck)
 }
+
+/** What kind of change an edit made; lets the app say what Undo has taken back. */
+enum class EditKind { HIGHLIGHT_ADDED, HIGHLIGHT_REMOVED, PARAGRAPH_EDITED, PAGE_DELETED, PAGES_ADDED, IMAGE_PLACED }
+
+/**
+ * An edit that [PdfSession.undo] has taken back.
+ *
+ * @property pageIndex the page to show the user: where the edit had been made, as a page
+ *   number of the document as it is now
+ */
+class UndoneEdit(val kind: EditKind, val pageIndex: Int)

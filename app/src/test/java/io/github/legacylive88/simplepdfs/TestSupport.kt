@@ -47,6 +47,9 @@ class FakeRasterizer(
 
         /** Empty like Android 14 and older; form fields like Android 15 and newer. */
         var drawnAnnotationKinds: Set<AnnotationKind> = emptySet()
+
+        /** Set to make the renderer see fewer pages than the file has, as with a damaged page list. */
+        var pageLimit = Int.MAX_VALUE
         override fun open(file: File): PageRasterizer {
             val sizes = try {
                 PDDocument.load(file).use { doc ->
@@ -66,16 +69,27 @@ class FakeRasterizer(
                 throw IOException("not a PDF", e)
             }
             synchronized(log) { log.add("open ${file.name}") }
-            return FakeRasterizer(file, sizes, log, drawnAnnotationKinds)
+            return FakeRasterizer(file, sizes.take(pageLimit), log, drawnAnnotationKinds)
         }
     }
 }
 
 /** Like the app's verifier, but using PDFBox to re-read the written file. */
-val reloadVerifier = SaveVerifier { candidate, _, expectedPageCount, changes ->
+val reloadVerifier = SaveVerifier { candidate, previous, check ->
+    fun content(doc: PDDocument, page: Int): ByteArray = doc.getPage(page).contents?.use { it.readBytes() } ?: ByteArray(0)
     PDDocument.load(candidate).use { doc ->
-        check(doc.numberOfPages == expectedPageCount)
-        for (c in changes) doc.getPage(c.pageIndex).contents.use { it.readBytes() }
+        check(doc.numberOfPages == check.expectedPageCount)
+        for (c in check.changes) content(doc, c.pageIndex)
+        if (check.unchanged.isNotEmpty()) {
+            PDDocument.load(previous).use { old ->
+                for (pair in check.unchanged) check(content(old, pair.before).contentEquals(content(doc, pair.after)))
+            }
+        }
+        for (copy in check.copied) {
+            PDDocument.load(copy.source).use { other ->
+                check(content(other, copy.sourcePage).contentEquals(content(doc, copy.page)))
+            }
+        }
     }
 }
 
@@ -102,6 +116,9 @@ class TestDocumentProvider : ContentProvider() {
         @JvmStatic var writable = true
         @JvmStatic var displayName = "Attachment.pdf"
         @JvmStatic var seekable = true
+
+        /** Every mode the document was opened in, in order ("r", "rw", "wt", ...). */
+        @JvmStatic val modes: MutableList<String> = java.util.Collections.synchronizedList(ArrayList())
         fun uri(): Uri = Uri.parse("content://$AUTHORITY/doc")
     }
 
@@ -115,6 +132,7 @@ class TestDocumentProvider : ContentProvider() {
 
     override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor {
         val f = file ?: throw FileNotFoundException()
+        modes.add(mode)
         if (mode != "r" && !writable) throw SecurityException("read-only document")
         if (mode.contains("rw") && !mode.contains('t') && !seekable) throw FileNotFoundException("no random access")
         return ParcelFileDescriptor.open(f, ParcelFileDescriptor.parseMode(mode))

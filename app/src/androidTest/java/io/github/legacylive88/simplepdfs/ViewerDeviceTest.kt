@@ -4,6 +4,7 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.SystemClock
+import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.View
 import androidx.core.content.FileProvider
@@ -13,11 +14,13 @@ import androidx.test.espresso.Espresso.onView
 import androidx.test.espresso.action.ViewActions.click
 import androidx.test.espresso.action.ViewActions.closeSoftKeyboard
 import androidx.test.espresso.action.ViewActions.replaceText
+import androidx.test.espresso.assertion.ViewAssertions.doesNotExist
 import androidx.test.espresso.assertion.ViewAssertions.matches
 import androidx.test.espresso.matcher.RootMatchers.isDialog
 import androidx.test.espresso.matcher.RootMatchers.isPlatformPopup
 import androidx.test.espresso.matcher.ViewMatchers.isDescendantOfA
 import androidx.test.espresso.matcher.ViewMatchers.isDisplayed
+import androidx.test.espresso.matcher.ViewMatchers.isEnabled
 import androidx.test.espresso.matcher.ViewMatchers.withContentDescription
 import androidx.test.espresso.matcher.ViewMatchers.withEffectiveVisibility
 import androidx.test.espresso.matcher.ViewMatchers.withId
@@ -27,18 +30,22 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.platform.graphics.HardwareRendererCompat
 import io.github.legacylive88.simplepdfs.pdfcore.AnnotationKind
+import io.github.legacylive88.simplepdfs.pdfcore.CopiedPage
 import io.github.legacylive88.simplepdfs.pdfcore.MarkupKind
 import io.github.legacylive88.simplepdfs.pdfcore.PageChange
+import io.github.legacylive88.simplepdfs.pdfcore.PagePair
 import io.github.legacylive88.simplepdfs.pdfcore.PageSize
 import io.github.legacylive88.simplepdfs.pdfcore.PdfPoint
 import io.github.legacylive88.simplepdfs.pdfcore.PdfSession
 import io.github.legacylive88.simplepdfs.pdfcore.Quad
+import io.github.legacylive88.simplepdfs.pdfcore.SaveCheck
 import io.github.legacylive88.simplepdfs.render.AnnotationProbe
 import io.github.legacylive88.simplepdfs.render.PlatformRasterizer
 import io.github.legacylive88.simplepdfs.render.RendererFactory
 import io.github.legacylive88.simplepdfs.view.PdfPagesView
 import org.hamcrest.Matchers.allOf
 import org.hamcrest.Matchers.containsString
+import org.hamcrest.Matchers.not
 import org.junit.After
 import org.junit.Before
 import org.junit.Assert.assertEquals
@@ -52,8 +59,8 @@ import java.io.File
 import java.io.FileOutputStream
 
 /**
- * The six features exercised on a real Android runtime: real platform PDF rendering, real
- * touch events, the real file being written.
+ * The features exercised on a real Android runtime: real platform PDF rendering, real touch
+ * events, the real file being written.
  *
  * Each test copies a fixture into the app's storage, opens it through an "Open with" intent and
  * then works the UI. What ended up in the file is checked by reading it back with a fresh
@@ -193,6 +200,70 @@ class ViewerDeviceTest {
         instrumentation.waitForIdleSync()
     }
 
+    /**
+     * Two fingers on the pages, moving apart or towards each other along a horizontal line
+     * through [centre] (a position in the page view). The touches are handed to the system, so
+     * they reach the app the way real ones do.
+     */
+    private fun pinch(centre: FloatArray, fromSpan: Float, toSpan: Float, steps: Int = 30) {
+        val origin = IntArray(2)
+        onActivity { pagesView(it).getLocationOnScreen(origin) }
+        val x = origin[0] + centre[0]
+        val y = origin[1] + centre[1]
+        val fingers = Array(2) { i -> MotionEvent.PointerProperties().apply { id = i; toolType = MotionEvent.TOOL_TYPE_FINGER } }
+        fun at(span: Float) = Array(2) { i ->
+            MotionEvent.PointerCoords().apply { this.x = x + (i - 0.5f) * span; this.y = y; pressure = 1f; size = 1f }
+        }
+        val down = SystemClock.uptimeMillis()
+        fun send(action: Int, count: Int, span: Float) {
+            val e = MotionEvent.obtain(
+                down, SystemClock.uptimeMillis(), action, count, fingers, at(span),
+                0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0,
+            )
+            assertTrue("the system accepts the touch", instrumentation.uiAutomation.injectInputEvent(e, true))
+            e.recycle()
+        }
+        val second = 1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT
+        send(MotionEvent.ACTION_DOWN, 1, fromSpan)
+        send(MotionEvent.ACTION_POINTER_DOWN or second, 2, fromSpan)
+        for (i in 1..steps) {
+            send(MotionEvent.ACTION_MOVE, 2, fromSpan + (toSpan - fromSpan) * i / steps)
+            SystemClock.sleep(10)
+        }
+        send(MotionEvent.ACTION_POINTER_UP or second, 2, toSpan)
+        send(MotionEvent.ACTION_UP, 1, toSpan)
+        instrumentation.waitForIdleSync()
+    }
+
+    private fun zoom(): Float = onActivity { pagesView(it).zoom }
+
+    /** Opens the menu behind the three dots in the title bar and chooses an entry. */
+    private fun chooseFromMenu(entry: Int) {
+        onView(withContentDescription(androidx.appcompat.R.string.abc_action_menu_overflow_description)).perform(click())
+        // the menu is a window of its own, which may take a moment to appear
+        onView(withText(entry)).inRoot(isPlatformPopup()).perform(click())
+    }
+
+    /** Waits until a text is on the screen (messages slide in and stay for a few seconds). */
+    private fun waitForText(text: String, timeoutMs: Long = 10_000) = waitFor("'$text' on the screen", timeoutMs) {
+        try {
+            onView(withText(text)).check(matches(isDisplayed())); true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun waitForEditor() = waitFor("editor shown") {
+        try {
+            onView(withId(R.id.editText)).inRoot(isDialog()).check(matches(isDisplayed())); true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun subtitleShows(text: String) =
+        onView(allOf(withText(text), isDescendantOfA(withId(R.id.toolbar)))).check(matches(isDisplayed()))
+
     private fun screenshot(name: String) {
         instrumentation.waitForIdleSync()
         SystemClock.sleep(700)
@@ -283,23 +354,59 @@ class ViewerDeviceTest {
     }
 
     @Test
-    fun feature4_zoomButtonsChangeTheMagnification() {
+    fun feature4_pinchingWithTwoFingersZoomsInAndOut() {
         launch("basic.pdf")
-        val start = onActivity { pagesView(it).zoom }
-        assertEquals(1f, start, 0.001f)
-        onView(withId(R.id.toolZoomIn)).perform(click())
-        waitFor("zoomed in") { onActivity { pagesView(it).zoom } > 1.35f }
-        onView(withId(R.id.toolZoomIn)).perform(click())
-        waitFor("zoomed in twice") { onActivity { pagesView(it).zoom } > 1.9f }
+        assertEquals(1f, zoom(), 0.001f)
+        // Earlier versions had buttons for this. Two fingers do it, as everywhere else.
+        onView(withContentDescription(containsString("oom"))).check(doesNotExist())
+
+        // Android only takes two fingers for a pinch when they are a good way apart (27 mm).
+        val metrics = context.resources.displayMetrics
+        val width = onActivity { pagesView(it).width }.toFloat()
+        val near = 30f / 25.4f * metrics.xdpi
+        val far = 0.76f * width
+        assertTrue("the screen is wide enough for the gesture ($near to $far)", far > near * 1.3f)
+
+        // Fingers apart, around a word: the page grows and the word stays between the fingers.
+        val word = locate(0, "grew")
+        val spot = toView(0, word)
+        var gestures = 0
+        while (zoom() < 1.8f && gestures < 6) {
+            val before = zoom()
+            pinch(toView(0, word), near, far)
+            gestures++
+            assertTrue("moving the fingers apart magnifies (from $before to ${zoom()})", zoom() > before * 1.1f)
+        }
+        assertTrue("zoomed in to ${zoom()} with $gestures gestures", zoom() >= 1.8f)
+        val now = toView(0, word)
+        assertEquals("the word is still under the fingers (across)", spot[0], now[0], width * 0.04f)
+        assertEquals("the word is still under the fingers (down)", spot[1], now[1], width * 0.04f)
         SystemClock.sleep(2500) // let the sharp patch render
-        screenshot("04-zoomed-in")
-        // Text must still be where the engine says it is after zooming: tap-to-select proves it.
-        onView(withId(R.id.toolZoomOut)).perform(click())
-        waitFor("zoomed out once") { onActivity { pagesView(it).zoom } < 1.5f }
-        onView(withId(R.id.toolZoomOut)).perform(click())
-        onView(withId(R.id.toolZoomOut)).perform(click())
-        waitFor("zoomed out below 1") { onActivity { pagesView(it).zoom } < 0.8f }
-        screenshot("04-zoomed-out")
+        screenshot("04-pinched-in")
+        val ink = darkestAlong(0, word)
+        assertTrue("the word is drawn where it should be, darkest was ${Integer.toHexString(ink)}", (ink and 0xFF) < 0x90)
+
+        // Text is still where the engine says it is: taps select the words that are tapped.
+        onView(withId(R.id.toolSelect)).perform(click())
+        tap(0, locate(0, "Sales"))
+        waitFor("first point taken") { state().selectMode == SelectMode.SECOND_POINT }
+        tap(0, word)
+        waitFor("selection made") { state().selection != null }
+        assertEquals("Sales grew", state().selection!!.text)
+        onView(withId(R.id.selDone)).perform(click())
+
+        // Fingers together: smaller again, down to less than the full width, but not endlessly.
+        gestures = 0
+        while (zoom() > 0.8f && gestures < 8) {
+            val before = zoom()
+            pinch(floatArrayOf(width / 2f, spot[1]), far, near)
+            gestures++
+            assertTrue("moving the fingers together makes it smaller (from $before to ${zoom()})", zoom() < before * 0.95f)
+        }
+        assertTrue("zoomed out to ${zoom()} with $gestures gestures", zoom() <= 0.8f)
+        repeat(3) { pinch(floatArrayOf(width / 2f, spot[1]), far, near) }
+        assertEquals("half the width is the smallest", PdfPagesView.MIN_ZOOM, zoom(), 0.001f)
+        screenshot("04-pinched-out")
     }
 
     @Test
@@ -376,13 +483,7 @@ class ViewerDeviceTest {
         launch("basic.pdf")
         val original = file.readBytes()
         doubleTap(0, locate(0, "follows"))
-        waitFor("editor shown") {
-            try {
-                onView(withId(R.id.editText)).inRoot(isDialog()).check(matches(isDisplayed())); true
-            } catch (_: Throwable) {
-                false
-            }
-        }
+        waitForEditor()
         onView(withId(R.id.editText)).inRoot(isDialog())
             .check(matches(withText(containsString("A second paragraph follows after a blank line."))))
         onView(withId(R.id.editNote)).inRoot(isDialog()).check(matches(withText(containsString("Liberation Sans"))))
@@ -432,13 +533,7 @@ class ViewerDeviceTest {
         assertFalse("the place can be written to, so edits go into the file itself", state().editsNotInOriginal)
 
         doubleTap(0, locate(0, "follows"))
-        waitFor("editor shown") {
-            try {
-                onView(withId(R.id.editText)).inRoot(isDialog()).check(matches(isDisplayed())); true
-            } catch (_: Throwable) {
-                false
-            }
-        }
+        waitForEditor()
         val newText = "Written back through the provider."
         onView(withId(R.id.editText)).inRoot(isDialog()).perform(replaceText(newText), closeSoftKeyboard())
         onView(withText(R.string.action_save)).inRoot(isDialog()).perform(click())
@@ -452,6 +547,12 @@ class ViewerDeviceTest {
             assertFalse(text, text.contains("A second paragraph follows"))
         }
         assertFalse(state().editsNotInOriginal)
+
+        // Undo takes the tail off again, in the other app's file.
+        onView(withId(R.id.toolUndo)).perform(click())
+        waitFor("undo written back") { !state().working && file.length() == original.size.toLong() }
+        assertTrue("the other app's file is exactly what it was", file.readBytes().contentEquals(original))
+        assertFalse(state().editsNotInOriginal)
         file.delete()
     }
 
@@ -460,13 +561,7 @@ class ViewerDeviceTest {
         launch("basic.pdf")
         val original = file.readBytes()
         doubleTap(0, locate(0, "follows"))
-        waitFor("editor shown") {
-            try {
-                onView(withId(R.id.editText)).inRoot(isDialog()).check(matches(isDisplayed())); true
-            } catch (_: Throwable) {
-                false
-            }
-        }
+        waitForEditor()
         onView(withId(R.id.editText)).inRoot(isDialog()).perform(replaceText("Chinese 中文 text"), closeSoftKeyboard())
         onView(withText(R.string.action_save)).inRoot(isDialog()).perform(click())
         // The message names the characters; it appears under the text field, in the dialog.
@@ -582,13 +677,13 @@ class ViewerDeviceTest {
         val size = PageSize(612f, 792f)
         // The same pair of files, honestly described: accepted.
         val honest = PageChange(0, size, true, paragraph.quads + Quad(72f, 200f, 420f, 200f, 420f, 250f, 72f, 250f))
-        PlatformRasterizer.VERIFIER.verify(edited, original, 2, listOf(honest))
+        PlatformRasterizer.VERIFIER.verify(edited, original, SaveCheck(2, changes = listOf(honest)))
 
         // Now claim the edit was somewhere else on the page. To the verifier this is an edit
         // that changed text outside its area – exactly what collateral damage looks like.
         val elsewhere = PageChange(0, size, true, listOf(Quad(72f, 600f, 300f, 600f, 300f, 640f, 72f, 640f)))
         try {
-            PlatformRasterizer.VERIFIER.verify(edited, original, 2, listOf(elsewhere))
+            PlatformRasterizer.VERIFIER.verify(edited, original, SaveCheck(2, changes = listOf(elsewhere)))
             throw AssertionError("a change outside the declared area must be rejected")
         } catch (e: java.io.IOException) {
             assertTrue(e.message, e.message!!.contains("other parts of page 1"))
@@ -596,18 +691,59 @@ class ViewerDeviceTest {
 
         // A wrong page count is rejected, and so is something that is not a PDF at all.
         try {
-            PlatformRasterizer.VERIFIER.verify(edited, original, 3, listOf(honest))
+            PlatformRasterizer.VERIFIER.verify(edited, original, SaveCheck(3, changes = listOf(honest)))
             throw AssertionError("a wrong page count must be rejected")
         } catch (e: java.io.IOException) {
             assertTrue(e.message, e.message!!.contains("Page count"))
         }
         val junk = File(dir, "junk.pdf").apply { writeText("not a pdf") }
         try {
-            PlatformRasterizer.VERIFIER.verify(junk, original, 2, listOf(honest))
+            PlatformRasterizer.VERIFIER.verify(junk, original, SaveCheck(2, changes = listOf(honest)))
             throw AssertionError("junk must be rejected")
         } catch (e: java.io.IOException) {
             // expected
         }
+    }
+
+    @Test
+    fun theSaveVerifierComparesPagesThatMustStayAsTheyAreAndPagesThatWereCopied() {
+        // What deleting and adding pages rely on: pages that were not meant to change, and
+        // pages taken over from another file, must look exactly like where they came from.
+        File(dir, "docs").mkdirs()
+        val original = File(File(dir, "docs"), "pages.pdf")
+        instrumentation.context.assets.open("fixtures/page_tree.pdf").use { input -> FileOutputStream(original).use { input.copyTo(it) } }
+        val session = PdfSession.open(context, original, File(dir, "pages-work"), PlatformRasterizer.VERIFIER)
+        session.deletePage(2) // goes through the real verifier itself
+        assertEquals(5, session.pageCount)
+        val shorter = File(dir, "pages-shorter.pdf")
+        session.copyTo(shorter)
+        session.close()
+
+        fun rejected(check: SaveCheck, expected: String) {
+            try {
+                PlatformRasterizer.VERIFIER.verify(shorter, original, check)
+                throw AssertionError("must be rejected: $expected")
+            } catch (e: java.io.IOException) {
+                assertTrue(e.message, e.message!!.contains(expected))
+            }
+        }
+
+        // Honestly described: pages 1 and 2 stayed, the old pages 4 to 6 moved up by one.
+        val honest = listOf(PagePair(0, 0), PagePair(1, 1), PagePair(3, 2), PagePair(4, 3), PagePair(5, 4))
+        PlatformRasterizer.VERIFIER.verify(shorter, original, SaveCheck(5, unchanged = honest))
+        // The same described as pages taken from the other file.
+        PlatformRasterizer.VERIFIER.verify(
+            shorter, original,
+            SaveCheck(5, copied = listOf(CopiedPage(original, 0, 0), CopiedPage(original, 3, 2), CopiedPage(original, 5, 4))),
+        )
+
+        // Had the wrong page gone, a page would show something else than it did.
+        rejected(SaveCheck(5, unchanged = listOf(PagePair(0, 0), PagePair(4, 2))), "Page 3")
+        rejected(SaveCheck(5, unchanged = listOf(PagePair(2, 2))), "would no longer look as it did")
+        rejected(SaveCheck(5, copied = listOf(CopiedPage(original, 2, 2))), "would not look like the page it was copied from")
+        // A page that does not exist cannot be compared with.
+        rejected(SaveCheck(5, unchanged = listOf(PagePair(6, 4))), "no page 7")
+        rejected(SaveCheck(6, unchanged = honest), "Page count")
     }
 
     @Test
@@ -704,13 +840,7 @@ class ViewerDeviceTest {
         waitFor("page indicator") { onActivity { pagesView(it).firstVisiblePage() } == 149 }
         SystemClock.sleep(2000)
         doubleTap(149, locate(149, "Section"))
-        waitFor("editor shown") {
-            try {
-                onView(withId(R.id.editText)).inRoot(isDialog()).check(matches(isDisplayed())); true
-            } catch (_: Throwable) {
-                false
-            }
-        }
+        waitForEditor()
         onView(withId(R.id.editText)).inRoot(isDialog()).perform(replaceText("Chapter 150"), closeSoftKeyboard())
         val before = file.length()
         onView(withText(R.string.action_save)).inRoot(isDialog()).perform(click())
@@ -777,6 +907,145 @@ class ViewerDeviceTest {
     }
 
     @Test
+    fun undoTakesChangesBackOneByOneUntilTheFileIsWhatItWas() {
+        launch("basic.pdf")
+        val original = file.readBytes()
+        val follows = locate(0, "follows")
+        val grew = locate(0, "grew")
+        val tint = floatArrayOf(grew[0], grew[1] - 5.5f)
+        assertFalse(state().canUndo)
+        onView(withId(R.id.toolUndo)).check(matches(not(isEnabled())))
+
+        // First change: a highlight.
+        onView(withId(R.id.toolSelect)).perform(click())
+        tap(0, locate(0, "Sales"))
+        waitFor("first point") { state().selectMode == SelectMode.SECOND_POINT }
+        tap(0, grew)
+        waitFor("selection") { state().selection != null }
+        onView(withId(R.id.selHighlight)).perform(click())
+        waitFor("highlight saved") { val st = state(); !st.working && st.markupVersion > 0 }
+        val highlighted = file.readBytes()
+        assertTrue("the highlight was added to the file", highlighted.size > original.size)
+        onView(withId(R.id.toolUndo)).check(matches(isEnabled()))
+
+        // Second change: another paragraph gets a much shorter text.
+        doubleTap(0, follows)
+        waitForEditor()
+        onView(withId(R.id.editText)).inRoot(isDialog()).perform(replaceText("Brief."), closeSoftKeyboard())
+        onView(withText(R.string.action_save)).inRoot(isDialog()).perform(click())
+        waitFor("edit saved") { !state().working && file.length() > highlighted.size }
+        SystemClock.sleep(2500) // the page is drawn again from the new file
+        val paper = darkestAlong(0, follows)
+        assertTrue("where the old words stood is paper now, was ${Integer.toHexString(paper)}", (paper and 0xFF) > 0xC0)
+        screenshot("15-before-undo")
+
+        // Undo once: the paragraph is back, in the file and on the screen. The highlight stays.
+        onView(withId(R.id.toolUndo)).perform(click())
+        waitFor("paragraph edit undone") { !state().working && file.length() == highlighted.size.toLong() }
+        assertTrue("the file is exactly what it was after the highlight", file.readBytes().contentEquals(highlighted))
+        waitForText(context.getString(R.string.msg_undone_paragraph))
+        SystemClock.sleep(2500)
+        val ink = darkestAlong(0, follows)
+        assertTrue("the old words are drawn again, darkest was ${Integer.toHexString(ink)}", (ink and 0xFF) < 0x90)
+        assertTrue("the highlight is still shown", isHighlightTint(colourAt(0, tint)))
+        assertTrue(state().canUndo)
+        screenshot("15-undone-once")
+
+        // Undo again: nothing of what was done is left, and there is nothing more to undo.
+        onView(withId(R.id.toolUndo)).perform(click())
+        waitFor("highlight undone") { !state().working && file.length() == original.size.toLong() }
+        assertTrue("the file is exactly the file that was opened", file.readBytes().contentEquals(original))
+        waitForText(context.getString(R.string.msg_undone_highlight))
+        SystemClock.sleep(1500)
+        assertFalse("the highlight is gone from the screen", isHighlightTint(colourAt(0, tint)))
+        assertFalse(state().canUndo)
+        onView(withId(R.id.toolUndo)).check(matches(not(isEnabled())))
+        screenshot("15-undone-twice")
+    }
+
+    @Test
+    fun deleteThisPageRemovesThePageOnTheScreenAndUndoBringsItBack() {
+        launch("page_tree.pdf")
+        val original = file.readBytes()
+        assertEquals(6, state().pageCount)
+        // Page 4 measures 400 x 600 and page 5 500 x 700. When page 5 moves up into the place
+        // of page 4, a picture left over from page 4 would show its words in other spots.
+        onActivity { pagesView(it).scrollToPage(3) }
+        waitFor("page 4 is the page on the screen") { onActivity { pagesView(it).currentPage() } == 3 }
+        subtitleShows("Page 4 of 6")
+        SystemClock.sleep(1500)
+
+        chooseFromMenu(R.string.action_delete_page)
+        onView(withText(context.getString(R.string.dialog_delete_page_title, "4"))).inRoot(isDialog()).check(matches(isDisplayed()))
+        screenshot("16-delete-page-question")
+        onView(withText(R.string.action_delete)).inRoot(isDialog()).perform(click())
+        waitFor("page deleted", 240_000) { val st = state(); !st.working && st.pageCount == 5 }
+        waitForText(context.getString(R.string.msg_page_deleted, "4"))
+        subtitleShows("Page 4 of 5")
+
+        val saved = file.readBytes()
+        assertTrue("the deletion was added to the file; nothing before it was rewritten",
+            saved.size > original.size && saved.copyOfRange(0, original.size).contentEquals(original))
+        readFile { s ->
+            assertEquals(5, s.pageCount)
+            assertTrue(s.pageTextContent(2), s.pageTextContent(2).contains("Tree page 3 charlie"))
+            assertTrue(s.pageTextContent(3), s.pageTextContent(3).contains("Tree page 5 echo"))
+            assertTrue(s.pageTextContent(4), s.pageTextContent(4).contains("Tree page 6 foxtrot"))
+            assertEquals(500f, s.pageSize(3).width, 0.01f)
+        }
+        // The screen shows the new fourth page, drawn afresh: its words are where they belong.
+        SystemClock.sleep(2500)
+        for (word in listOf("echo", "ECHO")) {
+            val ink = darkestAlong(3, locate(3, word))
+            assertTrue("'$word' is drawn in its place, darkest was ${Integer.toHexString(ink)}", (ink and 0xFF) < 0x90)
+        }
+        screenshot("16-page-deleted")
+
+        // Undo with the button: the page is back and the file is what it was, byte for byte.
+        onView(withId(R.id.toolUndo)).perform(click())
+        waitFor("page back", 240_000) { val st = state(); !st.working && st.pageCount == 6 }
+        assertTrue("the file is exactly the file that was opened", file.readBytes().contentEquals(original))
+        waitForText(context.getString(R.string.msg_undone_page_deleted, "4"))
+        subtitleShows("Page 4 of 6")
+        SystemClock.sleep(2500)
+        for (word in listOf("delta", "DELTA")) {
+            val ink = darkestAlong(3, locate(3, word))
+            assertTrue("'$word' is drawn in its place again, darkest was ${Integer.toHexString(ink)}", (ink and 0xFF) < 0x90)
+        }
+        assertFalse(state().canUndo)
+
+        // The message about a deleted page offers Undo as well.
+        chooseFromMenu(R.string.action_delete_page)
+        onView(withText(R.string.action_delete)).inRoot(isDialog()).perform(click())
+        waitFor("page deleted again", 240_000) { val st = state(); !st.working && st.pageCount == 5 }
+        waitFor("Undo offered in the message", 10_000) {
+            try {
+                onView(allOf(withId(com.google.android.material.R.id.snackbar_action), withText(R.string.action_undo_short), isDisplayed()))
+                    .perform(click())
+                true
+            } catch (_: Throwable) {
+                false
+            }
+        }
+        waitFor("page back again", 240_000) { val st = state(); !st.working && st.pageCount == 6 }
+        assertTrue(file.readBytes().contentEquals(original))
+        screenshot("16-page-back")
+    }
+
+    @Test
+    fun theOnlyPageOfADocumentCannotBeDeleted() {
+        launch("columns.pdf")
+        val original = file.readBytes()
+        assertEquals(1, state().pageCount)
+        chooseFromMenu(R.string.action_delete_page)
+        waitForText(context.getString(R.string.msg_last_page))
+        waitForIdleEngine()
+        assertEquals(1, state().pageCount)
+        assertFalse(state().canUndo)
+        assertTrue("nothing was written", file.readBytes().contentEquals(original))
+    }
+
+    @Test
     fun turningThePhoneKeepsTheDocumentAndThePlaceInIt() {
         launch("operators.pdf") // four pages
         onActivity { pagesView(it).scrollToPage(2) }
@@ -804,6 +1073,9 @@ class ViewerDeviceTest {
         scenario = ActivityScenario.launch(MainActivity::class.java)
         onView(withContentDescription(androidx.appcompat.R.string.abc_action_menu_overflow_description)).perform(click())
         // the menu is a window of its own, which may take a moment to appear
+        onView(withText(R.string.action_about)).inRoot(isPlatformPopup()).check(matches(isDisplayed()))
+        // without a document there is no page to delete
+        onView(withText(R.string.action_delete_page)).inRoot(isPlatformPopup()).check(doesNotExist())
         onView(withText(R.string.action_about)).inRoot(isPlatformPopup()).perform(click())
         onView(withText(containsString(BuildConfig.VERSION_NAME))).inRoot(isDialog()).check(matches(isDisplayed()))
         screenshot("10-about")

@@ -32,13 +32,28 @@ abstract class PdfTestBase {
     protected val context: Context get() = ApplicationProvider.getApplicationContext()
 
     /** Verifier used in tests: the written file must be loadable by a fresh PDFBox instance. */
-    protected val reloadVerifier = SaveVerifier { candidate, previous, expectedPageCount, changes ->
+    protected val reloadVerifier = SaveVerifier { candidate, previous, check ->
         check(previous.isFile && candidate.length() > 0) { "verifier must be given both files" }
         PDDocument.load(candidate).use { doc ->
-            check(doc.numberOfPages == expectedPageCount) { "page count ${doc.numberOfPages} != $expectedPageCount" }
-            for (c in changes) {
+            check(doc.numberOfPages == check.expectedPageCount) { "page count ${doc.numberOfPages} != ${check.expectedPageCount}" }
+            for (c in check.changes) {
                 check(c.area.isNotEmpty()) { "an edit must say where it changed the page" }
                 doc.getPage(c.pageIndex).contents.use { it.readBytes() }
+            }
+            PDDocument.load(previous).use { old ->
+                for (pair in check.unchanged) {
+                    // a page that only moved still has the very same content
+                    val before = old.getPage(pair.before).contents?.use { it.readBytes() } ?: ByteArray(0)
+                    val after = doc.getPage(pair.after).contents?.use { it.readBytes() } ?: ByteArray(0)
+                    check(before.contentEquals(after)) { "page ${pair.before} -> ${pair.after} changed" }
+                }
+            }
+            for (copy in check.copied) {
+                PDDocument.load(copy.source).use { other ->
+                    val theirs = other.getPage(copy.sourcePage).contents?.use { it.readBytes() } ?: ByteArray(0)
+                    val ours = doc.getPage(copy.page).contents?.use { it.readBytes() } ?: ByteArray(0)
+                    check(theirs.contentEquals(ours)) { "page ${copy.page} is not page ${copy.sourcePage} of ${copy.source.name}" }
+                }
             }
         }
     }
@@ -88,6 +103,17 @@ abstract class PdfTestBase {
      * @param changedAreas `page:left,top,right,bottom` boxes (display space) where an edit put or
      *   removed text; rendered, the page must be identical to the original everywhere else
      * @param unchangedPages pages that must render identically to the original
+     * @param samePages page of this file to the page of the earlier document it must look like,
+     *   for pages that moved; the earlier document is [comparedWith], or [untouchedPrefixOf]
+     * @param comparedWith the earlier document, when the file is not that document with
+     *   something appended (a rewritten copy)
+     * @param pagesFrom page of this file to the page of another file it was copied from
+     * @param pageLabels the label other viewers must show for each page ("iv", "12")
+     * @param pageSizes `widthxheight` of each page as displayed, in whole points
+     * @param bookmarks `title>page` of every bookmark in order, with one dot in front per level
+     *   below the first; page -1 for one that does not lead to a page
+     * @param links `page>target` of every link: the page it leads to, or `uri` for a web address
+     * @param fields the full names of the form's fields, sorted
      */
     protected fun publish(
         label: String,
@@ -100,11 +126,28 @@ abstract class PdfTestBase {
         untouchedPrefixOf: File? = null,
         changedAreas: List<String> = emptyList(),
         unchangedPages: List<Int> = emptyList(),
+        samePages: Map<Int, Int> = emptyMap(),
+        comparedWith: File? = null,
+        pagesFrom: Map<Int, Pair<File, Int>> = emptyMap(),
+        pageLabels: List<String>? = null,
+        pageSizes: List<String>? = null,
+        bookmarks: List<String>? = null,
+        links: List<String>? = null,
+        fields: List<String>? = null,
     ) {
         val dir = artifactDir()
         val target = File(dir, "$label.pdf")
         file.copyTo(target, overwrite = true)
         if (untouchedPrefixOf != null) untouchedPrefixOf.copyTo(File(dir, "$label.original.pdf"), overwrite = true)
+        if (comparedWith != null) comparedWith.copyTo(File(dir, "$label.reference.pdf"), overwrite = true)
+        val sources = LinkedHashMap<File, String>()
+        for ((source, _) in pagesFrom.values) {
+            if (source !in sources) {
+                val name = "$label.source${sources.size}.pdf"
+                source.copyTo(File(dir, name), overwrite = true)
+                sources[source] = name
+            }
+        }
 
         fun esc(s: String) = buildString {
             for (ch in s) when {
@@ -127,6 +170,17 @@ abstract class PdfTestBase {
             append(",\"changed_areas\":" + changedAreas.joinToString(",", "[", "]") { "\"${esc(it)}\"" })
             append(",\"unchanged_pages\":" + unchangedPages.joinToString(",", "[", "]"))
             if (untouchedPrefixOf != null) append(",\"original\":\"${esc("$label.original.pdf")}\"")
+            if (comparedWith != null) append(",\"reference\":\"${esc("$label.reference.pdf")}\"")
+            append(",\"same_pages\":" + samePages.entries.joinToString(",", "{", "}") { "\"${it.key}\":${it.value}" })
+            append(",\"pages_from\":" + pagesFrom.entries.joinToString(",", "{", "}") { (page, from) ->
+                "\"$page\":[\"${esc(sources.getValue(from.first))}\",${from.second}]"
+            })
+            fun strings(list: List<String>) = list.joinToString(",", "[", "]") { "\"${esc(it)}\"" }
+            if (pageLabels != null) append(",\"page_labels\":${strings(pageLabels)}")
+            if (pageSizes != null) append(",\"page_sizes\":${strings(pageSizes)}")
+            if (bookmarks != null) append(",\"bookmarks\":${strings(bookmarks)}")
+            if (links != null) append(",\"links\":${strings(links)}")
+            if (fields != null) append(",\"fields\":${strings(fields)}")
             append("}")
         }
         File(dir, "$label.json").writeText(json)

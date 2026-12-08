@@ -123,16 +123,13 @@ class ParagraphEditTest : PdfTestBase() {
         val s = open(original)
         val second = "Second rewrite, which is the one that should remain in the file."
         s.replaceParagraph(paragraphWith(s, 0, "Sales"), "First rewrite of the paragraph.")
+        val afterFirst = s.currentFile.readBytes()
         s.replaceParagraph(paragraphWith(s, 0, "rewrite"), second)
         assertTrue(s.paragraphTexts(0).contains(second))
         assertFalse(s.pageTextContent(0).contains("First rewrite"))
         assertTrue(sameBytesPrefix(original, s.currentFile))
-        // All changes of a session go into ONE update, so the first rewrite leaves nothing
-        // behind: the file is about as big as if only the second edit had been made.
-        val direct = open(fixture("basic.pdf"))
-        direct.replaceParagraph(paragraphWith(direct, 0, "Sales"), second)
-        val difference = s.currentFile.length() - direct.currentFile.length()
-        assertTrue("two edits cost $difference bytes more than one", difference in -200..700)
+        // Each edit is one more update appended to the file as it was after the edit before.
+        assertTrue(s.currentFile.readBytes().copyOf(afterFirst.size).contentEquals(afterFirst))
 
         val later = reopen(s.currentFile)
         later.replaceParagraph(paragraphWith(later, 0, "Second"), "Third rewrite made after reopening the document.")
@@ -597,9 +594,9 @@ class ParagraphEditTest : PdfTestBase() {
     fun aFailedVerificationLeavesTheDocumentAsItWas() {
         val original = fixture("basic.pdf")
         var reject = false
-        val verifier = SaveVerifier { candidate, previous, pages, changes ->
+        val verifier = SaveVerifier { candidate, previous, check ->
             if (reject) throw IllegalStateException("simulated failure")
-            reloadVerifier.verify(candidate, previous, pages, changes)
+            reloadVerifier.verify(candidate, previous, check)
         }
         val s = open(original, verifier)
         s.replaceParagraph(paragraphWith(s, 0, "Quarterly"), "Annual Report")

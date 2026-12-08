@@ -13,13 +13,15 @@ engine module in this repository. It asks for no permissions and never goes onli
 | 1 | **Save copy** | Writes the document, with your edits, to a place you choose |
 | 2 | **Share** | Sends the document to another app |
 | 3 | **Show / hide tools** | Hides the bars for reading; a small button brings them back |
-| 4 | **Zoom in / out** | Buttons and pinch, 0.5× to 8×, sharp at every level |
+| 4 | **Zoom in / out** | Pinch with two fingers, 0.5× to 8×, sharp at every level |
 | 5 | **Select → copy / highlight / remove highlight** | Tap *Select*, tap the first word, tap the last word on the same page. Then copy the text, highlight it, or remove highlighting from it |
 | 6 | **Edit a paragraph** | With Select off, double-tap a paragraph to edit its text in a small editor |
+| 7 | **Undo** | Takes back the last change, and the one before, back to the document as it was opened |
+| 8 | **Delete this page** | In the menu; removes the page named in the title bar, after asking |
 
-Highlights and paragraph edits (5 and 6) are **saved instantly over the same file**. Highlights
-are standard PDF annotations, so other PDF apps show them too. Paragraph edits really replace
-the text in the PDF – the old text is removed, not covered up.
+Every change (5 to 8) is **saved instantly over the same file**. Highlights are standard PDF
+annotations, so other PDF apps show them too. Paragraph edits really replace the text in the
+PDF – the old text is no longer part of the page, it is not just covered up.
 
 ## Things worth knowing
 
@@ -28,7 +30,7 @@ the text in the PDF – the old text is removed, not covered up.
   New), because a PDF's own fonts usually contain only the characters already in the document.
   Size, colour, alignment and line spacing are kept; mixed bold/italic *inside* a paragraph is
   not.
-- **Double tap edits, so it does not zoom.** Use the buttons or pinch.
+- **Double tap edits, so it does not zoom.** Pinch with two fingers.
 - **Whole words are selected**, and a tap near text counts as a tap on it.
 - **Scanned pages** have no text to select or edit unless they carry an OCR text layer; that
   layer can be selected, copied and highlighted, but not edited.
@@ -40,7 +42,12 @@ the text in the PDF – the old text is removed, not covered up.
   sticky notes or drawings that were added on top of a page, and before Android 15 it does not
   draw what was typed into form fields either. The app tells you when a PDF contains something
   it cannot show. Highlights, underlines and strike-outs are always shown.
-- There is **no undo**: saving is instant.
+- **Saving is instant; Undo is the way back.** It covers the changes made since the document
+  was opened, one at a time, and puts the file back exactly as it was. There is no redo.
+- **Deleting is not shredding.** A deleted page, or the old text of an edited paragraph, no
+  longer shows in any PDF app, but its data stays inside the file and can be recovered by
+  someone who goes looking. Do not use this app to remove confidential content from a file
+  you hand on.
 
 The reasoning behind each of these is in [docs/FEATURES.md](docs/FEATURES.md).
 
@@ -101,3 +108,6 @@ The one departure: it is written in Kotlin rather than ReactJS, as agreed ("it d
 be in ReactJS if there is another coding language that would work better, but it mustn't be a
 wrapper app"). The PDF engine is a separate module with no UI code, so it could be wrapped as a
 React Native native module later.
+
+Asked for afterwards (version 1.1): an Undo button, deleting the current page, and removing
+the zoom buttons of feature 4 in favour of the pinch gesture.

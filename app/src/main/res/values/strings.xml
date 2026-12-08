@@ -13,15 +13,13 @@
     <string name="action_close_document">Close document</string>
     <string name="action_about">About</string>
     <string name="action_select">Select</string>
-    <string name="action_zoom_in">Zoom in</string>
-    <string name="action_zoom_out">Zoom out</string>
+    <string name="action_undo">Undo the last change</string>
     <string name="action_save_copy">Save copy</string>
     <string name="action_share">Share</string>
     <string name="action_hide_tools">Hide tools</string>
     <string name="action_show_tools">Show tools</string>
     <string name="label_select">Select</string>
-    <string name="label_zoom_in">Zoom in</string>
-    <string name="label_zoom_out">Zoom out</string>
+    <string name="label_undo">Undo</string>
     <string name="label_save_copy">Save copy</string>
     <string name="label_share">Share</string>
     <string name="label_hide_tools">Hide</string>
@@ -53,6 +51,28 @@
     <string name="reason_invisible">This is the text layer of a scan and cannot be edited</string>
     <string name="reason_unreadable">This PDF does not say which characters these are, so the paragraph cannot be edited</string>
     <string name="reason_direction">Right-to-left and vertical text cannot be edited yet</string>
+
+    <!-- Undo -->
+    <string name="msg_nothing_to_undo">There is nothing to undo</string>
+    <string name="msg_undone_highlight">Undone: the highlight is gone again</string>
+    <string name="msg_undone_highlight_removed">Undone: the highlight is back</string>
+    <string name="msg_undone_paragraph">Undone: the paragraph has its earlier text again</string>
+    <string name="msg_undone_signature">Undone: the signature is gone again</string>
+    <!-- %1$s is a page number -->
+    <string name="msg_undone_page_deleted">Undone: page %1$s is back</string>
+    <string name="msg_undone_pages_added">Undone: the added pages are gone again</string>
+    <string name="action_undo_short">Undo</string>
+
+    <!-- Pages -->
+    <string name="action_delete_page">Delete this page</string>
+    <!-- %1$s is a page number, %2$s the number of pages -->
+    <string name="dialog_delete_page_title">Delete page %1$s?</string>
+    <string name="dialog_delete_page_body">Page %1$s of %2$s will be removed from this document. Until you close the document, Undo brings it back.</string>
+    <string name="action_delete">Delete</string>
+    <!-- %1$s is a page number -->
+    <string name="msg_page_deleted">Page %1$s deleted</string>
+    <string name="msg_last_page">A document needs at least one page, so its only page cannot be deleted</string>
+    <string name="msg_reopen_needed">The change was saved, but the document has to be opened again to show it.</string>
 
     <!-- General -->
     <string name="msg_preparing_text">Getting the text ready…</string>

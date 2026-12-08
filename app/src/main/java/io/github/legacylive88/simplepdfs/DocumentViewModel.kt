@@ -9,6 +9,7 @@ import androidx.lifecycle.viewModelScope
 import io.github.legacylive88.simplepdfs.doc.DocumentSource
 import io.github.legacylive88.simplepdfs.doc.RecentDocuments
 import io.github.legacylive88.simplepdfs.pdfcore.AnnotationKind
+import io.github.legacylive88.simplepdfs.pdfcore.EditKind
 import io.github.legacylive88.simplepdfs.pdfcore.MarkupInfo
 import io.github.legacylive88.simplepdfs.pdfcore.NotEditableReason
 import io.github.legacylive88.simplepdfs.pdfcore.ParagraphInfo
@@ -77,15 +78,29 @@ data class UiState(
     val layoutVersion: Int = 0,
     /** Bumped when highlights changed. */
     val markupVersion: Int = 0,
+    /** There is an edit that Undo can take back. */
+    val canUndo: Boolean = false,
+    /** Bumped when pages were added or removed; [showPage] is the page to bring into view then. */
+    val structureVersion: Int = 0,
+    val showPage: Int = 0,
 )
 
 /** One-off things for the screen to do. */
 sealed interface UiEvent {
-    data class Message(@param:StringRes val text: Int, val argument: String? = null, val long: Boolean = false) : UiEvent
+    /** @property undoable offer "Undo" together with the message */
+    data class Message(
+        @param:StringRes val text: Int,
+        val argument: String? = null,
+        val long: Boolean = false,
+        val undoable: Boolean = false,
+    ) : UiEvent
     data class EditParagraph(val paragraph: ParagraphInfo) : UiEvent
     data class CopyToClipboard(val text: String) : UiEvent
     data class Share(val file: File) : UiEvent
-    data class PageChanged(val pageIndex: Int) : UiEvent
+    /** The picture of a page is out of date. @property reveal scroll to the page if it is not in view */
+    data class PageChanged(val pageIndex: Int, val reveal: Boolean = false) : UiEvent
+    /** Scroll to a page if it is not in view (something on it has just changed). */
+    data class RevealPage(val pageIndex: Int) : UiEvent
     /** Result of saving a paragraph, for the editor dialog: null means success. */
     data class ParagraphResult(@param:StringRes val error: Int, val argument: String? = null) : UiEvent
 }
@@ -129,7 +144,8 @@ class DocumentViewModel(
         val workDir: File,
         val baseFile: File,
         @Volatile var rasterizer: PageRasterizer,
-        val sizes: Array<FloatArray>,
+        /** Page sizes as displayed. Replaced as a whole when pages are added or removed. */
+        @Volatile var sizes: Array<FloatArray>,
     ) {
         val session = CompletableDeferred<PdfSession?>()
 
@@ -142,6 +158,20 @@ class DocumentViewModel(
         var remoteLength = 0L
         val syncLock = Mutex()
         @Volatile var closed = false
+
+        /** Counts changes to the list of pages; work based on an older list must stop. */
+        @Volatile var structure = 0
+
+        /**
+         * Number of leading bytes the engine's file is known to share with the user's file.
+         * Every state of the document is the same bytes cut off somewhere (see [PdfSession]),
+         * so this is the shortest the engine's file has been since it was last written back.
+         * Engine thread only.
+         */
+        var shared = 0L
+
+        /** Nothing has been written to the user's file since the document was opened. */
+        @Volatile var remoteUntouched = true
     }
 
     private var doc: OpenDocument? = null
@@ -156,8 +186,8 @@ class DocumentViewModel(
         _events.trySend(event)
     }
 
-    private fun message(@StringRes text: Int, argument: String? = null, long: Boolean = false) =
-        send(UiEvent.Message(text, argument, long))
+    private fun message(@StringRes text: Int, argument: String? = null, long: Boolean = false, undoable: Boolean = false) =
+        send(UiEvent.Message(text, argument, long, undoable))
 
     // ---------------------------------------------------------------------------------------------
     // Opening and closing
@@ -203,6 +233,7 @@ class DocumentViewModel(
                 val d = OpenDocument(source, workDir, baseFile, rasterizer, sizes)
                 d.writable = writable
                 d.remoteLength = length
+                d.shared = length
                 doc = d
                 rasterizer = null // owned by the document from here on
                 recents.add(uri, source.displayName)
@@ -238,23 +269,26 @@ class DocumentViewModel(
     }
 
     /** Page sizes are only known once a page has been opened; measure them in the background. */
-    private suspend fun measurePages(d: OpenDocument) {
-        val n = d.sizes.size
-        var index = 1
-        while (index < n && !d.closed) {
+    private suspend fun measurePages(d: OpenDocument, first: Int = 1) {
+        val generation = d.structure
+        val sizes = d.sizes
+        val n = sizes.size
+        var index = first
+        while (index < n && !d.closed && d.structure == generation) {
             val from = index
             val to = minOf(n, from + 24)
             val changed = withContext(renderThread) {
                 var any = false
-                if (!d.closed) {
+                // The list of pages is only ever replaced on this thread, together with the renderer.
+                if (!d.closed && d.structure == generation) {
                     for (i in from until to) {
                         val s = try {
                             d.rasterizer.pageSize(i)
                         } catch (_: Exception) {
                             continue
                         }
-                        if (abs(s[0] - d.sizes[i][0]) > 0.01f || abs(s[1] - d.sizes[i][1]) > 0.01f) {
-                            d.sizes[i] = s
+                        if (abs(s[0] - sizes[i][0]) > 0.01f || abs(s[1] - sizes[i][1]) > 0.01f) {
+                            sizes[i] = s
                             any = true
                         }
                     }
@@ -262,7 +296,7 @@ class DocumentViewModel(
                 any
             }
             index = to
-            if (changed && doc === d) _state.update { it.copy(layoutVersion = it.layoutVersion + 1) }
+            if (changed && doc === d && d.structure == generation) _state.update { it.copy(layoutVersion = it.layoutVersion + 1) }
         }
     }
 
@@ -441,8 +475,8 @@ class DocumentViewModel(
      */
     private fun coordinateScale(d: OpenDocument, session: PdfSession, pageIndex: Int): Float {
         d.overlayScales[pageIndex]?.let { return it }
+        val shown = d.sizes.getOrNull(pageIndex) ?: return 1f
         val engine = session.pageSize(pageIndex)
-        val shown = d.sizes[pageIndex]
         val k = if (engine.width > 0f && abs(shown[0] - engine.width) > 1.5f) shown[0] / engine.width else 1f
         d.overlayScales[pageIndex] = k
         return k
@@ -535,21 +569,22 @@ class DocumentViewModel(
 
     fun highlightSelection() {
         val sel = _state.value.selection ?: return
-        edit(sel.pageIndex, contentChanged = false) { session ->
+        edit { session ->
             session.addHighlight(sel)
             update { it.copy(selection = null) }
+            Refresh.Highlights(sel.pageIndex)
         }
     }
 
     fun removeHighlightFromSelection() {
         val sel = _state.value.selection ?: return
-        edit(sel.pageIndex, contentChanged = false) { session ->
+        edit { session ->
             if (session.removeHighlights(sel)) {
                 update { it.copy(selection = null) }
-                true
+                Refresh.Highlights(sel.pageIndex)
             } else {
                 message(R.string.msg_no_highlight_here)
-                false
+                null
             }
         }
     }
@@ -590,7 +625,7 @@ class DocumentViewModel(
 
     /** Saves new text for a paragraph. The outcome is reported as [UiEvent.ParagraphResult]. */
     fun saveParagraph(paragraph: ParagraphInfo, text: String) {
-        edit(paragraph.pageIndex, contentChanged = true, reportTo = { error, arg -> send(UiEvent.ParagraphResult(error, arg)) }) { session ->
+        edit(reportTo = { error, arg -> send(UiEvent.ParagraphResult(error, arg)) }) { session ->
             val missing = session.unsupportedCharacters(paragraph, text)
             if (missing.isNotEmpty()) {
                 throw PdfEditException(PdfEditException.Reason.UNSUPPORTED_CHARACTERS, missing)
@@ -602,7 +637,75 @@ class DocumentViewModel(
                 result.fontScale < 0.999f -> message(R.string.msg_paragraph_saved_smaller, long = true)
                 else -> message(R.string.msg_paragraph_saved)
             }
-            result.changed
+            if (result.changed) Refresh.Content(paragraph.pageIndex) else null
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Undo
+    // ---------------------------------------------------------------------------------------------
+
+    /** Takes back the last edit made since the document was opened. */
+    fun undo() {
+        edit { session ->
+            val undone = session.undo()
+            if (undone == null) {
+                message(R.string.msg_nothing_to_undo)
+                return@edit null
+            }
+            update { it.copy(selection = null, selectMode = SelectMode.OFF, anchorPage = -1, anchorQuads = emptyList()) }
+            val page = undone.pageIndex
+            when (undone.kind) {
+                EditKind.HIGHLIGHT_ADDED -> {
+                    message(R.string.msg_undone_highlight)
+                    Refresh.Highlights(page, reveal = true)
+                }
+                EditKind.HIGHLIGHT_REMOVED -> {
+                    message(R.string.msg_undone_highlight_removed)
+                    Refresh.Highlights(page, reveal = true)
+                }
+                EditKind.PARAGRAPH_EDITED -> {
+                    message(R.string.msg_undone_paragraph)
+                    Refresh.Content(page, reveal = true)
+                }
+                EditKind.IMAGE_PLACED -> {
+                    message(R.string.msg_undone_signature)
+                    Refresh.Content(page, reveal = true)
+                }
+                EditKind.PAGE_DELETED -> {
+                    message(R.string.msg_undone_page_deleted, (page + 1).toString())
+                    Refresh.Structure(at = page, showPage = page)
+                }
+                EditKind.PAGES_ADDED -> {
+                    message(R.string.msg_undone_pages_added)
+                    Refresh.Structure(at = page, showPage = page)
+                }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Pages
+    // ---------------------------------------------------------------------------------------------
+
+    /** Removes a page from the document. [pageIndex] is the page as the screen numbers it. */
+    fun deletePage(pageIndex: Int) {
+        edit { session ->
+            requireSamePages(session)
+            session.deletePage(pageIndex)
+            update { it.copy(selection = null, selectMode = SelectMode.OFF, anchorPage = -1, anchorQuads = emptyList()) }
+            message(R.string.msg_page_deleted, (pageIndex + 1).toString(), undoable = true)
+            Refresh.Structure(at = pageIndex, showPage = pageIndex)
+        }
+    }
+
+    /**
+     * Operations on whole pages go by page number, so the engine and the renderer must agree
+     * on what the pages are. In a file with a damaged page list they may not.
+     */
+    private fun requireSamePages(session: PdfSession) {
+        if (session.pageCount != doc?.sizes?.size) {
+            throw PdfEditException(PdfEditException.Reason.NOT_EDITABLE, "The page list of this document is damaged")
         }
     }
 
@@ -652,15 +755,30 @@ class DocumentViewModel(
         }
     }
 
+    /** What the screen has to do after an edit. */
+    private sealed interface Refresh {
+        /** Highlights on a page changed; the picture of the page is still right. */
+        class Highlights(val page: Int, val reveal: Boolean = false) : Refresh
+
+        /** What is drawn on a page changed. */
+        class Content(val page: Int, val reveal: Boolean = false) : Refresh
+
+        /**
+         * Pages were added or removed.
+         *
+         * @property at number of the first page that was added or removed
+         * @property showPage the page to bring into view
+         */
+        class Structure(val at: Int, val showPage: Int) : Refresh
+    }
+
     /**
      * Runs an edit, then refreshes what the screen shows and mirrors the document back to where
-     * it came from. [block] returns Unit or a Boolean saying whether anything was written.
+     * it came from. [block] returns what has to be refreshed, or null when nothing was written.
      */
     private fun edit(
-        pageIndex: Int,
-        contentChanged: Boolean,
         reportTo: ((Int, String?) -> Unit)? = null,
-        block: Scope.(PdfSession) -> Any,
+        block: Scope.(PdfSession) -> Refresh?,
     ) {
         val d = doc
         if (d == null || _state.value.working) {
@@ -672,29 +790,45 @@ class DocumentViewModel(
         viewModelScope.launch {
             var error = 0
             var argument: String? = null
-            var wrote = false
+            var reopenNeeded = false
             try {
                 val session = d.session.await()
                 if (session == null) {
                     error = R.string.msg_text_unavailable
                 } else if (doc === d) {
-                    wrote = withContext(engineThread) {
-                        val result = Scope(d).block(session)
-                        val changed = result != false
-                        if (changed) {
-                            coordinateScale(d, session, pageIndex)
-                            d.markups[pageIndex] = session.markups(pageIndex)
+                    val (refresh, canUndo) = withContext(engineThread) {
+                        val refresh = Scope(d).block(session)
+                        if (refresh != null) {
+                            d.shared = minOf(d.shared, session.currentFile.length())
+                            val page = when (refresh) {
+                                is Refresh.Highlights -> refresh.page
+                                is Refresh.Content -> refresh.page
+                                is Refresh.Structure -> -1
+                            }
+                            if (page >= 0) {
+                                coordinateScale(d, session, page)
+                                d.markups[page] = session.markups(page)
+                            }
                         }
-                        changed
+                        Pair(refresh, session.canUndo)
                     }
-                    if (wrote) {
-                        if (contentChanged) reopenRasterizer(d, session)
-                        if (doc === d) {
+                    if (doc === d) _state.update { it.copy(canUndo = canUndo) }
+                    when (refresh) {
+                        null -> {}
+                        is Refresh.Highlights -> if (doc === d) {
                             _state.update { it.copy(markupVersion = it.markupVersion + 1) }
-                            if (contentChanged) send(UiEvent.PageChanged(pageIndex))
+                            if (refresh.reveal) send(UiEvent.RevealPage(refresh.page))
                         }
-                        mirrorToSource(d, session)
+                        is Refresh.Content -> {
+                            reopenRasterizer(d, session)
+                            if (doc === d) {
+                                _state.update { it.copy(markupVersion = it.markupVersion + 1) }
+                                send(UiEvent.PageChanged(refresh.page, refresh.reveal))
+                            }
+                        }
+                        is Refresh.Structure -> reopenNeeded = !restructure(d, session, refresh)
                     }
+                    if (refresh != null) mirrorToSource(d, session)
                 }
             } catch (e: PdfEditException) {
                 if (e.reason != PdfEditException.Reason.UNSUPPORTED_CHARACTERS) logFailure("edit (${e.reason})", e)
@@ -706,6 +840,7 @@ class DocumentViewModel(
                     PdfEditException.Reason.NOT_ALLOWED -> error = R.string.msg_protected
                     PdfEditException.Reason.NOT_EDITABLE -> error = R.string.msg_edit_failed
                     PdfEditException.Reason.STALE -> error = R.string.msg_stale
+                    PdfEditException.Reason.LAST_PAGE -> error = R.string.msg_last_page
                     else -> error = R.string.msg_edit_failed
                 }
                 // A failed edit rolled the engine back; what the screen shows is still correct,
@@ -720,6 +855,11 @@ class DocumentViewModel(
                 error = R.string.msg_edit_failed
             } finally {
                 _state.update { it.copy(working = false) }
+            }
+            if (reopenNeeded && doc === d) {
+                // The change is saved, but the screen could not be brought up to date with it.
+                closeDocument()
+                error = R.string.msg_reopen_needed
             }
             if (reportTo != null) reportTo(error, argument) else if (error != 0) message(error, argument, long = true)
         }
@@ -741,30 +881,120 @@ class DocumentViewModel(
         }
     }
 
+    /**
+     * After pages were added or removed: the renderer reads the new file, the list of page
+     * sizes is rearranged to match, and everything remembered per page number is forgotten.
+     *
+     * @return false if the new file could not be opened for display
+     */
+    private suspend fun restructure(d: OpenDocument, session: PdfSession, change: Refresh.Structure): Boolean {
+        val file = withContext(engineThread) { session.currentFile }
+        val done = withContext(renderThread) {
+            if (d.closed) return@withContext true
+            val fresh = try {
+                rasterizers.open(file)
+            } catch (_: Exception) {
+                null
+            } ?: return@withContext false
+            val old = d.sizes
+            val count = fresh.pageCount
+            val sizes = splice(old, count, change.at)
+            // Pages that are new are measured right away (up to a point), so that they appear
+            // in their real shape; the rest follows in the background.
+            val added = count - old.size
+            for (i in change.at until minOf(count, change.at + added, change.at + MEASURE_AT_ONCE)) {
+                try {
+                    sizes[i] = fresh.pageSize(i)
+                } catch (_: Exception) {
+                }
+            }
+            val previous = d.rasterizer
+            d.rasterizer = fresh
+            d.sizes = sizes
+            d.structure++
+            previous.close()
+            true
+        }
+        if (!done) return false
+        if (doc !== d) return true
+        d.markups.clear()
+        d.markupsRequested.clear()
+        d.overlayScales.clear()
+        val count = d.sizes.size
+        _state.update {
+            it.copy(
+                pageCount = count,
+                structureVersion = it.structureVersion + 1,
+                showPage = change.showPage.coerceIn(0, maxOf(0, count - 1)),
+                markupVersion = it.markupVersion + 1,
+                selection = null,
+                selectMode = SelectMode.OFF,
+                anchorPage = -1,
+                anchorQuads = emptyList(),
+            )
+        }
+        viewModelScope.launch { measurePages(d, first = 0) }
+        return true
+    }
+
+    /**
+     * The list of page sizes after pages were added or removed at [at]: entries are taken out
+     * there, or put in as copies of their neighbour until the new pages have been measured.
+     */
+    private fun splice(old: Array<FloatArray>, count: Int, at: Int): Array<FloatArray> {
+        val position = at.coerceIn(0, old.size)
+        val list = ArrayList<FloatArray>(count)
+        if (count <= old.size) {
+            val removed = old.size - count
+            for (i in old.indices) if (i < position || i >= position + removed) list.add(old[i])
+        } else {
+            val guess = old.getOrNull(position) ?: old.lastOrNull() ?: floatArrayOf(612f, 792f)
+            for (i in 0 until position) list.add(old[i])
+            repeat(count - old.size) { list.add(guess.clone()) }
+            for (i in position until old.size) list.add(old[i])
+        }
+        // a list that does not fit (it cannot, but the screen must never be handed one) is rebuilt
+        while (list.size > count) list.removeAt(list.size - 1)
+        while (list.size < count) list.add((list.lastOrNull() ?: floatArrayOf(612f, 792f)).clone())
+        return list.toTypedArray()
+    }
+
     // ---------------------------------------------------------------------------------------------
     // "These edits are saved instantly over the same file"
     // ---------------------------------------------------------------------------------------------
 
     private suspend fun mirrorToSource(d: OpenDocument, session: PdfSession) {
         if (!d.writable) {
-            if (doc === d) _state.update { it.copy(editsNotInOriginal = true) }
+            // Nothing can be written to the user's file. It is still the same as the app's
+            // copy if it was never written to and every edit has been undone again.
+            val same = d.remoteUntouched && !withContext(engineThread) { session.canUndo }
+            if (doc === d) _state.update { it.copy(editsNotInOriginal = !same) }
             return
         }
         val ok = withContext(ioDispatcher + NonCancellable) {
             d.syncLock.withLock {
+                var prefix = 0L
                 try {
                     // A private snapshot, so a later edit cannot swap the file while it is read.
-                    val (snapshot, prefix) = withContext(engineThread) {
+                    val snapshot = withContext(engineThread) {
                         val copy = File(d.workDir, "outgoing.pdf")
                         session.copyTo(copy)
-                        Pair(copy, session.unchangedPrefixLength)
+                        prefix = d.shared
+                        d.shared = copy.length()
+                        copy
                     }
+                    d.remoteUntouched = false
+                    // Only what follows the shared bytes is written: an edit appends to the
+                    // user's file, an undo cuts its end off again.
                     d.source.push(snapshot, prefix, d.remoteLength)
                     d.remoteLength = snapshot.length()
                     snapshot.delete()
                     true
                 } catch (e: Exception) {
                     logFailure("write back", e)
+                    // What the user's file holds behind the bytes that were left alone is unknown now.
+                    withContext(engineThread) { d.shared = minOf(d.shared, prefix) }
+                    d.remoteLength = -1L
                     false
                 }
             }
@@ -826,6 +1056,10 @@ class DocumentViewModel(
                     d.source = destination
                     d.remoteLength = length
                     d.writable = true
+                    d.remoteUntouched = false
+                    // The new file holds the document as it was when the copy was taken; all
+                    // that is certain to be shared with later states is the document as opened.
+                    withContext(engineThread) { d.shared = d.baseFile.length() }
                 }
                 recents.add(target, destination.displayName)
                 _state.update { it.copy(title = destination.displayName, editsNotInOriginal = false) }
@@ -887,6 +1121,11 @@ class DocumentViewModel(
             cause = cause.cause
         }
         android.util.Log.w(TAG, "$what failed: $chain")
+    }
+
+    private companion object {
+        /** How many newly added pages are measured before the screen is updated. */
+        const val MEASURE_AT_ONCE = 40
     }
 
     private fun safeFileName(name: String): String {
