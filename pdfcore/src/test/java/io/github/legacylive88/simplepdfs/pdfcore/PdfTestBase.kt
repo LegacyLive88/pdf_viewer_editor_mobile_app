@@ -2,13 +2,25 @@ package io.github.legacylive88.simplepdfs.pdfcore
 
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
+import com.tom_roush.pdfbox.cos.COSArray
+import com.tom_roush.pdfbox.cos.COSBase
+import com.tom_roush.pdfbox.cos.COSDictionary
+import com.tom_roush.pdfbox.cos.COSName
+import com.tom_roush.pdfbox.cos.COSObject
+import com.tom_roush.pdfbox.cos.COSStream
+import com.tom_roush.pdfbox.cos.COSString
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import org.junit.After
 import org.junit.Assume
 import org.junit.Rule
 import org.junit.rules.TemporaryFolder
 import org.junit.rules.TestName
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.util.Collections
+import java.util.IdentityHashMap
+import java.util.zip.DataFormatException
+import java.util.zip.Inflater
 
 /**
  * Shared plumbing for the engine tests.
@@ -114,6 +126,12 @@ abstract class PdfTestBase {
      *   below the first; page -1 for one that does not lead to a page
      * @param links `page>target` of every link: the page it leads to, or `uri` for a web address
      * @param fields the full names of the form's fields, sorted
+     * @param absent words that must not be found anywhere in the file, however it is taken apart
+     * @param singleRevision true when the file must be one that was written in one go: nothing
+     *   appended, and no note of this app's edits
+     * @param layers for layers, by name: whether the layer is shown when the document is opened
+     * @param attachments the names of the files attached to the document
+     * @param tagged whether the document carries a structure for screen readers
      */
     protected fun publish(
         label: String,
@@ -134,6 +152,11 @@ abstract class PdfTestBase {
         bookmarks: List<String>? = null,
         links: List<String>? = null,
         fields: List<String>? = null,
+        absent: List<String> = emptyList(),
+        singleRevision: Boolean = false,
+        layers: Map<String, Boolean>? = null,
+        attachments: List<String>? = null,
+        tagged: Boolean? = null,
     ) {
         val dir = artifactDir()
         val target = File(dir, "$label.pdf")
@@ -181,10 +204,171 @@ abstract class PdfTestBase {
             if (bookmarks != null) append(",\"bookmarks\":${strings(bookmarks)}")
             if (links != null) append(",\"links\":${strings(links)}")
             if (fields != null) append(",\"fields\":${strings(fields)}")
+            if (absent.isNotEmpty()) append(",\"absent\":${strings(absent)}")
+            if (singleRevision) append(",\"single_revision\":true")
+            if (layers != null) append(",\"layers\":" + layers.entries.joinToString(",", "{", "}") { "\"${esc(it.key)}\":${it.value}" })
+            if (attachments != null) append(",\"attachments\":${strings(attachments)}")
+            if (tagged != null) append(",\"tagged\":$tagged")
             append("}")
         }
         File(dir, "$label.json").writeText(json)
         expectations.add(json)
+    }
+
+    /**
+     * Everything that can be dug out of [file], whether the document still refers to it or not.
+     * Used to show that something is really gone. It holds
+     *
+     * - the bytes of the file as they are;
+     * - whatever follows each `stream` keyword in those bytes, unpacked, without asking the
+     *   file's own table what is where. This reaches what an earlier revision of the file held
+     *   and what a later one replaced or dropped, which no PDF program shows any more;
+     * - every object the document refers to, with streams decoded and text strings and names
+     *   read the way a PDF program reads them (PDFBox reads all of them when it opens a file).
+     */
+    protected fun everythingIn(file: File): String {
+        val raw = file.readBytes()
+        val all = StringBuilder(String(raw, Charsets.ISO_8859_1))
+        unpackedStreams(raw, all)
+        fun collect(value: COSBase?, depth: Int) {
+            when (value) {
+                is COSString -> all.append('\n').append(value.string).append('\n').append(String(value.bytes, Charsets.ISO_8859_1))
+                is COSName -> all.append('\n').append(value.name)
+                is COSArray -> if (depth < 40) for (i in 0 until value.size()) collect(value.get(i), depth + 1)
+                is COSDictionary -> {
+                    if (depth < 40) for ((key, entry) in value.entrySet()) {
+                        all.append('\n').append(key.name)
+                        collect(entry, depth + 1)
+                    }
+                    if (value is COSStream) {
+                        val bytes = try {
+                            value.createInputStream().use { it.readBytes() }
+                        } catch (_: Exception) {
+                            value.createRawInputStream().use { it.readBytes() }
+                        }
+                        all.append('\n').append(String(bytes, Charsets.ISO_8859_1))
+                    }
+                }
+                else -> Unit // a reference: what it refers to is an object of its own and has its turn
+            }
+        }
+        PDDocument.load(file).use { doc ->
+            val cos = doc.document
+            val seen: MutableSet<COSObject> = Collections.newSetFromMap(IdentityHashMap())
+            while (true) {
+                val fresh = cos.objects.filter { seen.add(it) }
+                if (fresh.isEmpty()) break
+                for (obj in fresh) collect(obj.`object`, 0)
+            }
+            collect(cos.trailer, 0)
+        }
+        return all.toString()
+    }
+
+    /** See [everythingIn]: streams packed with Flate, with ASCII85, or with both. */
+    private fun unpackedStreams(raw: ByteArray, into: StringBuilder) {
+        val text = String(raw, Charsets.ISO_8859_1)
+        var at = text.indexOf("stream")
+        while (at >= 0) {
+            var start = at + 6
+            if (!text.startsWith("end", at - 3)) {
+                if (start < raw.size && raw[start] == '\r'.code.toByte()) start++
+                if (start < raw.size && raw[start] == '\n'.code.toByte()) start++
+                val inflated = inflate(raw, start)
+                if (inflated != null) {
+                    into.append('\n').append(String(inflated, Charsets.ISO_8859_1))
+                } else {
+                    val close = text.indexOf("~>", start)
+                    val limit = text.indexOf("endstream", start)
+                    val plain = if (close >= 0 && (limit < 0 || close < limit)) ascii85(text, start, close) else null
+                    if (plain != null) {
+                        into.append('\n').append(String(plain, Charsets.ISO_8859_1))
+                        inflate(plain, 0)?.let { into.append('\n').append(String(it, Charsets.ISO_8859_1)) }
+                    }
+                }
+            }
+            at = text.indexOf("stream", start)
+        }
+    }
+
+    private fun inflate(bytes: ByteArray, from: Int): ByteArray? {
+        val inflater = Inflater()
+        try {
+            inflater.setInput(bytes, from, bytes.size - from)
+            val buffer = ByteArray(1 shl 16)
+            val unpacked = ByteArrayOutputStream()
+            while (!inflater.finished() && unpacked.size() < (64 shl 20)) {
+                val n = inflater.inflate(buffer)
+                if (n == 0 && (inflater.needsInput() || inflater.needsDictionary())) break
+                unpacked.write(buffer, 0, n)
+            }
+            return if (unpacked.size() > 0) unpacked.toByteArray() else null
+        } catch (_: DataFormatException) {
+            return null // not packed this way
+        } finally {
+            inflater.end()
+        }
+    }
+
+    private fun ascii85(text: String, from: Int, to: Int): ByteArray? {
+        val out = ByteArrayOutputStream()
+        val group = IntArray(5)
+        var filled = 0
+        fun flush(count: Int) {
+            var value = 0L
+            for (i in 0 until 5) value = value * 85 + group[i]
+            for (i in 0 until count) out.write((value shr (24 - 8 * i)).toInt() and 0xFF)
+        }
+        for (i in from until to) {
+            val c = text[i]
+            when {
+                c.isWhitespace() -> Unit
+                c == 'z' && filled == 0 -> repeat(4) { out.write(0) }
+                c in '!'..'u' -> {
+                    group[filled++] = c - '!'
+                    if (filled == 5) {
+                        flush(4)
+                        filled = 0
+                    }
+                }
+                else -> return null // not packed this way
+            }
+        }
+        if (filled == 1) return null
+        if (filled > 1) {
+            for (i in filled until 5) group[i] = 84
+            flush(filled - 1)
+        }
+        return out.toByteArray()
+    }
+
+    protected fun assertAbsent(file: File, vararg words: String) {
+        val all = everythingIn(file)
+        for (word in words) org.junit.Assert.assertFalse("'$word' must not be anywhere in ${file.name}", all.contains(word))
+    }
+
+    protected fun assertPresent(file: File, vararg words: String) {
+        val all = everythingIn(file)
+        for (word in words) org.junit.Assert.assertTrue("'$word' must be somewhere in ${file.name}", all.contains(word))
+    }
+
+    /** Checks the page tree of a written file the hard way: every node's count against its leaves. */
+    protected fun assertPageTree(file: File, expectedPages: Int) {
+        PDDocument.load(file).use { doc ->
+            fun leaves(node: COSDictionary, parent: COSDictionary?): Int {
+                if (parent != null) org.junit.Assert.assertSame("every node must name its parent", parent, node.getDictionaryObject(COSName.PARENT))
+                if (node.getCOSName(COSName.TYPE) == COSName.PAGE) return 1
+                val kids = node.getDictionaryObject(COSName.KIDS) as COSArray
+                var n = 0
+                for (i in 0 until kids.size()) n += leaves(kids.getObject(i) as COSDictionary, node)
+                org.junit.Assert.assertEquals("count of a page tree node", n, node.getInt(COSName.COUNT))
+                return n
+            }
+            val root = doc.documentCatalog.cosObject.getDictionaryObject(COSName.PAGES) as COSDictionary
+            org.junit.Assert.assertEquals(expectedPages, leaves(root, null))
+            org.junit.Assert.assertEquals(expectedPages, doc.numberOfPages)
+            org.junit.Assert.assertEquals(expectedPages, doc.pages.count())
+        }
     }
 
     @After

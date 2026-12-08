@@ -254,6 +254,202 @@ def make_form_pages():
     pdf.write(out("form_pages.pdf"), catalog)
 
 
+def make_layers():
+    """
+    layers.pdf: two pages, for the tests of adding pages whose content is on layers.
+
+      page 1   ordinary text, large text on the layer "Hidden draft" (switched off), and a
+               line on the layer "Shown notes" (switched on)
+      page 2   ordinary text only
+
+    A page copied into another document must keep what is hidden hidden. The file says it is
+    PDF 1.5 in its catalog only, as a file does that was updated by a newer program.
+    """
+    pdf = RawPdf()
+    catalog = pdf.reserve()
+    root = pdf.reserve()
+    f1 = pdf.add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>")
+    hidden = pdf.add("<< /Type /OCG /Name (Hidden draft) >>")
+    shown = pdf.add("<< /Type /OCG /Name (Shown notes) >>")
+    c1 = pdf.stream("BT /F1 16 Tf 72 700 Td (Layers page 1 visible) Tj ET\n"
+                    "/OC /MC0 BDC BT /F1 30 Tf 72 500 Td (HIDDEN DRAFT MARK) Tj ET EMC\n"
+                    "/OC /MC1 BDC BT /F1 12 Tf 72 640 Td (Shown layer note) Tj ET EMC\n")
+    c2 = pdf.stream("BT /F1 16 Tf 72 700 Td (Layers page 2 plain) Tj ET\n")
+    p1 = pdf.add("<< /Type /Page /Parent %d 0 R /Contents %d 0 R /Resources << /Font << /F1 %d 0 R >> "
+                 "/Properties << /MC0 %d 0 R /MC1 %d 0 R >> >> >>" % (root, c1, f1, hidden, shown))
+    p2 = pdf.add("<< /Type /Page /Parent %d 0 R /Contents %d 0 R /Resources << /Font << /F1 %d 0 R >> >> >>" % (root, c2, f1))
+    pdf.set(root, "<< /Type /Pages /Count 2 /Kids [%d 0 R %d 0 R] /MediaBox [0 0 612 792] >>" % (p1, p2))
+    pdf.set(catalog, "<< /Type /Catalog /Version /1.5 /Pages %d 0 R /OCProperties << /OCGs [%d 0 R %d 0 R] "
+                     "/D << /Name (Default) /OFF [%d 0 R] /Order [%d 0 R %d 0 R] "
+                     "/AS [<< /Event /Print /Category [/Print] /OCGs [%d 0 R] >>] >> >> >>" % (
+                         root, hidden, shown, hidden, hidden, shown, hidden))
+    pdf.write(out("layers.pdf"), catalog)
+
+
+def make_extras():
+    """
+    extras.pdf: three pages that the document refers to from every place a PDF can, for the
+    tests of what a copy that leaves pages out must not contain, and of what comes along when
+    pages are added to another document. Every piece carries a word that occurs nowhere else.
+
+      page 1   text "amber", picture Im1 (its bytes read AMBERPIXELS!)
+      page 2   text "birch", picture Im2 (BIRCHPIXELS!), and the drawing Fm2, which has no
+               resources of its own and draws Fm3 ("formtext birchform")
+      page 3   text "cedar", picture Im3 (CEDARPIXELS!)
+
+    All pages draw from one pool of resources, inherited from the top of the page tree.
+
+      bookmarks        Chapter amberbook [1, by name], Chapter birchbook [2], Chapter cedarbook [3]
+      named places     amberplace [1], birchplace [2], cedarplace [3] in a name tree with two
+                       levels; oldamberplace [1], oldcedarplace [3] in the catalog (the old way)
+      links            page 1: to "cedarplace", and to "birchplace" through an action;
+                       page 3: to "oldamberplace"
+      structure tree   one element per page with a description: amberalt, birchalt, cedaralt
+      article thread   over pages 1 and 3, called "threadtitle"
+      attachment       note.txt, saying "attachment walnut"
+      form             text field "remark" on page 2 holding "typed birchvalue"; a second
+                       description of the form (XFA) saying "xfa maple"
+      private data     of the program that made the file: "private teak"
+      page labels      A-1, A-2, A-3
+      title            "Extras fixture"; the document opens on page 3
+    """
+    pdf = RawPdf()
+    catalog = pdf.reserve()
+    root = pdf.reserve()
+    f1 = pdf.add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>")
+    words = ["amber", "birch", "cedar"]
+    pages = [pdf.reserve() for _ in words]
+    images = [pdf.stream("%sPIXELS!" % w.upper(), " /Type /XObject /Subtype /Image /Width 2 /Height 2 "
+                         "/ColorSpace /DeviceRGB /BitsPerComponent 8") for w in words]
+    fm3 = pdf.stream("BT /F1 10 Tf 0 4 Td (formtext birchform) Tj ET\n",
+                     " /Type /XObject /Subtype /Form /BBox [0 0 200 20] /Resources << /Font << /F1 %d 0 R >> >>" % f1)
+    fm2 = pdf.stream("q /Fm3 Do Q\n", " /Type /XObject /Subtype /Form /BBox [0 0 200 20]")
+
+    struct_root = pdf.reserve()
+    elems = [pdf.add("<< /Type /StructElem /S /P /P %d 0 R /Pg %d 0 R /K 0 /Alt (alt %salt) >>" % (struct_root, pages[i], w))
+             for i, w in enumerate(words)]
+    pdf.set(struct_root, "<< /Type /StructTreeRoot /K [%s] /ParentTree << /Nums [0 [%d 0 R] 1 [%d 0 R] 2 [%d 0 R]] >> "
+                         "/ParentTreeNextKey 3 >>" % (" ".join("%d 0 R" % e for e in elems), elems[0], elems[1], elems[2]))
+
+    thread, bead1, bead3 = pdf.reserve(), pdf.reserve(), pdf.reserve()
+    pdf.set(thread, "<< /Type /Thread /F %d 0 R /I << /Title (threadtitle) >> >>" % bead1)
+    pdf.set(bead1, "<< /Type /Bead /T %d 0 R /N %d 0 R /V %d 0 R /P %d 0 R /R [72 690 400 720] >>" % (thread, bead3, bead3, pages[0]))
+    pdf.set(bead3, "<< /Type /Bead /N %d 0 R /V %d 0 R /P %d 0 R /R [72 690 400 720] >>" % (bead1, bead1, pages[2]))
+
+    attached = pdf.stream("attachment walnut\n", " /Type /EmbeddedFile")
+    filespec = pdf.add("<< /Type /Filespec /F (note.txt) /UF (note.txt) /EF << /F %d 0 R >> >>" % attached)
+
+    xfa = pdf.stream("<xdp><template>xfa maple</template></xdp>")
+    field = pdf.add("<< /Type /Annot /Subtype /Widget /FT /Tx /T (remark) /V (typed birchvalue) /Rect [72 500 300 524] "
+                    "/P %d 0 R /F 4 /DA (/Helv 12 Tf 0 g) >>" % pages[1])
+    form = pdf.add("<< /Fields [%d 0 R] /XFA %d 0 R /DA (/Helv 12 Tf 0 g) /DR << /Font << /Helv %d 0 R >> >> "
+                   "/NeedAppearances true >>" % (field, xfa, f1))
+
+    link_cedar = pdf.add("<< /Type /Annot /Subtype /Link /Rect [72 640 300 660] /Border [0 0 0] /Dest (cedarplace) >>")
+    link_birch = pdf.add("<< /Type /Annot /Subtype /Link /Rect [72 610 300 630] /Border [0 0 0] "
+                         "/A << /S /GoTo /D (birchplace) >> >>")
+    link_amber = pdf.add("<< /Type /Annot /Subtype /Link /Rect [72 640 300 660] /Border [0 0 0] /Dest /oldamberplace >>")
+
+    outlines, b1, b2, b3 = pdf.reserve(), pdf.reserve(), pdf.reserve(), pdf.reserve()
+    pdf.set(b1, "<< /Title (Chapter amberbook) /Parent %d 0 R /Next %d 0 R /Dest (amberplace) >>" % (outlines, b2))
+    pdf.set(b2, "<< /Title (Chapter birchbook) /Parent %d 0 R /Prev %d 0 R /Next %d 0 R /Dest [%d 0 R /Fit] >>" % (
+        outlines, b1, b3, pages[1]))
+    pdf.set(b3, "<< /Title (Chapter cedarbook) /Parent %d 0 R /Prev %d 0 R /Dest [%d 0 R /Fit] >>" % (outlines, b2, pages[2]))
+    pdf.set(outlines, "<< /Type /Outlines /First %d 0 R /Last %d 0 R /Count 3 >>" % (b1, b3))
+
+    leaf1 = pdf.add("<< /Limits [(amberplace) (birchplace)] /Names [(amberplace) [%d 0 R /Fit] "
+                    "(birchplace) << /D [%d 0 R /Fit] >>] >>" % (pages[0], pages[1]))
+    leaf2 = pdf.add("<< /Limits [(cedarplace) (cedarplace)] /Names [(cedarplace) [%d 0 R /Fit]] >>" % pages[2])
+    places = pdf.add("<< /Kids [%d 0 R %d 0 R] >>" % (leaf1, leaf2))
+    info = pdf.add("<< /Title (Extras fixture) /Producer (tools/make_fixtures.py) >>")
+
+    extras = ["/StructParents 0 /Annots [%d 0 R %d 0 R] /B [%d 0 R]" % (link_cedar, link_birch, bead1),
+              "/StructParents 1 /Annots [%d 0 R]" % field,
+              "/StructParents 2 /Annots [%d 0 R] /B [%d 0 R]" % (link_amber, bead3)]
+    for i, w in enumerate(words):
+        body = ("/P << /MCID 0 >> BDC BT /F1 16 Tf 72 700 Td (Extras page %d %s) Tj ET EMC\n" % (i + 1, w)
+                + "q 40 0 0 40 72 560 cm /Im%d Do Q\n" % (i + 1))
+        if i == 1:
+            body += "q 1 0 0 1 72 460 cm /Fm2 Do Q\n"
+        pdf.set(pages[i], "<< /Type /Page /Parent %d 0 R /Contents %d 0 R %s >>" % (root, pdf.stream(body), extras[i]))
+    pdf.set(root, "<< /Type /Pages /Count 3 /Kids [%s] /MediaBox [0 0 612 792] /Resources << /Font << /F1 %d 0 R >> "
+                  "/XObject << /Im1 %d 0 R /Im2 %d 0 R /Im3 %d 0 R /Fm2 %d 0 R /Fm3 %d 0 R >> >> >>" % (
+                      " ".join("%d 0 R" % p for p in pages), f1, images[0], images[1], images[2], fm2, fm3))
+    pdf.set(catalog, "<< /Type /Catalog /Pages %d 0 R /Outlines %d 0 R /OpenAction [%d 0 R /Fit] "
+                     "/Names << /Dests %d 0 R /EmbeddedFiles << /Names [(note.txt) %d 0 R] >> >> "
+                     "/Dests << /oldamberplace [%d 0 R /Fit] /oldcedarplace [%d 0 R /Fit] >> "
+                     "/StructTreeRoot %d 0 R /MarkInfo << /Marked true >> /Threads [%d 0 R] /AcroForm %d 0 R "
+                     "/PieceInfo << /Example << /LastModified (D:20240101000000Z) /Private (private teak) >> >> "
+                     "/PageLabels << /Nums [0 << /P (A-) /S /D >>] >> >>" % (
+                         root, outlines, pages[2], places, filespec, pages[0], pages[2], struct_root, thread, form))
+    pdf.write(out("extras.pdf"), catalog, trailer_extra=" /Info %d 0 R" % info)
+
+
+def make_pool():
+    """
+    pool.pdf: three pages that all name the same list of resources, an object of its own that
+    holds every picture of the document. Programs that make invoices and reports often write
+    their files this way. Nothing but the page tree refers to the pages: no bookmarks, no
+    links, no structure. So when a page is deleted, nothing in the document shows that it was
+    ever there, and its picture is still on the list of every other page.
+
+      page 1   text "copper", picture Im1 (its bytes read COPPERPIXEL!)
+      page 2   text "nickel", picture Im2 (NICKELPIXEL!)
+      page 3   text "silver", picture Im3 (SILVERPIXEL!) and, once more, the picture of page 1
+    """
+    pdf = RawPdf()
+    catalog = pdf.reserve()
+    root = pdf.reserve()
+    f1 = pdf.add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>")
+    words = ["copper", "nickel", "silver"]
+    images = [pdf.stream("%sPIXEL!" % w.upper(), " /Type /XObject /Subtype /Image /Width 2 /Height 2 "
+                         "/ColorSpace /DeviceRGB /BitsPerComponent 8") for w in words]
+    pool = pdf.add("<< /Font << /F1 %d 0 R >> /XObject << /Im1 %d 0 R /Im2 %d 0 R /Im3 %d 0 R >> >>" % (
+        f1, images[0], images[1], images[2]))
+    pages = []
+    for i, w in enumerate(words):
+        body = ("BT /F1 16 Tf 72 700 Td (Pool page %d %s) Tj ET\n" % (i + 1, w)
+                + "q 40 0 0 40 72 560 cm /Im%d Do Q\n" % (i + 1))
+        if i == 2:
+            body += "q 40 0 0 40 172 560 cm /Im1 Do Q\n"
+        pages.append(pdf.add("<< /Type /Page /Parent %d 0 R /MediaBox [0 0 612 792] /Resources %d 0 R /Contents %d 0 R >>" % (
+            root, pool, pdf.stream(body))))
+    pdf.set(root, "<< /Type /Pages /Count 3 /Kids [%s] >>" % " ".join("%d 0 R" % p for p in pages))
+    pdf.set(catalog, "<< /Type /Catalog /Pages %d 0 R >>" % root)
+    pdf.write(out("pool.pdf"), catalog)
+
+
+def make_signed():
+    """
+    signed.pdf: two pages, and on the first a signature field that holds a digital signature.
+
+    The signature is not a real one and would not verify. It is built like one, which is what
+    matters here: the app must leave it exactly alone when it copies the file, leave it out
+    when it copies the pages into another document, and not be confused by it when it writes
+    the document anew. The field shows "Signed by signame"; the signature itself names
+    "Signer signame".
+    """
+    pdf = RawPdf()
+    catalog = pdf.reserve()
+    root = pdf.reserve()
+    f1 = pdf.add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>")
+    pages = [pdf.reserve(), pdf.reserve()]
+    signature = pdf.add("<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter /adbe.pkcs7.detached /Name (Signer signame) "
+                        "/M (D:20240101000000Z) /ByteRange [0 100 200 300] /Contents <" + "00" * 64 + "> >>")
+    look = pdf.stream("BT /F1 9 Tf 2 8 Td (Signed by signame) Tj ET\n",
+                      " /Type /XObject /Subtype /Form /BBox [0 0 200 24] /Resources << /Font << /F1 %d 0 R >> >>" % f1)
+    widget = pdf.add("<< /Type /Annot /Subtype /Widget /FT /Sig /T (Signature1) /V %d 0 R /Rect [72 500 272 524] "
+                     "/P %d 0 R /F 132 /AP << /N %d 0 R >> >>" % (signature, pages[0], look))
+    for i, page in enumerate(pages):
+        content = pdf.stream("BT /F1 16 Tf 72 700 Td (Signed page %d %s) Tj ET\n" % (i + 1, ["contract", "appendix"][i]))
+        pdf.set(page, "<< /Type /Page /Parent %d 0 R /Contents %d 0 R%s >>" % (
+            root, content, " /Annots [%d 0 R]" % widget if i == 0 else ""))
+    pdf.set(root, "<< /Type /Pages /Count 2 /Kids [%d 0 R %d 0 R] /MediaBox [0 0 612 792] "
+                  "/Resources << /Font << /F1 %d 0 R >> >> >>" % (pages[0], pages[1], f1))
+    pdf.set(catalog, "<< /Type /Catalog /Pages %d 0 R /AcroForm << /Fields [%d 0 R] /SigFlags 3 >> >>" % (root, widget))
+    pdf.write(out("signed.pdf"), catalog)
+
+
 def esc(s):
     return s.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
 
@@ -816,6 +1012,10 @@ def main():
     make_raw()
     make_page_tree()
     make_form_pages()
+    make_layers()
+    make_extras()
+    make_pool()
+    make_signed()
     if make_libreoffice():
         make_cairo()
     make_chromium()

@@ -24,6 +24,9 @@ import java.util.IdentityHashMap
  * - The document's **opening action**, if it was "show that page", is dropped.
  * - **Form fields** that were only shown on removed pages are taken out of the form, so what
  *   was typed into them does not stay behind in a field nobody can see.
+ * - A form's **second description of itself** (XFA) is dropped. Some forms carry one: a
+ *   complete description of all their pages in another format, which certain viewers show
+ *   instead of the pages. It would show the removed pages as if nothing had happened.
  *
  * Everything here is best effort on top of a page removal that is already complete: a damaged
  * outline or form is left as it is rather than made worse. All methods return the dictionaries
@@ -70,6 +73,15 @@ internal object PageRemoval {
         }
         try {
             pruneFields(catalog, gone, changed)
+        } catch (_: Exception) {
+        }
+        try {
+            val form = catalog.getDictionaryObject(COSName.ACRO_FORM) as? COSDictionary
+            if (form != null && form.containsKey(COSName.XFA)) {
+                form.removeItem(COSName.XFA)
+                // the form is either an object of its own or written into the catalog
+                changed.add(if (catalog.getItem(COSName.ACRO_FORM) is COSObject) form else catalog)
+            }
         } catch (_: Exception) {
         }
         return changed

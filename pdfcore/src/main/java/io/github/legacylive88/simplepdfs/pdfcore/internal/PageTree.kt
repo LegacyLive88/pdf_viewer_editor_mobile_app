@@ -1,6 +1,7 @@
 package io.github.legacylive88.simplepdfs.pdfcore.internal
 
 import com.tom_roush.pdfbox.cos.COSArray
+import com.tom_roush.pdfbox.cos.COSBase
 import com.tom_roush.pdfbox.cos.COSDictionary
 import com.tom_roush.pdfbox.cos.COSName
 import com.tom_roush.pdfbox.pdmodel.PDDocument
@@ -22,7 +23,7 @@ import java.util.IdentityHashMap
 internal object PageTree {
 
     /** The `/Pages` nodes above a page, nearest first. */
-    private fun ancestorsOf(page: COSDictionary): List<COSDictionary> {
+    fun ancestorsOf(page: COSDictionary): List<COSDictionary> {
         val out = ArrayList<COSDictionary>()
         val seen = IdentityHashMap<COSDictionary, Boolean>()
         var node = page.getDictionaryObject(COSName.PARENT, COSName.P) as? COSDictionary
@@ -31,6 +32,16 @@ internal object PageTree {
             node = node.getDictionaryObject(COSName.PARENT, COSName.P) as? COSDictionary
         }
         return out
+    }
+
+    /**
+     * The value a page has for [key]: its own, or else the one it inherits from the nodes above
+     * it. Size, crop, rotation and resources can be given once for many pages that way.
+     */
+    fun attribute(page: COSDictionary, key: COSName): COSBase? {
+        page.getItem(key)?.let { return it }
+        for (node in ancestorsOf(page)) node.getItem(key)?.let { return it }
+        return null
     }
 
     /**

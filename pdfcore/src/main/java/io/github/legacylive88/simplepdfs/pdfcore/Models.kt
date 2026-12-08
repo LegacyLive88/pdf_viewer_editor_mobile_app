@@ -200,6 +200,10 @@ class PdfEditException(val reason: Reason, message: String, cause: Throwable? = 
         VERIFICATION_FAILED,
         /** A document must keep at least one page, so its only page cannot be deleted. */
         LAST_PAGE,
+        /** The document whose pages were to be added cannot be read as a PDF, or has no pages. */
+        SOURCE_UNREADABLE,
+        /** The document whose pages were to be added is protected (password or other restrictions). */
+        SOURCE_PROTECTED,
         /** Anything else (I/O, malformed PDF structures…). */
         FAILED,
     }
@@ -280,6 +284,15 @@ fun interface SaveVerifier {
     @Throws(Exception::class)
     fun verify(candidate: java.io.File, previous: java.io.File, check: SaveCheck)
 }
+
+/**
+ * Result of [PdfSession.exportTo].
+ *
+ * @property pageCount number of pages in the written file
+ * @property exactCopy true when the file is byte for byte the document's own file; false when
+ *   it was written from scratch so that it holds nothing but the pages asked for
+ */
+class ExportResult internal constructor(val pageCount: Int, val exactCopy: Boolean)
 
 /** What kind of change an edit made; lets the app say what Undo has taken back. */
 enum class EditKind { HIGHLIGHT_ADDED, HIGHLIGHT_REMOVED, PARAGRAPH_EDITED, PAGE_DELETED, PAGES_ADDED, IMAGE_PLACED }

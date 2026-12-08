@@ -10,11 +10,13 @@ import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.pdmodel.encryption.InvalidPasswordException
 import com.tom_roush.pdfbox.pdmodel.font.PDType1Font
 import io.github.legacylive88.simplepdfs.pdfcore.internal.BundledFontMapper
+import io.github.legacylive88.simplepdfs.pdfcore.internal.Exporter
 import io.github.legacylive88.simplepdfs.pdfcore.internal.FontBook
 import io.github.legacylive88.simplepdfs.pdfcore.internal.Glyph
 import io.github.legacylive88.simplepdfs.pdfcore.internal.IncrementWriter
 import io.github.legacylive88.simplepdfs.pdfcore.internal.Markup
 import io.github.legacylive88.simplepdfs.pdfcore.internal.PageGeometry
+import io.github.legacylive88.simplepdfs.pdfcore.internal.PageImport
 import io.github.legacylive88.simplepdfs.pdfcore.internal.PageRemoval
 import io.github.legacylive88.simplepdfs.pdfcore.internal.PageText
 import io.github.legacylive88.simplepdfs.pdfcore.internal.PageTree
@@ -45,6 +47,12 @@ import kotlin.math.abs
  * same bytes. A caller that mirrors the document somewhere else (the user's actual file) only
  * ever has to append to it or cut it short; what was there at the start ([unchangedPrefixLength]
  * bytes) is never rewritten.
+ *
+ * ## What an edit leaves behind
+ * Appending means that nothing is ever removed from the file: text that was replaced, a
+ * highlight that was removed and a page that was deleted are hidden, not gone. That is what
+ * makes [undo] and safe saving possible, and it is why a document is handed on with
+ * [exportTo], which writes a file that holds only what the document shows.
  *
  * ## Failure behaviour
  * Every edit is all-or-nothing. If anything goes wrong, including the written file failing
@@ -96,6 +104,16 @@ class PdfSession private constructor(
 
     /** True when [undo] has something to take back. */
     val canUndo: Boolean get() = states.size > 1
+
+    /** The note this app leaves in a file it appends edits to; see [IncrementWriter.HISTORY]. */
+    private fun history(): Int = doc.document.trailer?.getInt(IncrementWriter.HISTORY, 0) ?: 0
+
+    /**
+     * True when the document's file still holds something that was replaced or removed with
+     * this app, in this session or an earlier one: the old text of an edited paragraph, a
+     * removed highlight, a deleted page. [exportTo] leaves such things out.
+     */
+    val holdsRemovedContent: Boolean get() = (history() and IncrementWriter.HOLDS_REMOVED_CONTENT) != 0
 
     val pageCount: Int get() = doc.numberOfPages
 
@@ -418,6 +436,87 @@ class PdfSession private constructor(
         }
     }
 
+    /**
+     * Adds all pages of another PDF behind page [afterPageIndex] and saves.
+     *
+     * The pages come with everything that is part of them: content, annotations, form fields
+     * (renamed if a field of that name exists already), links among themselves, and the state
+     * of their layers. What describes the other document as a whole stays behind: its
+     * bookmarks, its attachments, its structure for screen readers, its scripts. Digital
+     * signatures are not carried over, because a signature only holds for the file it was
+     * made in; what they look like on the page is.
+     *
+     * @param sourceFile the PDF to add; it is read but never written
+     * @return the number of pages added
+     * @throws PdfEditException with [PdfEditException.Reason.SOURCE_PROTECTED] or
+     *   [PdfEditException.Reason.SOURCE_UNREADABLE] when the other PDF cannot be used, in which
+     *   case nothing has happened to this document
+     */
+    @Throws(PdfEditException::class)
+    fun insertPages(afterPageIndex: Int, sourceFile: File): Int {
+        checkOpen()
+        requireAllowed(capabilities.canEditContent)
+        if (afterPageIndex !in 0 until pageCount) {
+            throw PdfEditException(PdfEditException.Reason.STALE, "There is no such page")
+        }
+        val source = try {
+            load(sourceFile, workDir)
+        } catch (e: InvalidPasswordException) {
+            throw PdfEditException(PdfEditException.Reason.SOURCE_PROTECTED, "The PDF to add is password protected", e)
+        } catch (e: Exception) {
+            throw PdfEditException(PdfEditException.Reason.SOURCE_UNREADABLE, "The PDF to add cannot be read: ${e.message}", e)
+        } catch (e: OutOfMemoryError) {
+            throw PdfEditException(PdfEditException.Reason.SOURCE_UNREADABLE, "The PDF to add is too large", e)
+        } catch (e: LinkageError) {
+            // protected with a certificate; see open()
+            throw PdfEditException(PdfEditException.Reason.SOURCE_PROTECTED, "The PDF to add is protected", e)
+        }
+        try {
+            // Also when it opens without a password: its author restricted what may be done
+            // with it, and taking it apart is not for this app to decide.
+            if (source.isEncrypted) {
+                throw PdfEditException(PdfEditException.Reason.SOURCE_PROTECTED, "The PDF to add is protected")
+            }
+            val added = try {
+                source.numberOfPages
+            } catch (_: Exception) {
+                0
+            }
+            if (added <= 0) throw PdfEditException(PdfEditException.Reason.SOURCE_UNREADABLE, "The PDF to add has no pages")
+            val before = pageCount
+            return transact(EditKind.PAGES_ADDED, afterPageIndex + 1) {
+                val anchor = doc.getPage(afterPageIndex).cosObject
+                val copied = PageImport.copyPages(doc, source)
+                dirty.addAll(copied.changed)
+                dirty.addAll(PageTree.insertAfter(anchor, copied.pages))
+                PageTree.shiftPageLabels(doc, afterPageIndex + 1, added)?.let { dirty.add(it) }
+                // The added pages may use features newer than this file says it uses. What a
+                // file says at its very start cannot be changed by appending to it; the
+                // catalog can say it instead.
+                val catalog = doc.documentCatalog.cosObject
+                val ours = maxOf(doc.document.version, catalog.getNameAsString(COSName.VERSION)?.toFloatOrNull() ?: 0f)
+                if (source.version > ours) {
+                    catalog.setName(COSName.VERSION, source.version.toString())
+                    dirty.add(catalog)
+                }
+                invalidateHandles()
+                // Both ends and the pages on either side of the new ones must look as they did;
+                // the new ones must look like the pages they were copied from.
+                val after = before + added
+                val unchanged = sortedSetOf(0, afterPageIndex, afterPageIndex + added + 1, after - 1)
+                    .filter { it in 0 until after && (it <= afterPageIndex || it > afterPageIndex + added) }
+                    .map { PagePair(before = if (it <= afterPageIndex) it else it - added, after = it) }
+                val copies = spread(added, MAX_PAGE_CHECKS).map { CopiedPage(sourceFile, it, afterPageIndex + 1 + it) }
+                Change(added, SaveCheck(after, unchanged = unchanged, copied = copies))
+            }
+        } finally {
+            try {
+                source.close()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
     /** Box around the text an edit has just added. */
     private fun boundsOf(glyphs: List<Glyph>): Quad? {
         var left = Float.MAX_VALUE
@@ -518,6 +617,11 @@ class PdfSession private constructor(
     private fun save(check: SaveCheck, kind: EditKind, pageIndex: Int) {
         val tmp = File(workDir, "edited.tmp")
         tmp.delete()
+        val history = history() or IncrementWriter.EDITED or when (kind) {
+            EditKind.PAGE_DELETED -> IncrementWriter.HOLDS_REMOVED_CONTENT or IncrementWriter.HOLDS_REMOVED_PAGES
+            EditKind.PARAGRAPH_EDITED, EditKind.HIGHLIGHT_REMOVED -> IncrementWriter.HOLDS_REMOVED_CONTENT
+            else -> 0
+        }
         val source = RandomAccessBufferedFileInputStream(baseFile)
         try {
             val writer = IncrementWriter(
@@ -526,6 +630,7 @@ class PdfSession private constructor(
                 LinkedHashSet(dirty),
                 doc.document,
                 baseTrailerSize,
+                history,
             )
             try {
                 writer.write(doc, null)
@@ -668,8 +773,9 @@ class PdfSession private constructor(
         states.removeAt(states.size - 1)
         invalidateHandles()
         val page = when (undone.kind) {
-            // the deleted page is back in its place; the added pages are gone, show where they were
-            EditKind.PAGES_ADDED -> undone.pageIndex.coerceAtMost(pageCount - 1)
+            // the added pages are gone: show the page they had been put behind
+            EditKind.PAGES_ADDED -> (undone.pageIndex - 1).coerceIn(0, pageCount - 1)
+            // a deleted page is back in its place
             else -> undone.pageIndex.coerceIn(0, pageCount - 1)
         }
         return UndoneEdit(undone.kind!!, page)
@@ -689,11 +795,97 @@ class PdfSession private constructor(
         if (to.length() != length) throw IOException("Could not copy the document")
     }
 
-    /** Copies the current document to [target] (used for "Save copy" and sharing). */
+    /**
+     * Copies the document's file as it is to [target]: all edits, and with them everything
+     * they replaced (see the class description). For keeping the document somewhere; to hand
+     * it on, use [exportTo].
+     */
     @Throws(IOException::class)
     fun copyTo(target: File) {
         checkOpen()
         currentFile.copyTo(target, overwrite = true)
+    }
+
+    /**
+     * Writes the document, or a range of its pages, to [target] as a file to hand on.
+     *
+     * A whole document from which nothing has been taken out is copied byte for byte, so that
+     * digital signatures in it stay valid. In every other case the file is written from
+     * scratch and holds only what the pages asked for show: no earlier wording of edited
+     * text, no removed highlights, no deleted pages, none of the pages outside the range (see
+     * [Exporter] for what that means for bookmarks, forms and the like). A file written from
+     * scratch is checked like a saved edit before it is handed out, and digital signatures in
+     * it are no longer valid.
+     *
+     * The document itself is not changed, and can be edited and undone as before.
+     *
+     * @param pages the pages to write (first to last, both included), or null for all
+     * @throws PdfEditException if the file could not be written or did not pass verification
+     *   ([target] is not left behind then), or with [PdfEditException.Reason.NOT_ALLOWED] when
+     *   a range of a protected document is asked for
+     */
+    @Throws(PdfEditException::class)
+    fun exportTo(target: File, pages: IntRange? = null): ExportResult {
+        checkOpen()
+        val count = pageCount
+        if (pages != null) {
+            require(pages.first in 0 until count && pages.last in pages.first until count) {
+                "No pages ${pages.first}..${pages.last} in a document of $count"
+            }
+        }
+        val range = pages?.takeUnless { it.first == 0 && it.last == count - 1 }
+        val history = history()
+        if (range == null && (history and IncrementWriter.HOLDS_REMOVED_CONTENT) == 0) {
+            try {
+                currentFile.copyTo(target, overwrite = true)
+            } catch (e: Exception) {
+                target.delete()
+                throw PdfEditException(PdfEditException.Reason.FAILED, "The copy could not be written: ${e.message}", e)
+            }
+            return ExportResult(count, exactCopy = true)
+        }
+        // Protected documents are never rewritten (see capabilities), and never edited, so
+        // the only thing that gets here is a request for some of their pages.
+        if (capabilities.encrypted) {
+            throw PdfEditException(PdfEditException.Reason.NOT_ALLOWED, "A protected document can only be passed on whole")
+        }
+        val tmp = File(workDir, "export.tmp")
+        tmp.delete()
+        try {
+            val written = try {
+                load(currentFile, workDir).use { copy ->
+                    Exporter.write(copy, tmp, range, sweep = (history and IncrementWriter.HOLDS_REMOVED_PAGES) != 0)
+                }
+            } catch (e: Exception) {
+                throw PdfEditException(PdfEditException.Reason.FAILED, "The copy could not be written: ${e.message}", e)
+            }
+            val size = written.pages.size
+            try {
+                // every page that was touched on the way, and a spread of the others
+                val sample = (written.slimmed.sorted().take(MAX_PAGE_CHECKS) + spread(size, MAX_PAGE_CHECKS)).distinct()
+                val check = SaveCheck(size, unchanged = sample.map { PagePair(before = written.pages[it], after = it) })
+                verifier?.verify(tmp, currentFile, check)
+                load(tmp, workDir).use { reloaded ->
+                    if (reloaded.numberOfPages != size) throw IOException("${reloaded.numberOfPages} pages were written instead of $size")
+                }
+            } catch (e: Exception) {
+                throw PdfEditException(
+                    PdfEditException.Reason.VERIFICATION_FAILED,
+                    "The copy did not pass verification: ${e.message}", e,
+                )
+            }
+            try {
+                tmp.copyTo(target, overwrite = true)
+            } catch (e: Exception) {
+                target.delete()
+                throw PdfEditException(PdfEditException.Reason.FAILED, "The copy could not be written: ${e.message}", e)
+            }
+            return ExportResult(size, exactCopy = false)
+        } catch (e: OutOfMemoryError) {
+            throw PdfEditException(PdfEditException.Reason.FAILED, "Not enough memory to write the copy", e)
+        } finally {
+            tmp.delete()
+        }
     }
 
     override fun close() {
@@ -710,6 +902,14 @@ class PdfSession private constructor(
 
     companion object {
         private const val TEXT_CACHE_PAGES = 6
+
+        /** How many pages of a kind (copied, moved) a verifier is asked to compare at most. */
+        private const val MAX_PAGE_CHECKS = 8
+
+        /** Up to [limit] of the numbers 0 until [count], evenly spread, with both ends. */
+        private fun spread(count: Int, limit: Int): List<Int> =
+            if (count <= limit) (0 until count).toList()
+            else (0 until limit).map { (it.toLong() * (count - 1) / (limit - 1)).toInt() }.distinct()
         private const val MAIN_MEMORY_BYTES = 24L * 1024 * 1024
 
         /**

@@ -32,6 +32,11 @@ PdfTestBase.publish) that states what must be true:
                        below the first, page -1 when it does not lead to a page
     links              "page>target" of every link; target is a page or "uri"
     fields             full names of the form fields, sorted
+    absent             words that must not be anywhere in the file, however one looks
+    single_revision    the file was written in one go: nothing appended, no note of this app
+    layers             name of every layer -> whether it is shown when the document is opened
+    attachments        names of the files attached to the document, sorted
+    tagged             whether the document has a structure for screen readers
 
 Checks per artifact:
   * qpdf opens it without recovery and reports no structural problems
@@ -46,6 +51,10 @@ Checks per artifact:
   * pages that moved, or were copied from another file, look and read exactly like the page
     they came from (PDFium), and page labels, page sizes and bookmarks are what the test
     expects according to both PDFium and MuPDF
+  * words that must be gone are looked for in the bytes of the file, in every stream found by
+    scanning those bytes (so also in what an earlier revision held and nothing refers to any
+    more), in every object qpdf and MuPDF list, and in the text PDFium, MuPDF and Poppler
+    extract from all pages
 
 Usage:
     ./gradlew :pdfcore:testDebugUnitTest
@@ -53,6 +62,7 @@ Usage:
 
 Requirements (dev machine only): pip install pypdfium2 pymupdf pikepdf numpy ; poppler-utils
 """
+import base64
 import ctypes
 import json
 import os
@@ -61,6 +71,7 @@ import shutil
 import subprocess
 import sys
 import warnings
+import zlib
 
 warnings.filterwarnings("ignore")
 
@@ -158,6 +169,88 @@ def render(doc, i, annots):
     if arr.shape[2] >= 3:
         arr = arr[:, :, [2, 1, 0]]
     return arr
+
+
+def unpacked_streams(data):
+    """
+    Whatever follows each `stream` keyword in the bytes of a file, unpacked (Flate, ASCII85, or
+    both), without asking the file's own table what is where. This reaches what an earlier
+    revision of the file held and what a later one replaced or dropped.
+    """
+    found = []
+    for m in re.finditer(rb"stream(\r\n|\n|\r)?", data):
+        if data[max(m.start() - 3, 0):m.start()] == b"end":
+            continue
+        end = data.find(b"endstream", m.end())
+        chunk = data[m.end():end if end >= 0 else len(data)]
+        try:
+            found.append(zlib.decompressobj().decompress(chunk))
+            continue
+        except zlib.error:
+            pass
+        close = chunk.find(b"~>")
+        if close < 0:
+            continue
+        try:
+            plain = base64.a85decode(chunk[:close])
+        except ValueError:
+            continue
+        found.append(plain)
+        try:
+            found.append(zlib.decompressobj().decompress(plain))
+        except zlib.error:
+            pass
+    return found
+
+
+def everything_in(path, mu):
+    """Returns (bytes, text): all that can be dug out of a file in three independent ways."""
+    data = open(path, "rb").read()
+    blobs = [data] + unpacked_streams(data)
+    texts = []
+
+    def walk(obj, depth):
+        if depth > 40:
+            return
+        if isinstance(obj, pikepdf.Stream):
+            try:
+                blobs.append(obj.read_bytes())
+            except Exception:  # noqa: BLE001
+                blobs.append(obj.read_raw_bytes())
+            for key, value in obj.stream_dict.items():
+                texts.append(str(key))
+                if not getattr(value, "is_indirect", False):
+                    walk(value, depth + 1)
+        elif isinstance(obj, pikepdf.Dictionary):
+            for key, value in obj.items():
+                texts.append(str(key))
+                if not getattr(value, "is_indirect", False):
+                    walk(value, depth + 1)
+        elif isinstance(obj, pikepdf.Array):
+            for value in obj:
+                if not getattr(value, "is_indirect", False):
+                    walk(value, depth + 1)
+        elif isinstance(obj, pikepdf.String):
+            blobs.append(bytes(obj))
+            texts.append(str(obj))
+        elif isinstance(obj, pikepdf.Name):
+            texts.append(str(obj))
+
+    # qpdf lists every object of the file's table, also those nothing refers to
+    with pikepdf.open(path) as pdf:
+        for obj in pdf.objects:
+            walk(obj, 0)
+        walk(pdf.trailer, 0)
+    # and so does MuPDF
+    for xref in range(1, mu.xref_length()):
+        try:
+            texts.append(mu.xref_object(xref, compressed=False))
+            stream = mu.xref_stream(xref)
+            if stream:
+                blobs.append(stream)
+        except Exception:  # noqa: BLE001
+            pass
+    return b"\n".join(blobs), "\n".join(texts)
 
 
 def check(json_path):
@@ -359,8 +452,14 @@ def check(json_path):
         if by_pdfium != spec["page_labels"]:
             fail(name, "PDFium sees page labels %s, expected %s" % (by_pdfium, spec["page_labels"]))
     if "bookmarks" in spec:
-        by_mupdf = ["%s%s>%d" % ("." * (level - 1), title, page - 1 if page > 0 else -1)
-                    for level, title, page, *_ in mu.get_toc()]
+        by_mupdf = []
+        for level, title, page, details in mu.get_toc(simple=False):
+            index = page - 1 if page > 0 else -1
+            # For a bookmark that names its place instead of giving a page, PyMuPDF looks the
+            # name up in the details only.
+            if index < 0 and details.get("kind") == pymupdf.LINK_NAMED and isinstance(details.get("page"), int):
+                index = details["page"]
+            by_mupdf.append("%s%s>%d" % ("." * (level - 1), title, index))
         by_pdfium = []
         for item in doc.get_toc():
             dest = raw.FPDFBookmark_GetDest(doc.raw, item.raw)
@@ -402,6 +501,72 @@ def check(json_path):
         shown = sorted(set(w.field_name for p in mu for w in p.widgets()))
         if shown != sorted(spec["fields"]):
             fail(name, "MuPDF shows form fields %s, expected %s" % (shown, sorted(spec["fields"])))
+
+    # --- what must not be in the file at all -----------------------------------------------------
+    if spec.get("absent"):
+        blob, text = everything_in(path, mu)
+        shown = {"PDFium": "\n".join(pdfium_text(doc, i) for i in range(len(doc))),
+                 "MuPDF": "\n".join(p.get_text() for p in mu)}
+        if PDFTOTEXT:
+            shown["Poppler"] = subprocess.run([PDFTOTEXT, "-enc", "UTF-8", path, "-"],
+                                              capture_output=True).stdout.decode("utf-8", "replace")
+        for word in spec["absent"]:
+            if word.encode("latin-1", "replace") in blob or word.encode("utf-16-be") in blob:
+                fail(name, "%r is still in the bytes or in a stream of the file" % word)
+            elif word in text:
+                fail(name, "%r is still in an object of the file" % word)
+            for engine, extracted in shown.items():
+                if word in extracted:
+                    fail(name, "%s still shows %r on a page" % (engine, word))
+    if spec.get("single_revision"):
+        data = open(path, "rb").read()
+        if data.count(b"%%EOF") != 1 or data.count(b"startxref") != 1:
+            fail(name, "the file was not written in one go: %d end markers, %d tables" % (
+                data.count(b"%%EOF"), data.count(b"startxref")))
+        if b"XXLegacySimplePdfs" in data:
+            fail(name, "the file carries the app's note about earlier edits")
+        with pikepdf.open(path) as pdf:
+            extra = sorted(k for k in pdf.trailer.keys() if k not in ("/Root", "/Info", "/ID", "/Size"))
+            if extra:
+                fail(name, "the trailer of a file written in one go holds %s" % extra)
+
+    # --- layers, attachments, structure -----------------------------------------------------------
+    if "layers" in spec:
+        expected = {k: bool(v) for k, v in spec["layers"].items()}
+        # what MuPDF would offer a reader to switch on and off, and how it starts out
+        # (get_ocgs() reports every layer as shown unless it is tied to a kind of use)
+        by_mupdf = sorted((c["text"], bool(c["on"])) for c in mu.layer_ui_configs())
+        by_qpdf = []
+        with pikepdf.open(path) as pdf:
+            props = pdf.Root.get("/OCProperties")
+            if props is not None:
+                config = props.get("/D", pikepdf.Dictionary())
+                base = str(config.get("/BaseState", "/ON")) != "/OFF"
+                off = set(g.objgen for g in config.get("/OFF", []))
+                on = set(g.objgen for g in config.get("/ON", []))
+                for group in props.get("/OCGs", []):
+                    state = base
+                    if group.objgen in off:
+                        state = False
+                    if group.objgen in on:
+                        state = True
+                    by_qpdf.append((str(group.get("/Name", "")), state))
+        for engine, actual in (("MuPDF", by_mupdf), ("qpdf", sorted(by_qpdf))):
+            if sorted(set(actual)) != sorted(expected.items()):
+                fail(name, "%s sees layers %s, expected %s" % (engine, actual, sorted(expected.items())))
+    if "attachments" in spec:
+        with pikepdf.open(path) as pdf:
+            by_qpdf = sorted(pdf.attachments.keys())
+        for engine, actual in (("MuPDF", sorted(mu.embfile_names())), ("qpdf", by_qpdf)):
+            if actual != sorted(spec["attachments"]):
+                fail(name, "%s sees attachments %s, expected %s" % (engine, actual, sorted(spec["attachments"])))
+    if "tagged" in spec:
+        with pikepdf.open(path) as pdf:
+            by_qpdf = "/StructTreeRoot" in pdf.Root
+        by_mupdf = mu.xref_get_key(mu.pdf_catalog(), "StructTreeRoot")[0] != "null"
+        for engine, actual in (("MuPDF", by_mupdf), ("qpdf", by_qpdf)):
+            if actual != bool(spec["tagged"]):
+                fail(name, "%s says the document %s a structure for screen readers" % (engine, "has" if actual else "lacks"))
 
     # --- optional renders for looking at ------------------------------------------------------
     if render_dir:

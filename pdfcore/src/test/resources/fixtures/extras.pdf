@@ -1,0 +1,198 @@
+%PDF-1.4
+%‚„œ”
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R /Outlines 27 0 R /OpenAction [6 0 R /Fit] /Names << /Dests 33 0 R /EmbeddedFiles << /Names [(note.txt) 20 0 R] >> >> /Dests << /oldamberplace [4 0 R /Fit] /oldcedarplace [6 0 R /Fit] >> /StructTreeRoot 12 0 R /MarkInfo << /Marked true >> /Threads [16 0 R] /AcroForm 23 0 R /PieceInfo << /Example << /LastModified (D:20240101000000Z) /Private (private teak) >> >> /PageLabels << /Nums [0 << /P (A-) /S /D >>] >> >>
+endobj
+2 0 obj
+<< /Type /Pages /Count 3 /Kids [4 0 R 5 0 R 6 0 R] /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> /XObject << /Im1 7 0 R /Im2 8 0 R /Im3 9 0 R /Fm2 11 0 R /Fm3 10 0 R >> >> >>
+endobj
+3 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>
+endobj
+4 0 obj
+<< /Type /Page /Parent 2 0 R /Contents 35 0 R /StructParents 0 /Annots [24 0 R 25 0 R] /B [17 0 R] >>
+endobj
+5 0 obj
+<< /Type /Page /Parent 2 0 R /Contents 36 0 R /StructParents 1 /Annots [22 0 R] >>
+endobj
+6 0 obj
+<< /Type /Page /Parent 2 0 R /Contents 37 0 R /StructParents 2 /Annots [26 0 R] /B [18 0 R] >>
+endobj
+7 0 obj
+<< /Length 12 /Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceRGB /BitsPerComponent 8 >>
+stream
+AMBERPIXELS!
+endstream
+endobj
+8 0 obj
+<< /Length 12 /Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceRGB /BitsPerComponent 8 >>
+stream
+BIRCHPIXELS!
+endstream
+endobj
+9 0 obj
+<< /Length 12 /Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceRGB /BitsPerComponent 8 >>
+stream
+CEDARPIXELS!
+endstream
+endobj
+10 0 obj
+<< /Length 47 /Type /XObject /Subtype /Form /BBox [0 0 200 20] /Resources << /Font << /F1 3 0 R >> >> >>
+stream
+BT /F1 10 Tf 0 4 Td (formtext birchform) Tj ET
+
+endstream
+endobj
+11 0 obj
+<< /Length 12 /Type /XObject /Subtype /Form /BBox [0 0 200 20] >>
+stream
+q /Fm3 Do Q
+
+endstream
+endobj
+12 0 obj
+<< /Type /StructTreeRoot /K [13 0 R 14 0 R 15 0 R] /ParentTree << /Nums [0 [13 0 R] 1 [14 0 R] 2 [15 0 R]] >> /ParentTreeNextKey 3 >>
+endobj
+13 0 obj
+<< /Type /StructElem /S /P /P 12 0 R /Pg 4 0 R /K 0 /Alt (alt amberalt) >>
+endobj
+14 0 obj
+<< /Type /StructElem /S /P /P 12 0 R /Pg 5 0 R /K 0 /Alt (alt birchalt) >>
+endobj
+15 0 obj
+<< /Type /StructElem /S /P /P 12 0 R /Pg 6 0 R /K 0 /Alt (alt cedaralt) >>
+endobj
+16 0 obj
+<< /Type /Thread /F 17 0 R /I << /Title (threadtitle) >> >>
+endobj
+17 0 obj
+<< /Type /Bead /T 16 0 R /N 18 0 R /V 18 0 R /P 4 0 R /R [72 690 400 720] >>
+endobj
+18 0 obj
+<< /Type /Bead /N 17 0 R /V 17 0 R /P 6 0 R /R [72 690 400 720] >>
+endobj
+19 0 obj
+<< /Length 18 /Type /EmbeddedFile >>
+stream
+attachment walnut
+
+endstream
+endobj
+20 0 obj
+<< /Type /Filespec /F (note.txt) /UF (note.txt) /EF << /F 19 0 R >> >>
+endobj
+21 0 obj
+<< /Length 41 >>
+stream
+<xdp><template>xfa maple</template></xdp>
+endstream
+endobj
+22 0 obj
+<< /Type /Annot /Subtype /Widget /FT /Tx /T (remark) /V (typed birchvalue) /Rect [72 500 300 524] /P 5 0 R /F 4 /DA (/Helv 12 Tf 0 g) >>
+endobj
+23 0 obj
+<< /Fields [22 0 R] /XFA 21 0 R /DA (/Helv 12 Tf 0 g) /DR << /Font << /Helv 3 0 R >> >> /NeedAppearances true >>
+endobj
+24 0 obj
+<< /Type /Annot /Subtype /Link /Rect [72 640 300 660] /Border [0 0 0] /Dest (cedarplace) >>
+endobj
+25 0 obj
+<< /Type /Annot /Subtype /Link /Rect [72 610 300 630] /Border [0 0 0] /A << /S /GoTo /D (birchplace) >> >>
+endobj
+26 0 obj
+<< /Type /Annot /Subtype /Link /Rect [72 640 300 660] /Border [0 0 0] /Dest /oldamberplace >>
+endobj
+27 0 obj
+<< /Type /Outlines /First 28 0 R /Last 30 0 R /Count 3 >>
+endobj
+28 0 obj
+<< /Title (Chapter amberbook) /Parent 27 0 R /Next 29 0 R /Dest (amberplace) >>
+endobj
+29 0 obj
+<< /Title (Chapter birchbook) /Parent 27 0 R /Prev 28 0 R /Next 30 0 R /Dest [5 0 R /Fit] >>
+endobj
+30 0 obj
+<< /Title (Chapter cedarbook) /Parent 27 0 R /Prev 29 0 R /Dest [6 0 R /Fit] >>
+endobj
+31 0 obj
+<< /Limits [(amberplace) (birchplace)] /Names [(amberplace) [4 0 R /Fit] (birchplace) << /D [5 0 R /Fit] >>] >>
+endobj
+32 0 obj
+<< /Limits [(cedarplace) (cedarplace)] /Names [(cedarplace) [6 0 R /Fit]] >>
+endobj
+33 0 obj
+<< /Kids [31 0 R 32 0 R] >>
+endobj
+34 0 obj
+<< /Title (Extras fixture) /Producer (tools/make_fixtures.py) >>
+endobj
+35 0 obj
+<< /Length 108 >>
+stream
+/P << /MCID 0 >> BDC BT /F1 16 Tf 72 700 Td (Extras page 1 amber) Tj ET EMC
+q 40 0 0 40 72 560 cm /Im1 Do Q
+
+endstream
+endobj
+36 0 obj
+<< /Length 138 >>
+stream
+/P << /MCID 0 >> BDC BT /F1 16 Tf 72 700 Td (Extras page 2 birch) Tj ET EMC
+q 40 0 0 40 72 560 cm /Im2 Do Q
+q 1 0 0 1 72 460 cm /Fm2 Do Q
+
+endstream
+endobj
+37 0 obj
+<< /Length 108 >>
+stream
+/P << /MCID 0 >> BDC BT /F1 16 Tf 72 700 Td (Extras page 3 cedar) Tj ET EMC
+q 40 0 0 40 72 560 cm /Im3 Do Q
+
+endstream
+endobj
+xref
+0 38
+0000000000 65535 f 
+0000000015 00000 n 
+0000000475 00000 n 
+0000000679 00000 n 
+0000000776 00000 n 
+0000000893 00000 n 
+0000000991 00000 n 
+0000001101 00000 n 
+0000001256 00000 n 
+0000001411 00000 n 
+0000001566 00000 n 
+0000001752 00000 n 
+0000001864 00000 n 
+0000002014 00000 n 
+0000002105 00000 n 
+0000002196 00000 n 
+0000002287 00000 n 
+0000002363 00000 n 
+0000002456 00000 n 
+0000002539 00000 n 
+0000002628 00000 n 
+0000002715 00000 n 
+0000002807 00000 n 
+0000002960 00000 n 
+0000003089 00000 n 
+0000003197 00000 n 
+0000003320 00000 n 
+0000003430 00000 n 
+0000003504 00000 n 
+0000003600 00000 n 
+0000003709 00000 n 
+0000003805 00000 n 
+0000003933 00000 n 
+0000004026 00000 n 
+0000004070 00000 n 
+0000004151 00000 n 
+0000004311 00000 n 
+0000004501 00000 n 
+trailer
+<< /Size 38 /Root 1 0 R /Info 34 0 R >>
+startxref
+4661
+%%EOF
