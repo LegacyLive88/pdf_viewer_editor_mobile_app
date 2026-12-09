@@ -1,6 +1,7 @@
 package io.github.legacylive88.simplepdfs
 
 import io.github.legacylive88.simplepdfs.pdfcore.PageChange
+import io.github.legacylive88.simplepdfs.pdfcore.PageMove
 import io.github.legacylive88.simplepdfs.pdfcore.PageSize
 import io.github.legacylive88.simplepdfs.pdfcore.Quad
 import io.github.legacylive88.simplepdfs.pdfcore.StampImage
@@ -188,6 +189,61 @@ class RenderComparisonTest {
             val y = if (upsideDown) h - 1 - i / w else i / w
             picture.pixels[y * w + x]
         })
+    }
+
+    // --- what was moved (feature 13) ---------------------------------------------------------------
+
+    private fun box(l: Float, t: Float, r: Float, b: Float) = Quad(l, t, r, t, r, b, l, b)
+
+    @Test
+    fun whatWasMovedIsLookedAtAPixelInsideItsEdgesAtTheScaleOfThePictures() {
+        // 20 pt down, at 2 pixels per point
+        val moves = listOf(PageMove(box(72f, 100.2f, 300f, 114f), fromPage = 0, dx = 0f, dy = 20f))
+        assertArrayEquals(intArrayOf(145, 202, 599, 227), RenderComparison.movedRects(moves, 2f, 1f)[0])
+        // a page whose renderer counts points larger (UserUnit 2): twice as many pixels again
+        assertArrayEquals(intArrayOf(289, 402, 1199, 455), RenderComparison.movedRects(moves, 2f, 2f)[0])
+        // something too thin to have an inside is not looked at
+        assertEquals(0, RenderComparison.movedRects(listOf(PageMove(box(72f, 100f, 300f, 100.5f), 0, 0f, 20f)), 2f, 1f).size)
+    }
+
+    @Test
+    fun thePageAThingCameFromIsDrawnShiftedBackByTheDistance() {
+        // moved 20.25 pt down and 3 pt to the left: the old page is drawn from 6 px further right
+        // and 40.5 px further down, so that what stood there lands where it went
+        val offset = RenderComparison.offsetFor(PageMove(box(0f, 0f, 1f, 1f), 0, dx = -3f, dy = 20.25f), 2f, 1f)
+        assertEquals(6f, offset[0], 0.0001f)
+        assertEquals(-40.5f, offset[1], 0.0001f)
+        // on to the next page: from near the foot of one page to near the head of the next
+        val across = RenderComparison.offsetFor(PageMove(box(0f, 0f, 1f, 1f), 0, dx = 0f, dy = 64.1f - 750.1f), 1.5f, 1f)
+        assertEquals(1029f, across[1], 0.001f)
+    }
+
+    @Test
+    fun whatWasMovedMustLookExactlyAsItDidWhereItWas() {
+        val w = 100
+        val h = 80
+        val rects = listOf(intArrayOf(10, 40, 60, 50))
+        // the line as the old page drawn shifted shows it, and as the new page shows it
+        val there = page(w, h)
+        fill(there, w, 12, 42, 58, 46, black)
+        val same = there.clone()
+        assertEquals(0, RenderComparison.differingPixelsInside(there, same, w, h, rects))
+        // a line that came out a pixel lower than it should is caught
+        val lower = page(w, h)
+        fill(lower, w, 12, 43, 58, 47, black)
+        assertEquals(46 * 2, RenderComparison.differingPixelsInside(there, lower, w, h, rects))
+        // what differs outside the moved area is not this check's business
+        val elsewhere = there.clone()
+        fill(elsewhere, w, 70, 10, 90, 20, black)
+        assertEquals(0, RenderComparison.differingPixelsInside(there, elsewhere, w, h, rects))
+        // faint differences of anti-aliasing are not differences
+        val faint = there.clone()
+        fill(faint, w, 11, 41, 12, 47, 0xFFF4F4F4.toInt())
+        assertEquals(0, RenderComparison.differingPixelsInside(there, faint, w, h, rects))
+        // where moved areas overlap, a pixel is counted once; areas that reach past the picture are cut off
+        assertEquals(46 * 2, RenderComparison.differingPixelsInside(there, lower, w, h, rects + listOf(intArrayOf(10, 40, 60, 50), intArrayOf(-5, 46, 200, 300))))
+        // pictures of another size are a mistake of the caller
+        assertTrue(runCatching { RenderComparison.differingPixelsInside(there, page(w, h - 1), w, h, rects) }.isFailure)
     }
 
     @Test

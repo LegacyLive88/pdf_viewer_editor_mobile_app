@@ -45,6 +45,7 @@ import io.github.legacylive88.simplepdfs.pdfcore.AnnotationKind
 import io.github.legacylive88.simplepdfs.pdfcore.CopiedPage
 import io.github.legacylive88.simplepdfs.pdfcore.MarkupKind
 import io.github.legacylive88.simplepdfs.pdfcore.PageChange
+import io.github.legacylive88.simplepdfs.pdfcore.PageMove
 import io.github.legacylive88.simplepdfs.pdfcore.PagePair
 import io.github.legacylive88.simplepdfs.pdfcore.PageSize
 import io.github.legacylive88.simplepdfs.pdfcore.PdfEditException
@@ -53,7 +54,9 @@ import io.github.legacylive88.simplepdfs.pdfcore.PdfSession
 import io.github.legacylive88.simplepdfs.pdfcore.PlacedPicture
 import io.github.legacylive88.simplepdfs.pdfcore.Quad
 import io.github.legacylive88.simplepdfs.pdfcore.SaveCheck
+import io.github.legacylive88.simplepdfs.pdfcore.SaveVerifier
 import io.github.legacylive88.simplepdfs.pdfcore.StampImage
+import io.github.legacylive88.simplepdfs.pdfcore.TextFlow
 import io.github.legacylive88.simplepdfs.render.AnnotationProbe
 import io.github.legacylive88.simplepdfs.render.PageFit
 import io.github.legacylive88.simplepdfs.render.PlatformRasterizer
@@ -1024,7 +1027,9 @@ class ViewerDeviceTest {
         val session = PdfSession.open(context, original, File(dir, "verify-work"), PlatformRasterizer.VERIFIER)
         val hit = session.findText(0, "follows", ignoreCase = false).first().quads[0]
         val paragraph = session.paragraphAt(0, PdfPoint((hit.left + hit.right) / 2f, (hit.top + hit.bottom) / 2f))!!
-        assertTrue(session.replaceParagraph(paragraph, "Replaced under the eyes of the verifier.").changed)
+        // (in place: what is described below is an edit of the paragraph alone; moving what
+        // follows it is checked in theSaveVerifierChecksThatWhatWasMovedLooksAsItDid…)
+        assertTrue(session.replaceParagraph(paragraph, "Replaced under the eyes of the verifier.", reflow = false).changed)
         val edited = File(dir, "verify-edited.pdf")
         session.copyTo(edited)
         session.close()
@@ -1099,6 +1104,209 @@ class ViewerDeviceTest {
         // A page that does not exist cannot be compared with.
         rejected(SaveCheck(5, unchanged = listOf(PagePair(6, 4))), "no page 7")
         rejected(SaveCheck(6, unchanged = honest), "Page count")
+    }
+
+    /** Makes a paragraph of body text a few lines longer (the sentence the engine's tests use). */
+    private val more = " The treasurer added a note about the accounts of the club, which were audited in March and " +
+        "found to be in good order by the two members who had been asked to look at them."
+
+    @Test
+    fun theSaveVerifierChecksThatWhatWasMovedLooksAsItDidAndThatAnAddedPageHoldsNothingElse() {
+        // Feature 13: when an edit moves what follows a paragraph – down its page, on to the
+        // next, on to a page it adds – the gate compares each thing that moved, drawn at its new
+        // place, with the page it came from drawn shifted by the distance; and a page that was
+        // added with paper where nothing went on to it.
+        File(dir, "docs").mkdirs()
+        val original = File(File(dir, "docs"), "flow-verify.pdf")
+        instrumentation.context.assets.open("fixtures/flow.pdf").use { input -> FileOutputStream(original).use { input.copyTo(it) } }
+        val before = File(dir, "flow-before.pdf")
+        val after = File(dir, "flow-after.pdf")
+        var told: SaveCheck? = null
+        // Every edit goes through the real verifier; what it was told, and the two files it
+        // compared, are kept to be shown to it again, honestly and otherwise.
+        val watching = SaveVerifier { candidate, previous, check ->
+            PlatformRasterizer.VERIFIER.verify(candidate, previous, check)
+            told = check
+            candidate.copyTo(after, overwrite = true)
+            previous.copyTo(before, overwrite = true)
+        }
+        val session = PdfSession.open(context, original, File(dir, "flow-verify-work"), watching)
+        fun paragraph(page: Int, text: String): io.github.legacylive88.simplepdfs.pdfcore.ParagraphInfo {
+            val q = session.findText(page, text, ignoreCase = false).first().quads[0]
+            return session.paragraphAt(page, PdfPoint((q.left + q.right) / 2f, (q.top + q.bottom) / 2f))!!
+        }
+        fun rejected(check: SaveCheck, expected: String) {
+            try {
+                PlatformRasterizer.VERIFIER.verify(after, before, check)
+                throw AssertionError("must be rejected: $expected")
+            } catch (e: java.io.IOException) {
+                assertTrue(e.message, e.message!!.contains(expected))
+            }
+        }
+        fun changed(check: SaveCheck, change: (PageChange) -> PageChange) =
+            SaveCheck(check.expectedPageCount, changes = check.changes.map(change), unchanged = check.unchanged, copied = check.copied)
+        fun PageChange.with(area: List<Quad> = this.area, previousIndex: Int = this.previousIndex, moves: List<PageMove> = this.moves) =
+            PageChange(pageIndex, pageSize, contentChanged, area, overhang, picture, previousIndex, moves)
+
+        try {
+            // Down page 1 and on to page 2: passed the real verifier.
+            val bravo = paragraph(0, "Bravo:")
+            val down = session.replaceParagraph(bravo, bravo.text + more)
+            assertEquals("moving went through (else the verifier turned it down)", TextFlow.MOVED, down.flow)
+            assertEquals(1, down.lastPageChanged)
+            val check = told!!
+            assertEquals(listOf(0, 1), check.changes.map { it.pageIndex })
+            assertTrue(check.changes.all { it.moves.isNotEmpty() })
+            assertTrue("something came over from page 1", check.changes[1].moves.any { it.fromPage == 0 })
+            PlatformRasterizer.VERIFIER.verify(after, before, check)
+
+            // Moved by another distance than it was: two points further, or one point to the side.
+            rejected(changed(check) { c -> c.with(moves = c.moves.map { PageMove(it.area, it.fromPage, it.dx, it.dy + 2f) }) }, "What was moved would not look on page")
+            rejected(changed(check) { c -> c.with(moves = c.moves.map { PageMove(it.area, it.fromPage, it.dx + 1f, it.dy) }) }, "What was moved would not look on page")
+            // Taken from the wrong page.
+            rejected(changed(check) { c -> c.with(moves = c.moves.map { PageMove(it.area, 1 - it.fromPage, it.dx, it.dy) }) }, "What was moved would not look on page")
+            // A page that is said to be new and is not: it is not empty paper outside what came to it.
+            rejected(changed(check) { c -> if (c.pageIndex == 1) c.with(previousIndex = PageChange.NEW_PAGE, moves = c.moves.filter { it.fromPage == 0 }) else c }, "which the edit added")
+            session.undo()
+
+            // On to a page that is added behind the last: passed the real verifier.
+            val juliet = paragraph(3, "Juliet:")
+            val grown = session.replaceParagraph(juliet, juliet.text + more)
+            assertEquals(TextFlow.MOVED, grown.flow)
+            assertEquals(4, grown.pageAdded)
+            val added = told!!
+            assertEquals(5, added.expectedPageCount)
+            assertTrue(added.changes.single { it.pageIndex == 4 }.isNew)
+            PlatformRasterizer.VERIFIER.verify(after, before, added)
+            // The new page said to hold nothing: what is on it is more than that.
+            rejected(changed(added) { c -> if (c.isNew) c.with(area = emptyList(), moves = emptyList()) else c }, "Page 5, which the edit added, would show more")
+            // What is on it said to come from another place on page 4 than it did.
+            rejected(changed(added) { c -> if (c.isNew) c.with(moves = c.moves.map { PageMove(it.area, it.fromPage, it.dx, it.dy - 14f) }) else c }, "What was moved would not look on page 5")
+            session.undo()
+            assertEquals(4, session.pageCount)
+        } finally {
+            session.close()
+        }
+    }
+
+    @Test
+    fun feature13_whatFollowsAnEditedParagraphMovesWithItAndGoesOnToANewPageWhenThePageIsFull() {
+        launch("flow.pdf")
+        val original = file.readBytes()
+        fun paragraphAt(page: Int, text: String) = readFile { s ->
+            val q = s.findText(page, text, ignoreCase = false).first().quads[0]
+            s.paragraphAt(page, PdfPoint((q.left + q.right) / 2f, (q.top + q.bottom) / 2f))!!
+        }
+        /** A place on the last line of the paragraph that holds [text], where its first words are. */
+        fun lastLineOf(page: Int, text: String): FloatArray {
+            val q = paragraphAt(page, text).quads.last()
+            return floatArrayOf(q.left + 30f, (q.top + q.bottom) / 2f)
+        }
+        fun edit(page: Int, text: String, change: (String) -> String) {
+            val length = file.length()
+            val p = paragraphAt(page, text)
+            doubleTap(page, locate(page, text))
+            waitForEditor()
+            onView(withId(R.id.editText)).inRoot(isDialog()).perform(replaceText(change(p.text)), closeSoftKeyboard())
+            onView(withText(R.string.action_save)).inRoot(isDialog()).perform(click())
+            waitFor("edit saved", 240_000) { !state().working && file.length() > length }
+        }
+
+        /** Taps Undo in the message that is showing – at once: it stays for six seconds. */
+        fun undoFromTheMessage() {
+            waitFor("Undo offered in the message", 10_000) {
+                try {
+                    onView(allOf(withId(com.google.android.material.R.id.snackbar_action), withText(R.string.action_undo_short), isDisplayed()))
+                        .withFailureHandler(quietly).perform(click())
+                    true
+                } catch (_: Throwable) {
+                    false
+                }
+            }
+        }
+
+        // Page 2 ends half way down. The paragraph above the last gets longer: the last moves down.
+        onActivity { pagesView(it).scrollToPage(1) }
+        waitFor("page 2 is the page on the screen") { onActivity { pagesView(it).currentPage() } == 1 }
+        SystemClock.sleep(1500)
+        val hotel = paragraphAt(1, "Hotel:")
+        edit(1, "Golf:") { it + more }
+        assertMessageWhole(context.getString(R.string.msg_paragraph_moved_down))
+        // The message offers Undo: everything is back where it was, in the file as well.
+        undoFromTheMessage()
+        waitFor("undone", 240_000) { !state().working && file.length() == original.size.toLong() }
+        assertTrue("the file is exactly the file that was opened", file.readBytes().contentEquals(original))
+        waitForText(context.getString(R.string.msg_undone_paragraph))
+
+        // The same edit again, to look at it at leisure.
+        edit(1, "Golf:") { it + more }
+        val moved = paragraphAt(1, "Hotel:")
+        val by = moved.quads[0].top - hotel.quads[0].top
+        assertTrue("moved down by whole lines: $by", by > 13.5f && kotlin.math.abs(by - 14f * Math.round(by / 14f)) < 0.5f)
+        assertEquals(4, state().pageCount)
+        // The screen shows the page as it is now: the last line of the moved paragraph is drawn
+        // where it is, below where the page used to end.
+        SystemClock.sleep(2500)
+        val ink = darkestAlong(1, lastLineOf(1, "Hotel:"))
+        assertTrue("the moved line is drawn in its new place, darkest was ${Integer.toHexString(ink)}", (ink and 0xFF) < 0x90)
+        screenshot("20-moved-down")
+        onView(withId(R.id.toolUndo)).perform(click())
+        waitFor("undone again", 240_000) { !state().working && file.length() == original.size.toLong() }
+        assertTrue(file.readBytes().contentEquals(original))
+
+        // Page 4 is full. Its first paragraph gets longer: what no longer fits goes on to a page
+        // that is added, and the reader stays on page 4.
+        onActivity { pagesView(it).scrollToPage(3) }
+        waitFor("page 4 is the page on the screen") { onActivity { pagesView(it).currentPage() } == 3 }
+        SystemClock.sleep(1500)
+        val last = readFile { it.pageTextContent(3) }.lines().single { it.startsWith("Kilo") }.substringAfterLast(' ')
+        edit(3, "Juliet:") { it + more }
+        waitFor("a page was added", 240_000) { val st = state(); !st.working && st.pageCount == 5 }
+        assertMessageWhole(context.resources.getQuantityString(R.plurals.msg_paragraph_pages_added, 1, 1, "5"))
+        undoFromTheMessage()
+        waitFor("the page is gone", 240_000) { val st = state(); !st.working && st.pageCount == 4 }
+        assertTrue(file.readBytes().contentEquals(original))
+        assertEquals("the reader is still on page 4", 3, onActivity { pagesView(it).currentPage() })
+
+        edit(3, "Juliet:") { it + more }
+        waitFor("a page was added again", 240_000) { val st = state(); !st.working && st.pageCount == 5 }
+        assertEquals("the reader is still on page 4", 3, onActivity { pagesView(it).currentPage() })
+        subtitleShows("Page 4 of 5")
+        readFile { s ->
+            assertEquals(5, s.pageCount)
+            assertTrue(s.findText(4, last, ignoreCase = false).isNotEmpty())
+        }
+        SystemClock.sleep(2500)
+        screenshot("20-page-added")
+        onActivity { pagesView(it).scrollToPage(4) }
+        waitFor("page 5 is the page on the screen") { onActivity { pagesView(it).currentPage() } == 4 }
+        SystemClock.sleep(2500)
+        val onNew = darkestAlong(4, locate(4, last))
+        assertTrue("what went on to the new page is drawn there, darkest was ${Integer.toHexString(onNew)}", (onNew and 0xFF) < 0x90)
+        screenshot("20-new-page")
+
+        // Undo with the button: the page is gone again and the file is what it was.
+        onView(withId(R.id.toolUndo)).perform(click())
+        waitFor("page gone", 240_000) { val st = state(); !st.working && st.pageCount == 4 }
+        assertTrue("the file is exactly the file that was opened", file.readBytes().contentEquals(original))
+        subtitleShows("Page 4 of 4")
+
+        // Where nothing can move, the message says why, in full: the running head at the top
+        // of page 1 is not part of the text that runs down the page.
+        onActivity { pagesView(it).scrollToPage(0) }
+        waitFor("page 1 is the page on the screen") { onActivity { pagesView(it).currentPage() } == 0 }
+        SystemClock.sleep(1500)
+        edit(0, "Riverside") { it + " - with the accounts of the year, the minutes of the meetings and the list of members" }
+        val why = context.getString(R.string.flow_reason_not_body)
+        val smaller = context.getString(R.string.msg_paragraph_saved_smaller_kept, why)
+        val over = context.getString(R.string.msg_paragraph_saved_overflow_kept, why)
+        waitFor("the reason is given", 10_000) {
+            onActivity { a -> a.findViewById<android.widget.TextView>(com.google.android.material.R.id.snackbar_text)?.text?.toString() } in listOf(smaller, over)
+        }
+        val shown = onActivity { a -> a.findViewById<android.widget.TextView>(com.google.android.material.R.id.snackbar_text)!!.text.toString() }
+        assertMessageWhole(shown)
+        screenshot("20-why-nothing-moved")
+        assertEquals(4, state().pageCount)
     }
 
     @Test

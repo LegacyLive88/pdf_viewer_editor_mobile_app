@@ -1,6 +1,7 @@
 package io.github.legacylive88.simplepdfs.render
 
 import io.github.legacylive88.simplepdfs.pdfcore.PageChange
+import io.github.legacylive88.simplepdfs.pdfcore.PageMove
 import io.github.legacylive88.simplepdfs.pdfcore.StampImage
 import kotlin.math.abs
 import kotlin.math.ceil
@@ -79,6 +80,78 @@ object RenderComparison {
             ceil(q.right * k + margin).toInt(),
             ceil(q.bottom * k + margin).toInt(),
         )
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // What was moved
+    // ---------------------------------------------------------------------------------------------
+
+    /**
+     * Where to look at what was moved to a new place ([PageMove.area]), as pixel rectangles
+     * (left, top, right, bottom; right and bottom exclusive): each area a pixel inside its
+     * edges. Right at the edge, the soft border of something next to it that did not move
+     * may reach in; inside, everything is what was moved.
+     *
+     * @param scale pixels per point of the pictures
+     * @param unitScale as for [mask]
+     */
+    fun movedRects(moves: List<PageMove>, scale: Float, unitScale: Float): List<IntArray> {
+        val k = scale * unitScale
+        val out = ArrayList<IntArray>(moves.size)
+        for (m in moves) {
+            val q = m.area
+            val r = intArrayOf(
+                ceil(q.left * k).toInt() + 1,
+                ceil(q.top * k).toInt() + 1,
+                floor(q.right * k).toInt() - 1,
+                floor(q.bottom * k).toInt() - 1,
+            )
+            if (r[2] > r[0] && r[3] > r[1]) out.add(r)
+        }
+        return out
+    }
+
+    /**
+     * Where the page that something was moved from has to be drawn so that it comes to lie
+     * where it was moved to: the offset, in pixels, to give the renderer (page pixel x, y
+     * lands on the top left of the picture). Drawn that way – a fraction of a pixel as much
+     * as whole ones – the renderer puts every line and letter that moved on the same pixels,
+     * with the same soft edges, as it does on the page that was written.
+     */
+    fun offsetFor(move: PageMove, scale: Float, unitScale: Float): FloatArray {
+        val k = scale * unitScale
+        return floatArrayOf(-move.dx * k, -move.dy * k)
+    }
+
+    /**
+     * Number of pixels that visibly differ inside [rects] (pixels that are in several of them
+     * are counted once): what was moved, drawn at its new place in [after] and, in [before],
+     * on the page it came from, drawn shifted by the distance (see [offsetFor]).
+     */
+    fun differingPixelsInside(before: IntArray, after: IntArray, width: Int, height: Int, rects: List<IntArray>): Int {
+        require(before.size == width * height && after.size == before.size) { "pictures must have the same size" }
+        val seen = BooleanArray(width * height)
+        var count = 0
+        for (m in rects) {
+            val l = m[0].coerceIn(0, width)
+            val t = m[1].coerceIn(0, height)
+            val r = m[2].coerceIn(0, width)
+            val b = m[3].coerceIn(0, height)
+            for (y in t until b) {
+                for (i in y * width + l until y * width + r) {
+                    if (seen[i]) continue
+                    seen[i] = true
+                    val a = before[i]
+                    val c = after[i]
+                    if (a == c) continue
+                    if (abs(((a shr 16) and 0xFF) - ((c shr 16) and 0xFF)) > COLOUR_TOLERANCE ||
+                        abs(((a shr 8) and 0xFF) - ((c shr 8) and 0xFF)) > COLOUR_TOLERANCE ||
+                        abs((a and 0xFF) - (c and 0xFF)) > COLOUR_TOLERANCE
+                    ) count++
+                }
+            }
+        }
+        return count
     }
 
     // ---------------------------------------------------------------------------------------------

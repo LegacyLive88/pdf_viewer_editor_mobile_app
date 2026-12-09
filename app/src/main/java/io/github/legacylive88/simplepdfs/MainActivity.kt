@@ -374,7 +374,12 @@ class MainActivity : AppCompatActivity(), PdfPagesView.Listener {
         } else if (ready && old != null) {
             when {
                 // pages were added or removed: everything is laid out afresh
-                old.structureVersion != s.structureVersion -> b.pages.onDocumentChanged(s.showPage)
+                old.structureVersion != s.structureVersion -> if (s.keepPlace) {
+                    b.pages.onDocumentChanged(showPage = -1, keepPictures = s.keepPictures)
+                    reveal(s.showPage)
+                } else {
+                    b.pages.onDocumentChanged(s.showPage)
+                }
                 old.layoutVersion != s.layoutVersion -> b.pages.onPageSizesChanged()
             }
             if (old.markupVersion != s.markupVersion) b.pages.onMarkupsChanged()

@@ -737,6 +737,58 @@ class PdfPagesViewTest {
         assertEquals(6, view.currentPage())
     }
 
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE) // really draws, so that a picture can be told from empty paper
+    fun whenAPageIsPutInBehindThePageBeingEditedTheReaderStaysAndThePicturesBeforeItStayUpUntilTheNewOnesArrive() {
+        // the reader is part way down page 2: its lower half and the upper part of page 3 are in view
+        view.scrollToPage(1)
+        dragBy(-150f)
+        draw()
+        // the pictures arrive in a colour that tells them from empty paper
+        for ((bitmap, _) in source.pending) bitmap.eraseColor(0xFFFF0000.toInt())
+        source.deliver()
+        draw()
+        val onTwo = view.screenToPage(180f, 200f)!!
+        val onThree = view.screenToPage(180f, 450f)!!
+        assertEquals(1, onTwo[0].toInt())
+        assertEquals(2, onThree[0].toInt())
+        fun red(b: Bitmap, y: Float) = b.getPixel(180, y.toInt()) == 0xFFFF0000.toInt()
+        assertTrue(red(picture(), 200f) && red(picture(), 450f))
+        val top = view.pageToScreen(1, 0f, 0f)[1]
+        val zoom = view.zoom
+
+        // An edit of page 2 put a new page in behind it, as page 3. Pages 1 and 2 are where
+        // they were; from page 3 on, every page is another one now.
+        source.sizes.add(2, floatArrayOf(612f, 792f))
+        source.requests.clear()
+        view.onDocumentChanged(showPage = -1, keepPictures = 2)
+
+        assertEquals("the reader has not moved", top, view.pageToScreen(1, 0f, 0f)[1], 0.01f)
+        assertEquals(zoom, view.zoom, 0.0001f)
+        assertEquals(1, view.firstVisiblePage())
+        var shown = picture()
+        assertTrue("page 2 shows its old picture while the new one is drawn", red(shown, 200f))
+        assertTrue("the new page 3 is empty paper until its picture arrives", white(shown, 180f, 450f))
+        assertTrue("both are drawn afresh: ${source.requests}", source.requests.any { it.startsWith("page=1 ") } && source.requests.any { it.startsWith("page=2 ") })
+        source.deliver()
+        shown = picture()
+        assertTrue("the new pictures replace the old", white(shown, 180f, 200f) && white(shown, 180f, 450f))
+        view.scrollToPage(5)
+        assertEquals("the sixth page can be reached", 5, view.currentPage())
+
+        // Without pages to keep, every picture goes at once, as when a page is deleted.
+        view.scrollToPage(1)
+        dragBy(-150f)
+        view.invalidateAllPages()
+        draw()
+        for ((bitmap, _) in source.pending) bitmap.eraseColor(0xFFFF0000.toInt())
+        source.deliver()
+        assertTrue(red(picture(), 200f))
+        view.onDocumentChanged(showPage = -1)
+        assertEquals(top, view.pageToScreen(1, 0f, 0f)[1], 0.01f)
+        assertTrue(white(picture(), 180f, 200f))
+    }
+
     /** Drags a finger vertically by [dy] pixels (negative: the pages move up), slowly, so nothing flings. */
     private fun dragBy(dy: Float) {
         clock += 1000

@@ -47,6 +47,29 @@
     <string name="msg_paragraph_saved">Paragraph saved</string>
     <string name="msg_paragraph_saved_smaller">Saved. The text was made smaller to fit the space.</string>
     <string name="msg_paragraph_saved_overflow">Saved, but the text is longer than the space available and may overlap what follows.</string>
+    <!-- After a paragraph was saved and what follows it on the page was moved to suit its new length -->
+    <string name="msg_paragraph_moved_down">Saved. What follows was moved down to make room.</string>
+    <string name="msg_paragraph_moved_up">Saved. What follows was moved up to close the gap.</string>
+    <!-- %1$s is the number of the last page that what follows reaches now -->
+    <string name="msg_paragraph_moved_on">Saved. What follows was moved down to make room, on to page %1$s.</string>
+    <!-- %1$s is a page number -->
+    <string name="msg_paragraph_continues">Saved. The paragraph now goes on at the top of page %1$s, and what followed it was moved along.</string>
+    <!-- %1$d is how many pages were added, %2$s the number of the first of them -->
+    <plurals name="msg_paragraph_pages_added">
+        <item quantity="one">Saved. What no longer fitted went on to a new page, page %2$s.</item>
+        <item quantity="other">Saved. What no longer fitted went on to %1$d new pages, from page %2$s.</item>
+    </plurals>
+    <!-- %1$s is one of the flow_reason_ texts below -->
+    <string name="msg_paragraph_saved_smaller_kept">Saved. The text was made smaller to fit, because what follows could not be moved: %1$s</string>
+    <string name="msg_paragraph_saved_overflow_kept">Saved, but the text is longer than the space available and may overlap what follows, which could not be moved: %1$s</string>
+    <string name="flow_reason_not_body">this text is not part of what runs down the page (a heading or foot of the page, a page number, or text at an angle).</string>
+    <string name="flow_reason_entangled">other things overlap the end of the paragraph.</string>
+    <string name="flow_reason_column_full">the paragraph is in a column, or beside something, with no room left below it.</string>
+    <string name="flow_reason_frame_full">the paragraph is in a box or table that cannot grow.</string>
+    <string name="flow_reason_page_full">the page is full, and what no longer fits would not show on a page of its own.</string>
+    <string name="flow_reason_page_layout">this page is put together in a way that does not let parts of it be moved safely.</string>
+    <string name="flow_reason_too_far">it would take more new pages than one edit may add.</string>
+    <string name="flow_reason_failed">moving it was tried, but the result did not pass the checks, so it was taken back.</string>
     <string name="msg_unsupported_chars">These characters cannot be written with the built-in fonts: %1$s</string>
     <string name="reason_invisible">This is the text layer of a scan and cannot be edited</string>
     <string name="reason_unreadable">This PDF does not say which characters these are, so the paragraph cannot be edited</string>

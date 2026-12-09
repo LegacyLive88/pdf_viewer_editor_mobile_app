@@ -82,7 +82,20 @@ class PdfSession private constructor(
     private var generation = 0
 
     /** One step of the edit history: how long the file was after it, and what the step was. */
-    private class State(val length: Long, val kind: EditKind?, val pageIndex: Int)
+    /**
+     * @property lastPage the last page the edit changed, as the document was after it
+     * @property addedAt where the pages the edit added begin; -1 when it added none in this way
+     *   (a paragraph edit; adding a PDF says so by its kind)
+     * @property added how many pages it added in this way
+     */
+    private class State(
+        val length: Long,
+        val kind: EditKind?,
+        val pageIndex: Int,
+        val lastPage: Int = pageIndex,
+        val addedAt: Int = -1,
+        val added: Int = 0,
+    )
 
     /** The document as opened, followed by one entry per edit that has not been undone. */
     private val states = ArrayList<State>().apply { add(State(baseFile.length(), null, 0)) }
@@ -547,6 +560,7 @@ class PdfSession private constructor(
                                 linesOnNextPage = prepared.lines.size - prepared.kept, pagesAdded = addedCount,
                             ),
                             SaveCheck(pagesAfter, changes = mover.changes(prepared, ::pageSize), unchanged = unchanged),
+                            lastPage = last, addedAt = added, added = addedCount,
                         )
                     }
                 } catch (e: PdfEditException) {
@@ -1020,7 +1034,19 @@ class PdfSession private constructor(
     }
 
     /** The value an edit returns to its caller, plus what the written file must satisfy. */
-    private class Change<T>(val value: T, val check: SaveCheck)
+    /**
+     * What an edit did, ready to be saved.
+     *
+     * @property lastPage the last page it changed, where that is not the page it was made on
+     * @property addedAt where the pages begin that a paragraph edit added (-1: none), and [added] how many
+     */
+    private class Change<T>(
+        val value: T,
+        val check: SaveCheck,
+        val lastPage: Int = -1,
+        val addedAt: Int = -1,
+        val added: Int = 0,
+    )
 
     /** An edit that changed one page and left the number of pages alone. */
     private fun <T> onPage(value: T, change: PageChange) = Change(value, SaveCheck(pageCount, changes = listOf(change)))
@@ -1029,7 +1055,7 @@ class PdfSession private constructor(
     private inline fun <T> transact(kind: EditKind, pageIndex: Int, change: () -> Change<T>): T {
         try {
             val result = change()
-            save(result.check, kind, pageIndex)
+            save(result.check, kind, pageIndex, result)
             return result.value
         } catch (e: PdfEditException) {
             rollback()
@@ -1049,7 +1075,7 @@ class PdfSession private constructor(
      * Writes the document as it was plus one update holding what has changed since, has the
      * result checked, and continues from the written file.
      */
-    private fun save(check: SaveCheck, kind: EditKind, pageIndex: Int) {
+    private fun save(check: SaveCheck, kind: EditKind, pageIndex: Int, change: Change<*>? = null) {
         val tmp = File(workDir, "edited.tmp")
         tmp.delete()
         val history = history() or IncrementWriter.EDITED or when (kind) {
@@ -1108,7 +1134,8 @@ class PdfSession private constructor(
             throw PdfEditException(PdfEditException.Reason.FAILED, "The saved file could not be put in place")
         }
         continueFrom(reloaded, next)
-        states.add(State(next.length(), kind, pageIndex))
+        val lastPage = if (change != null && change.lastPage >= pageIndex) change.lastPage else pageIndex
+        states.add(State(next.length(), kind, pageIndex, lastPage, change?.addedAt ?: -1, change?.added ?: 0))
     }
 
     /** Makes [file], already loaded as [loaded], the state the session works on. */
@@ -1214,7 +1241,12 @@ class PdfSession private constructor(
             // a deleted page is back in its place
             else -> undone.pageIndex.coerceIn(0, pageCount - 1)
         }
-        return UndoneEdit(undone.kind!!, page)
+        if (undone.kind != EditKind.PARAGRAPH_EDITED) return UndoneEdit(undone.kind!!, page)
+        // A paragraph edit may have changed the pages behind its own, and added pages: those
+        // are gone again, and the pages before them are as they were.
+        val removed = if (undone.addedAt >= 0) undone.added else 0
+        val last = (if (removed > 0) undone.addedAt - 1 else undone.lastPage).coerceIn(page, pageCount - 1)
+        return UndoneEdit(undone.kind, page, last, removed, if (removed > 0) undone.addedAt else -1)
     }
 
     private fun copyPrefix(from: File, to: File, length: Long) {

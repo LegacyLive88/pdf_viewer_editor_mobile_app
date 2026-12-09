@@ -26,6 +26,98 @@ import kotlin.math.abs
 @RunWith(RobolectricTestRunner::class)
 class FlowOverflowTest : FlowTestBase() {
 
+    /**
+     * Whoever checks a saved file (the app, with the device's renderer) is told for each page
+     * that changed which page it was before, or that it is new, and what was moved on to it
+     * from where. Here that is held against what was done: the words in each moved area are
+     * the words that stood there on the page it names, as far away as it says.
+     */
+    @Test
+    fun whoeverChecksTheSaveIsToldWhatMovedWhereAndWhichPagesAreNew() {
+        var told: SaveCheck? = null
+        val s = open(fixture("flow.pdf"), SaveVerifier { candidate, previous, check ->
+            told = check
+            reloadVerifier.verify(candidate, previous, check)
+        })
+        fun centreIn(q: Quad, area: Quad, dx: Float, dy: Float) =
+            area.contains((q.left + q.right) / 2f + dx, (q.top + q.bottom) / 2f + dy)
+        /** Checks the moves of [change] and returns, for each page they came from, the words they hold. */
+        fun movesOf(change: PageChange, before: List<Record>, after: Record): Map<Int, List<String>> {
+            val out = LinkedHashMap<Int, ArrayList<String>>()
+            for (m in change.moves) {
+                val now = after.words.filter { centreIn(it.second, m.area, 0f, 0f) }.map { it.first }
+                // (what stood at a place stands there plus the distance now)
+                val was = before[m.fromPage].words.filter { centreIn(it.second, m.area, m.dx, m.dy) }.map { it.first }
+                assertEquals("page ${change.pageIndex + 1}, from page ${m.fromPage + 1} by ${m.dx}, ${m.dy}", was, now)
+                out.getOrPut(m.fromPage) { ArrayList() }.addAll(now)
+            }
+            return out
+        }
+
+        // onto the page that carries on
+        val bravo = paragraphWith(s, 0, "Bravo:")
+        var before = (0 until 4).map { record(s, it) }
+        val leaving = wordsBetween(before[0], 748f, 780f).map { it.first }
+        var result = s.replaceParagraph(bravo, bravo.text + more)
+        assertEquals(TextFlow.MOVED, result.flow)
+        assertEquals(1, result.lastPageChanged)
+        var check = told!!
+        assertEquals(4, check.expectedPageCount)
+        assertEquals(listOf(0, 1), check.changes.map { it.pageIndex })
+        assertEquals(listOf(0, 1), check.changes.map { it.previousIndex })
+        assertFalse(check.changes.any { it.isNew })
+        var after = (0 until 4).map { record(s, it) }
+        // on its own page, what stayed on it went down by the distance
+        assertEquals(setOf(Triple(0, 0f, 28f)), check.changes[0].moves.map { Triple(it.fromPage, it.dx, Math.round(it.dy * 100) / 100f) }.toSet())
+        val own = movesOf(check.changes[0], before, after[0])
+        assertEquals(wordsBetween(before[0], bravo.bottom, 780f).size - leaving.size, own.getValue(0).size)
+        // on the next page: what came from the first, and what the page had, two lines lower
+        val next = movesOf(check.changes[1], before, after[1])
+        assertEquals(leaving, next.getValue(0))
+        assertTrue(next.getValue(1).isNotEmpty())
+        assertTrue(check.changes[1].moves.filter { it.fromPage == 1 }.all { it.dx == 0f && abs(it.dy - 28f) < 0.01f })
+        assertTrue(check.changes[1].moves.filter { it.fromPage == 0 }.all { it.dx == 0f && abs(it.dy - (64.1f - 750.1f)) < 0.01f })
+        // each moved area is within what may look different
+        for (c in check.changes) for (m in c.moves) assertTrue(c.area.any { it == m.area })
+
+        // Undo says which pages it changed back
+        var undone = s.undo()!!
+        assertEquals(EditKind.PARAGRAPH_EDITED, undone.kind)
+        assertEquals(0, undone.pageIndex)
+        assertEquals(1, undone.lastPageIndex)
+        assertEquals(0, undone.pagesRemoved)
+        assertEquals(-1, undone.pagesRemovedAt)
+
+        // onto a page that is added
+        val juliet = paragraphWith(s, 3, "Juliet:")
+        before = (0 until 4).map { record(s, it) }
+        val gone = wordsBetween(before[3], 748f, 780f).map { it.first }
+        result = s.replaceParagraph(juliet, juliet.text + more)
+        assertEquals(4, result.pageAdded)
+        check = told!!
+        assertEquals(5, check.expectedPageCount)
+        assertEquals(listOf(3, 4), check.changes.map { it.pageIndex })
+        assertEquals(listOf(3, PageChange.NEW_PAGE), check.changes.map { it.previousIndex })
+        assertTrue(check.changes[1].isNew)
+        after = (0 until 5).map { record(s, it) }
+        assertEquals(setOf(3), movesOf(check.changes[0], before, after[3]).keys)
+        assertEquals(mapOf(3 to gone), movesOf(check.changes[1], before, after[4]))
+        undone = s.undo()!!
+        assertEquals(3, undone.pageIndex)
+        assertEquals(3, undone.lastPageIndex)
+        assertEquals(1, undone.pagesRemoved)
+        assertEquals(4, undone.pagesRemovedAt)
+        assertEquals(4, s.pageCount)
+
+        // an edit in place moves nothing, and says so
+        val alpha = paragraphWith(s, 0, "Alpha:")
+        assertTrue(s.replaceParagraph(alpha, alpha.text + more, reflow = false).changed)
+        assertEquals(emptyList<PageMove>(), told!!.changes.single().moves)
+        undone = s.undo()!!
+        assertEquals(0, undone.lastPageIndex)
+        assertEquals(0, undone.pagesRemoved)
+    }
+
     @Test
     fun whatNoLongerFitsOnAFullPageGoesOnAtTheHeadOfTheNext() {
         val original = fixture("flow.pdf")

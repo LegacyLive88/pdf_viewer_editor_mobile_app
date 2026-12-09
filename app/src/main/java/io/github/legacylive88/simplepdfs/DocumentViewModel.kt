@@ -16,10 +16,12 @@ import io.github.legacylive88.simplepdfs.doc.RecentDocuments
 import io.github.legacylive88.simplepdfs.pdfcore.AnnotationKind
 import io.github.legacylive88.simplepdfs.pdfcore.BoxCleared
 import io.github.legacylive88.simplepdfs.pdfcore.EditKind
+import io.github.legacylive88.simplepdfs.pdfcore.FlowObstacle
 import io.github.legacylive88.simplepdfs.pdfcore.FormBox
 import io.github.legacylive88.simplepdfs.pdfcore.MarkupInfo
 import io.github.legacylive88.simplepdfs.pdfcore.NotEditableReason
 import io.github.legacylive88.simplepdfs.pdfcore.PageSize
+import io.github.legacylive88.simplepdfs.pdfcore.ParagraphEditResult
 import io.github.legacylive88.simplepdfs.pdfcore.ParagraphInfo
 import io.github.legacylive88.simplepdfs.pdfcore.PdfEditException
 import io.github.legacylive88.simplepdfs.pdfcore.PdfPoint
@@ -27,6 +29,7 @@ import io.github.legacylive88.simplepdfs.pdfcore.PdfSession
 import io.github.legacylive88.simplepdfs.pdfcore.Quad
 import io.github.legacylive88.simplepdfs.pdfcore.SaveVerifier
 import io.github.legacylive88.simplepdfs.pdfcore.StampImage
+import io.github.legacylive88.simplepdfs.pdfcore.TextFlow
 import io.github.legacylive88.simplepdfs.pdfcore.TextSelection
 import io.github.legacylive88.simplepdfs.render.BoxFinder
 import io.github.legacylive88.simplepdfs.render.PageFit
@@ -100,9 +103,16 @@ data class UiState(
     val markupVersion: Int = 0,
     /** There is an edit that Undo can take back. */
     val canUndo: Boolean = false,
-    /** Bumped when pages were added or removed; [showPage] is the page to bring into view then. */
+    /**
+     * Bumped when pages were added or removed; [showPage] is the page to bring into view then:
+     * to the top of the screen, or, with [keepPlace], only if it is not in view.
+     */
     val structureVersion: Int = 0,
     val showPage: Int = 0,
+    /** The reader stays where they are: pages were added or removed behind what they look at. */
+    val keepPlace: Boolean = false,
+    /** How many pages at the front are where they were: their old pictures may stay up until the new ones are drawn. */
+    val keepPictures: Int = 0,
     /** Sign is switched on: a tap on a page puts the signature there. */
     val signMode: Boolean = false,
     /** Which of [DocumentViewModel.SIGNATURE_SIZES] a signature is placed in. */
@@ -884,18 +894,69 @@ class DocumentViewModel(
             if (missing.isNotEmpty()) {
                 throw PdfEditException(PdfEditException.Reason.UNSUPPORTED_CHARACTERS, missing)
             }
-            // The engine can move what is below the paragraph when it gets longer or shorter.
-            // That is switched on here together with the screens and device tests for it;
-            // until then a paragraph is changed in the room it has, as before.
-            val result = session.replaceParagraph(paragraph, text, reflow = false)
-            when {
-                !result.changed -> {}
-                result.overflowed -> message(R.string.msg_paragraph_saved_overflow, long = true)
-                result.fontScale < 0.999f -> message(R.string.msg_paragraph_saved_smaller, long = true)
-                else -> message(R.string.msg_paragraph_saved)
-            }
-            if (result.changed) Refresh.Content(paragraph.pageIndex) else null
+            // What is below the paragraph moves down or up with it, on to the next page and to
+            // new pages if need be. That goes by page number, so it is only done while the
+            // engine and the screen agree on the pages (see requireSamePages); otherwise the
+            // paragraph is changed in the room it has.
+            val result = session.replaceParagraph(paragraph, text, reflow = session.pageCount == doc?.sizes?.size)
+            if (!result.changed) return@edit null
+            tellHowItWent(paragraph.pageIndex, result)
+            refreshAfter(paragraph.pageIndex, result)
         }
+    }
+
+    /** The message after a paragraph was saved: what moved, or why nothing could. */
+    private fun tellHowItWent(page: Int, result: ParagraphEditResult) {
+        val last = maxOf(page, result.lastPageChanged)
+        when {
+            result.flow == TextFlow.MOVED && result.pagesAdded > 0 -> send(
+                UiEvent.Counted(R.plurals.msg_paragraph_pages_added, result.pagesAdded, (result.pageAdded + 1).toString(), undoable = true),
+            )
+            result.flow == TextFlow.MOVED && result.linesOnNextPage > 0 ->
+                message(R.string.msg_paragraph_continues, (page + 2).toString(), undoable = true)
+            result.flow == TextFlow.MOVED && last > page ->
+                message(R.string.msg_paragraph_moved_on, (last + 1).toString(), undoable = true)
+            result.flow == TextFlow.MOVED && result.movedBy > 0f -> message(R.string.msg_paragraph_moved_down, undoable = true)
+            result.flow == TextFlow.MOVED && result.movedBy < 0f -> message(R.string.msg_paragraph_moved_up, undoable = true)
+            result.flow == TextFlow.MOVED -> message(R.string.msg_paragraph_saved, undoable = true)
+            else -> {
+                // Changed in the room it had. Where that made a difference, say why nothing moved.
+                val why = whyNothingMoved(result.flowObstacle)
+                when {
+                    result.overflowed && why != 0 -> message(R.string.msg_paragraph_saved_overflow_kept, getApplication<Application>().getString(why), long = true)
+                    result.overflowed -> message(R.string.msg_paragraph_saved_overflow, long = true)
+                    result.fontScale < 0.999f && why != 0 -> message(R.string.msg_paragraph_saved_smaller_kept, getApplication<Application>().getString(why), long = true)
+                    result.fontScale < 0.999f -> message(R.string.msg_paragraph_saved_smaller, long = true)
+                    else -> message(R.string.msg_paragraph_saved)
+                }
+            }
+        }
+    }
+
+    /** Why what is below a paragraph stayed where it was, in words; 0 when there is nothing to tell. */
+    @StringRes
+    private fun whyNothingMoved(obstacle: FlowObstacle?): Int = when (obstacle) {
+        null, FlowObstacle.SWITCHED_OFF -> 0
+        FlowObstacle.NOT_BODY_TEXT -> R.string.flow_reason_not_body
+        FlowObstacle.ENTANGLED -> R.string.flow_reason_entangled
+        FlowObstacle.COLUMN_FULL -> R.string.flow_reason_column_full
+        FlowObstacle.FRAME_FULL -> R.string.flow_reason_frame_full
+        FlowObstacle.PAGE_FULL -> R.string.flow_reason_page_full
+        FlowObstacle.PAGE_LAYOUT -> R.string.flow_reason_page_layout
+        FlowObstacle.TOO_FAR -> R.string.flow_reason_too_far
+        FlowObstacle.FAILED -> R.string.flow_reason_failed
+    }
+
+    /**
+     * What the screen has to redraw after a paragraph was saved: its page and those that what
+     * was below it went on to; where pages were put in, the pages from there on are laid out
+     * afresh, and the reader stays where they are.
+     */
+    private fun refreshAfter(page: Int, result: ParagraphEditResult): Refresh = when {
+        // (pages are only ever put in behind the paragraph's own; were it otherwise, the page
+        // the reader looks at would no longer be where it was)
+        result.pagesAdded > 0 -> Refresh.Structure(at = result.pageAdded.coerceAtLeast(0), showPage = page, keepPlace = result.pageAdded > page)
+        else -> Refresh.Content(page, lastPage = maxOf(page, result.lastPageChanged))
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -1572,7 +1633,13 @@ class DocumentViewModel(
                 }
                 EditKind.PARAGRAPH_EDITED -> {
                     message(R.string.msg_undone_paragraph)
-                    Refresh.Content(page, reveal = true)
+                    // What had moved on to the next pages is back, and pages that were added
+                    // for it are gone again.
+                    if (undone.pagesRemoved > 0) {
+                        Refresh.Structure(at = undone.pagesRemovedAt.coerceAtLeast(0), showPage = page, keepPlace = undone.pagesRemovedAt > page)
+                    } else {
+                        Refresh.Content(page, reveal = true, lastPage = maxOf(page, undone.lastPageIndex))
+                    }
                 }
                 EditKind.IMAGE_PLACED -> {
                     message(R.string.msg_undone_signature)
@@ -1751,8 +1818,10 @@ class DocumentViewModel(
          * What is drawn on a page changed.
          *
          * @property allPages other pages may show the change as well (the state of a form field)
+         * @property lastPage the pages up to this one changed as well (what was below an edited
+         *   paragraph went on to them)
          */
-        class Content(val page: Int, val reveal: Boolean = false, val allPages: Boolean = false) : Refresh
+        class Content(val page: Int, val reveal: Boolean = false, val allPages: Boolean = false, val lastPage: Int = page) : Refresh
 
         /**
          * Pages were added or removed.
@@ -1760,8 +1829,11 @@ class DocumentViewModel(
          * @property at number of the first page that was added or removed
          * @property showPage the page to bring into view
          * @property newContent the pages came from elsewhere and may hold things that are not displayed
+         * @property keepPlace the reader stays where they are, and [showPage] is only brought
+         *   into view if it is not; the pages before [at] keep their pictures until the new ones
+         *   are drawn (an edited paragraph whose end, or what followed it, went on to new pages)
          */
-        class Structure(val at: Int, val showPage: Int, val newContent: Boolean = false) : Refresh
+        class Structure(val at: Int, val showPage: Int, val newContent: Boolean = false, val keepPlace: Boolean = false) : Refresh
     }
 
     /**
@@ -1804,14 +1876,27 @@ class DocumentViewModel(
                         val refresh = Scope(d).block(session)
                         if (refresh != null) {
                             d.shared = minOf(d.shared, session.currentFile.length())
-                            val page = when (refresh) {
-                                is Refresh.Highlights -> refresh.page
-                                is Refresh.Content -> refresh.page
-                                is Refresh.Structure -> -1
+                            val pages = when (refresh) {
+                                is Refresh.Highlights -> refresh.page..refresh.page
+                                is Refresh.Content -> refresh.page..refresh.lastPage
+                                is Refresh.Structure -> IntRange.EMPTY
                             }
-                            if (page >= 0) {
+                            for (page in pages) {
                                 coordinateScale(d, session, page)
                                 d.markups[page] = session.markups(page)
+                            }
+                            // Tick boxes of the form move along with the text they stand in. (After
+                            // an edit of the form itself, formsChanged has read them all already.)
+                            if (refresh is Refresh.Content && !refresh.allPages) {
+                                for (page in pages) {
+                                    if (d.formBoxes.containsKey(page)) {
+                                        d.formBoxes[page] = try {
+                                            session.formBoxes(page)
+                                        } catch (_: Exception) {
+                                            emptyList()
+                                        }
+                                    }
+                                }
                             }
                         }
                         Pair(refresh, session.canUndo)
@@ -1829,6 +1914,7 @@ class DocumentViewModel(
                                 _state.update { it.copy(markupVersion = it.markupVersion + 1) }
                                 if (refresh.allPages) send(UiEvent.AllPagesChanged)
                                 send(UiEvent.PageChanged(refresh.page, refresh.reveal))
+                                for (page in refresh.page + 1..refresh.lastPage) send(UiEvent.PageChanged(page, reveal = false))
                             }
                         }
                         is Refresh.Structure -> {
@@ -1948,6 +2034,8 @@ class DocumentViewModel(
                 pageCount = count,
                 structureVersion = it.structureVersion + 1,
                 showPage = change.showPage.coerceIn(0, maxOf(0, count - 1)),
+                keepPlace = change.keepPlace,
+                keepPictures = if (change.keepPlace) change.at.coerceIn(0, count) else 0,
                 markupVersion = it.markupVersion + 1,
                 selection = null,
                 selectMode = SelectMode.OFF,

@@ -8,6 +8,7 @@ import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.pdmodel.PDPage
 import com.tom_roush.pdfbox.pdmodel.common.PDRectangle
 import io.github.legacylive88.simplepdfs.pdfcore.PageChange
+import io.github.legacylive88.simplepdfs.pdfcore.PageMove
 import io.github.legacylive88.simplepdfs.pdfcore.PageSize
 import io.github.legacylive88.simplepdfs.pdfcore.PdfEditException
 import io.github.legacylive88.simplepdfs.pdfcore.Quad
@@ -1087,7 +1088,13 @@ internal class ParagraphFlow(
         fun box(l: Float, t: Float, r: Float, b: Float) = Quad(l, t, r, t, r, b, l, b)
         val areas = HashMap<Int, ArrayList<Quad>>()
         val largest = HashMap<Int, Float>()
+        val moves = HashMap<Int, ArrayList<PageMove>>()
         fun at(pageIndex: Int): ArrayList<Quad> = areas.getOrPut(pageIndex) { ArrayList() }
+        /** What stands in [box] on [pageIndex] now stood on [from], ([dx], [dy]) away. Only pages that were there are a source. */
+        fun moved(pageIndex: Int, box: Quad, from: Done, dx: Float, dy: Float) {
+            if (from.pt == null) return
+            moves.getOrPut(pageIndex) { ArrayList() }.add(PageMove(box, from.pageIndex, dx, dy))
+        }
         fun type(pageIndex: Int, size: Float) {
             largest[pageIndex] = max(largest[pageIndex] ?: 0f, size)
         }
@@ -1107,11 +1114,15 @@ internal class ParagraphFlow(
                 val out = d.leftItems[m]
                 if (out != null) {
                     at(d.pageIndex).add(box(m.left, m.top, m.right, m.bottom))
-                    at(out.pageIndex).add(box(m.left + out.dx, m.top + out.dy, m.right + out.dx, m.bottom + out.dy))
+                    val there = box(m.left + out.dx, m.top + out.dy, m.right + out.dx, m.bottom + out.dy)
+                    at(out.pageIndex).add(there)
+                    moved(out.pageIndex, there, d, out.dx, out.dy)
                     type(out.pageIndex, m.size)
                 } else if (d.shift != 0f) {
                     at(d.pageIndex).add(box(m.left, m.top, m.right, m.bottom))
-                    at(d.pageIndex).add(box(m.left, m.top + d.shift, m.right, m.bottom + d.shift))
+                    val there = box(m.left, m.top + d.shift, m.right, m.bottom + d.shift)
+                    at(d.pageIndex).add(there)
+                    moved(d.pageIndex, there, d, 0f, d.shift)
                 }
                 type(d.pageIndex, m.size)
             }
@@ -1126,6 +1137,7 @@ internal class ParagraphFlow(
                     d.pageIndex, sizeOf(d.pageIndex), true, areas[d.pageIndex] ?: emptyList(),
                     PageChange.overhangFor(largest[d.pageIndex] ?: prepared.plan.fontSize),
                     previousIndex = if (d.pt == null) PageChange.NEW_PAGE else d.pageIndex,
+                    moves = moves[d.pageIndex] ?: emptyList(),
                 ),
             )
         }

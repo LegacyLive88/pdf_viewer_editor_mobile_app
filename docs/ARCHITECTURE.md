@@ -88,7 +88,12 @@ that reads or changes the *content* of a PDF is done by an engine module that ha
    again; the user's file is cut back the same way.
 7. **Pages added or removed.** The renderer opens the new file, the list of page sizes is
    rearranged, everything remembered per page number (highlights, the engine's page widths,
-   bitmaps) is dropped, and the page view lays the pages out afresh.
+   bitmaps) is dropped, and the page view lays the pages out afresh. When a paragraph edit
+   added the pages (or Undo takes them away), they are behind what the reader looks at: the
+   view keeps its place, and the pictures of the pages in front of them stay up until they
+   are drawn again (`Refresh.Structure.keepPlace`, `PdfPagesView.onDocumentChanged(showPage,
+   keepPictures)`). An edit that changed several pages without adding any has each of them
+   drawn again (`Refresh.Content.lastPage`).
 8. **Hand on.** "Save copy" and "Share" ask the engine for a file (`PdfSession.exportTo`):
    the working file itself, or a new one written from scratch. The document is not changed by
    it.
@@ -343,7 +348,17 @@ a failure takes the whole step back, added pages included, and the paragraph is 
 changed in place. And the engine reports, for each page of the chain, where things were and
 where they are now (`PageChange.area`; `previousIndex` says which page of the document
 before the edit a page is, or that it is new), for the app's comparison of the pages as
-drawn before and after.
+drawn before and after. It also reports what it moved (`PageChange.moves`: for each part
+of a page that holds moved things, the page they came from and the distance), so that the
+app can check that they look at their new place as they looked at the old: the old page is
+drawn shifted by the distance, in exact pixels – Android's renderer takes a fraction of a
+pixel as well as whole ones, and draws every line and letter on the same pixels with the
+same soft edges – and compared with the new page inside those parts
+(`RenderComparison.offsetFor`, `movedRects`, `differingPixelsInside`). A page that was
+added is compared with blank paper outside what came to it. Undo says which pages it gave
+back their earlier state and which pages it took away (`UndoneEdit.lastPageIndex`,
+`pagesRemoved`, `pagesRemovedAt`), so that the app redraws those pages or lays them out
+afresh.
 
 ## Removing pages (`PageTree`, `PageRemoval`)
 

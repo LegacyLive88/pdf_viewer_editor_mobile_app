@@ -497,14 +497,27 @@ class PdfPagesView @JvmOverloads constructor(
     }
 
     /**
-     * Call when pages were added to or removed from the document. Every picture is thrown
-     * away, because page numbers have shifted; the zoom is kept and [showPage] is brought to
-     * the top of the visible area.
+     * Call when pages were added to or removed from the document. Pictures are thrown away,
+     * because page numbers have shifted, except those of the first [keepPictures] pages, which
+     * the caller knows to be where they were (pages were added or removed after them only):
+     * those stay up until their new pictures arrive. The zoom is kept and [showPage] is
+     * brought to the top of the visible area; a negative [showPage] keeps the reader where
+     * they are.
      */
-    fun onDocumentChanged(showPage: Int) {
+    fun onDocumentChanged(showPage: Int, keepPictures: Int = 0) {
         val src = source ?: return
         cancelAll()
+        // The first [keepPictures] pages are where they were and as large as they were: their
+        // old pictures stay up until the new ones arrive, as after an edit of one page. Every
+        // other picture belongs to a page that is now elsewhere, or gone.
+        val keep = keepPictures.coerceIn(0, min(pageCount, src.pageCount))
+        val kept = HashMap<Int, Tile>()
+        for (i in 0 until keep) base.remove(i)?.let { kept[i] = it }
         recycleAll()
+        for ((i, t) in kept) {
+            base[i] = t
+            baseBytes += t.bitmap.byteCount
+        }
         // A render that is already under way must not be taken for a page of the new
         // arrangement: no page keeps a version number that was in use before.
         val fresh = (pageVersion.maxOrNull() ?: 0) + 1
@@ -515,7 +528,8 @@ class PdfPagesView @JvmOverloads constructor(
         chosenBoxPage = -1
         scroller.forceFinished(true)
         layoutPages()
-        if (pageCount > 0 && pageTop.isNotEmpty()) {
+        // A negative page number keeps the reader where they are.
+        if (showPage >= 0 && pageCount > 0 && pageTop.isNotEmpty()) {
             scrollYf = (pageTop[showPage.coerceIn(0, pageCount - 1)] - gap) * zoom - insetTop
         }
         clampScroll()

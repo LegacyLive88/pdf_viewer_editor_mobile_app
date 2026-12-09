@@ -516,7 +516,8 @@ class DocumentViewModelTest {
         awaitMain("written back") { file.length() > original.size && !vm.state.value.working }
 
         assertEquals("the screen is told which page to draw again", 0, lastEvent<UiEvent.PageChanged>()!!.pageIndex)
-        assertTrue(messages().contains(R.string.msg_paragraph_saved))
+        // the new text is shorter by a line: what follows it came up (feature 13)
+        assertTrue(messages().contains(R.string.msg_paragraph_moved_up))
         // the renderer was pointed at the new file
         assertEquals(2, synchronized(rasterizers.log) { rasterizers.log.count { it.startsWith("open ") } })
         val saved = file.readBytes()
@@ -569,16 +570,36 @@ class DocumentViewModelTest {
     }
 
     @Test
-    fun aLongEditReportsThatTheTextWasShrunkOrOverflows() {
-        open("basic.pdf")
-        val p = locate(0, "follows")
-        vm.onDoubleTap(0, p[0], p[1])
-        awaitMain("editor requested") { lastEvent<UiEvent.EditParagraph>() != null }
+    fun aLongEditGoesOnToANewPageAndWhereNothingMayMoveItReportsThatTheTextOverflows() {
         val huge = (1..60).joinToString(" ") { "Sentence number $it keeps going." }
-        vm.saveParagraph(lastEvent<UiEvent.EditParagraph>()!!.paragraph, huge)
-        awaitMain("result") { lastEvent<UiEvent.ParagraphResult>() != null }
-        assertEquals(0, lastEvent<UiEvent.ParagraphResult>()!!.error)
-        assertTrue(messages().contains(R.string.msg_paragraph_saved_overflow))
+        fun saveHuge() {
+            val p = locate(0, "follows")
+            vm.onDoubleTap(0, p[0], p[1])
+            awaitMain("editor requested") { lastEvent<UiEvent.EditParagraph>() != null }
+            vm.saveParagraph(lastEvent<UiEvent.EditParagraph>()!!.paragraph, huge)
+            awaitMain("result") { lastEvent<UiEvent.ParagraphResult>() != null }
+            assertEquals(0, lastEvent<UiEvent.ParagraphResult>()!!.error)
+            idle()
+        }
+        // What no longer fits goes on to a page that is added for it (feature 13).
+        open("basic.pdf")
+        saveHuge()
+        val added = events.filterIsInstance<UiEvent.Counted>().singleOrNull()
+        assertEquals("${messages()}", R.plurals.msg_paragraph_pages_added, added?.text)
+        assertEquals(2 + added!!.quantity, vm.state.value.pageCount)
+        assertEquals(2 + added.quantity, inspect(file) { it.pageCount })
+
+        // Where the screen and the engine do not count the same pages (a damaged page list),
+        // nothing may move to another page: the paragraph is set smaller in the room it has,
+        // runs over what follows when even that is not enough, and the message says so.
+        rasterizers.pageLimit = 1
+        events.clear()
+        open("basic.pdf")
+        assertEquals(1, vm.state.value.pageCount)
+        saveHuge()
+        assertTrue("${messages()}", messages().contains(R.string.msg_paragraph_saved_overflow))
+        assertEquals(1, vm.state.value.pageCount)
+        assertEquals(2, inspect(file) { it.pageCount })
     }
 
     @Test

@@ -715,7 +715,10 @@ Limits:
   `doubleTapWhileSelectingCountsAsATap`,
   `doubleTapAwayFromTextOrOnAScanExplainsWhyNothingOpens`,
   `charactersTheFontsLackAreReportedToTheEditorAndNothingIsWritten`,
-  `aLongEditReportsThatTheTextWasShrunkOrOverflows`,
+  `aLongEditGoesOnToANewPageAndWhereNothingMayMoveItReportsThatTheTextOverflows` (with
+  moving, the text goes on to a page that is added – feature 13; with a renderer that counts
+  other pages than the engine, the paragraph stays in its room and the message says it runs
+  over),
   `PdfPagesViewTest.aDoubleTapIsReportedOnceAndNotAsTaps`,
   `PdfPagesViewTest.anEditedPageIsRenderedAgainWhileTheOldPictureStaysUp`
 - device: `feature6_doubleTapOpensTheParagraphEditorAndSavingRewritesTheFile`,
@@ -2082,14 +2085,8 @@ Every step can be taken back with **Undo**.
 
 ## 13. A longer or shorter paragraph moves what is below it, and what no longer fits goes on to the next page
 
-> **Where this stands.** The engine does everything described here, and every test named
-> below runs against it. The app does not use the moving yet: it still asks the engine to
-> change a paragraph in the room it has (`reflow = false`, feature 6). It is switched on in
-> the app in the next step, together with the app's own check of saved pages, its messages
-> and the device tests. Two parts are in the app already, because they need no moving: what
-> is marked on a paragraph stays on its words when the paragraph is edited, and a paragraph
-> that gets longer where it stands stops at the rule, picture, frame or field that ends its
-> room (feature 6; the engine's tests cover it, the app's do not ask for it yet).
+> New in version 1.2. Every paragraph that is saved in the editor of feature 6 goes through
+> it; there is nothing to switch on.
 
 **What it does.** When the new text of a paragraph takes up more lines than the old, what is
 below it on the page goes down by the difference; when it takes up fewer, what is below comes
@@ -2222,7 +2219,7 @@ own).
 
   | `flowObstacle` | When |
   |---|---|
-  | `SWITCHED_OFF` | the caller asked for it (`reflow = false`) |
+  | `SWITCHED_OFF` | the caller asked for it (`reflow = false`). The app does so only where the engine and the screen do not count the same pages – a file whose list of pages is damaged –, because what moves to another page is told to the screen by page number |
   | `NOT_BODY_TEXT` | the paragraph is a running head or page number, or does not run straight across the page |
   | `ENTANGLED` | other text lies across the paragraph's last line; something that cannot move begins within that line (a picture or a stamp put over the end of the paragraph); or something that stays is where moved things would go |
   | `COLUMN_FULL` | the text is in columns and this one has no room |
@@ -2243,6 +2240,58 @@ own).
   copy handed on holds nothing of the old text.
 - **A paragraph that keeps its number of lines moves nothing** and is edited as before,
   without the page being taken apart.
+
+**Decisions: in the app**
+- **On for every paragraph that is saved.** The editor has no switch for it: a paragraph that
+  gets longer pushing down what follows is what anyone who has used a word processor
+  expects. Where nothing can move, the paragraph is changed in the room it has, as before.
+- **The message says what happened**, in one sentence, and offers **Undo** whenever something
+  besides the paragraph moved – the reader asked to change a paragraph, not the rest of the
+  page, and may not have expected that:
+
+  | What happened | Message |
+  |---|---|
+  | what follows went down its page | "Saved. What follows was moved down to make room." |
+  | what follows came up | "Saved. What follows was moved up to close the gap." |
+  | it went on to the next page, or through several | "Saved. What follows was moved down to make room, on to page *N*." (the last page it reaches) |
+  | the paragraph itself goes on at the head of the next page | "Saved. The paragraph now goes on at the top of page *N*, and what followed it was moved along." |
+  | pages were added | "Saved. What no longer fitted went on to a new page, page *N*." / "… went on to *K* new pages, from page *N*." |
+  | nothing had to move: as many lines as before, or the paragraph grew into white space | "Paragraph saved" |
+  | nothing could move, and the paragraph was made smaller or runs over | the message of feature 6, followed by why: "Saved. The text was made smaller to fit, because what follows could not be moved: *reason*" |
+
+  The reasons, one for each `flowObstacle` (none for `SWITCHED_OFF`, which is the app's own
+  doing): "this text is not part of what runs down the page (a heading or foot of the page,
+  a page number, or text at an angle).", "other things overlap the end of the paragraph.",
+  "the paragraph is in a column, or beside something, with no room left below it.", "the
+  paragraph is in a box or table that cannot grow.", "the page is full, and what no longer
+  fits would not show on a page of its own.", "this page is put together in a way that does
+  not let parts of it be moved safely.", "it would take more new pages than one edit may
+  add.", "moving it was tried, but the result did not pass the checks, so it was taken
+  back.". A paragraph that fitted where it was gets the plain "Paragraph saved": there is
+  nothing to explain.
+- **The screen redraws every page that changed**, from the paragraph's page to the last that
+  what moved reached, and reads the highlights and boxes of the form on them again (they
+  move with the text).
+- **Where pages were added, the reader stays where they are.** Pages behind the added ones
+  have other numbers now, so the pages are laid out afresh – but the place on the screen is
+  kept, and the pages in front of the added ones keep showing their pictures until the new
+  ones are drawn, as after any edit of one page. Nothing jumps, and nothing goes white for
+  a moment. The page of the paragraph is brought into view if it is not in view. Undo of
+  such an edit takes the added pages away in the same way.
+- **The app's own check of the save** (the same gate every edit passes before it may
+  replace the user's file, feature "Saving") is told what moved where and which pages are
+  new, and checks it with the device's own renderer:
+  - outside the paragraph, what moved and what came in, every changed page looks exactly as
+    it did (as for every edit);
+  - **everything that moved looks at its new place exactly as it looked at its old one**:
+    the page it came from is drawn shifted by the distance – a fraction of a pixel as much
+    as whole ones – so that what stood there lands where it went, and the two pictures are
+    compared inside the moved parts (one pixel in from their edges, where the soft border
+    of a neighbour that did not move may reach in);
+  - **a page that was added is empty paper** but for what went on to it;
+  - the pages behind added ones look exactly like the pages they were, one place further on.
+  If any of that fails, the moving is taken back and the paragraph is changed in the room
+  it has (`FAILED`), and the message says so.
 
 **Decisions: what no longer fits**
 - **What leaves the page** is everything from the first thing down that would pass the
@@ -2446,12 +2495,23 @@ own).
 - Readers of PDF other than this app read text in the order of the content, where edited
   text comes last. Only this app restores the order. (Selecting and copying in other apps
   is affected; how the page looks is not.)
+- A renderer draws a page that is shifted by a distance with every line and letter on the
+  same pixels, with the same soft edges, as it draws them on a page where they were moved by
+  that distance. Checked on the computer with PDFium, the renderer Android uses: no pixel
+  differs at scales from 0.85 to 2 and distances that are fractions of a pixel, where an
+  unshifted comparison differs in some 50,000. The device tests check it on Android 7, 14
+  and 16.
 
 **Known limits**
 - **Where nothing can be moved** (the table above) the paragraph is changed in the room it
   has (feature 6, "The room a paragraph has"): set smaller, to 60 % at most, so that it
   stays above what is under it and inside what is around it, and only then allowed to run
   over what follows – and the result says so (`overflowed`).
+- The message names the last page that what moved reached, not every page on the way, and
+  says nothing of highlights, links or signatures that went along.
+- Something that is drawn half see-through over both what moved and what stayed cannot be
+  pictured the same at the new place; the app's check turns such an edit down, and the
+  paragraph is changed in the room it has.
 - **A panel with rounded corners is made longer between its corners only.** Where the
   paragraph ends beside the rounding of its lower corners, the panel is not cut there: the
   paragraph is changed in the room the panel has and set smaller if need be.
@@ -2564,6 +2624,12 @@ own).
   turned and cropped pages; type that was made smaller; a mark over two paragraphs; a box
   over other text; undo of each step – and that other PDF software reads the same words
   under each mark and draws it there.
+- In the app: each message, with Undo where something besides the paragraph moved, and the
+  reason where nothing could; the pages that are drawn again; the reader's place and the
+  pictures in front of added pages kept; Undo of each; the app's check of a save accepting
+  what is told truthfully and turning down a wrong distance, a wrong page of origin and a
+  page that is said to be new and is not, or that holds more than what went on to it – on
+  devices, with their own renderer.
 - The foot of the page. White space: one place, several, none; as many lines as leave one
   empty line, and one more; a frame that grows towards what is held; the paragraph itself
   going on; a page that takes lines in; a line to sign on and a signature on real pages,
@@ -2584,7 +2650,7 @@ own).
 | `ParagraphRoomTest` (13) | engine | where nothing moves (feature 6, "The room a paragraph has"); with moving asked for: `aParagraphOnAPictureGoesAsFarAsThePictureDoes` (`NOT_NEEDED`, then `FRAME_FULL`), `aPictureThatBeginsWithinTheLastLineLeavesNoRoom` (`ENTANGLED`), `whereMovingIsAskedForABalloonIsNotLeftByItsFootEither` (`FRAME_FULL`), `aParagraphThatReadsUpThePageStopsAtTheRuleBesideIt` (`NOT_BODY_TEXT`) – each time the paragraph ends up in the room it has, set smaller |
 | `ParagraphFlowTest` (12) | engine | a report of four pages with heads and feet, within a page: `aShorterParagraphPullsUpWhatIsBelowIt`, `aLongerParagraphPushesDownWhatIsBelowItAndALinkGoesWithItsText`, `emptyingAParagraphLetsWhatFollowedItTakeItsPlace`, `theLastParagraphOfAPageGrowsIntoTheRoomBelowIt`, `whatEveryPageHasIsEditedWhereItIs`, `withMovingSwitchedOffEverythingStaysWhereItIs`, `aParagraphOfAsManyLinesAsBeforeMovesNothing`, `editsCanFollowEachOtherAndEachCanBeUndone`, `movedTextCanBeFoundSelectedHighlightedAndEdited`, `highlightsGoWithTheTextTheyAreOn`, `aSavedCopyHoldsNothingOfWhatWasRemoved`, `whenMovingGoesWrongTheParagraphIsEditedInPlace` |
 | `FlowLayoutsTest` (25) | engine | pages that are not one column of text. An invoice: `aRowOfATableGrowsAndTheRowsBelowMakeRoom`, `aRowOfATableShrinksAndTheRowsBelowCloseUp`, `aCellGrowsIntoTheRoomItsRowHasAndStaysBetweenTheLinesOfItsColumn`, `aCellThatOutgrowsItsRowMakesTheRowHigher`, `aPanelGrowsWithTheTextInIt`, `anAddressGrowsByTheLinesThatAreTyped`, `aHighlightAcrossRowsIsPulledApartWithThem`, `aTickGoesWithItsBoxAndCanBeTakenOffAgain`, `aTickThatWasAllThatMovedLeavesNothingBehindWhenItIsTakenOff`. Two columns: `inTwoColumnsOnlyTheColumnOfTheParagraphMovesAndWhatIsBelowBothMakesRoom`, `aShorterParagraphInAColumnPullsUpItsColumnOnly`, `theOtherColumnMovesJustTheSame`, `theLastParagraphOfAColumnGrowsIntoTheRoomBelowIt`, `aColumnThatWouldRunOffThePageStaysAsItIs`, `inAnArticleOfTwoColumnsTheOtherColumnIsNotTouched`. Beside a picture: `textBesideAPictureGoesDownAndThePictureStays`, `comingUpBesideAPictureTheTextBelowThePictureStaysWhereItIs`. Labels: `rowsOfLabelsAndTextMoveTogether`, `aRowOfLabelAndTextShrinksAndTheRowsBelowComeUp`, `aLabelGrowsWithoutMovingAnythingAndKeepsToItsSide`. Unusual pages: `formsDrawnTwicePicturesInTheContentAndShadingsMoveAndTextInTheMarginStays`, `onATurnedPageDownIsWhereTheReaderSeesIt`, `aPageThatCannotBeTakenApartIsEditedInPlace`, `aFormThatIsDrawnOnTwoPagesIsChangedOnTheEditedPageOnly`. Forms: `theFieldsOfAFormGoDownWithTheirLabels` |
-| `FlowOverflowTest` (17) | engine | what no longer fits, on the report and on other documents. Onto the page that carries on: `whatNoLongerFitsOnAFullPageGoesOnAtTheHeadOfTheNext`, `aParagraphAtTheFootOfAFullPageGoesOnOnTheNextPage`. A page is added: `atTheEndOfTheDocumentAPageIsAddedForWhatNoLongerFits`, `onAPageThatEndsEarlyAParagraphThatNoLongerFitsGetsAPageOfItsOwn`, `aParagraphThatThePageEndPartsGoesOnOnThePageThatIsAdded`, `theParagraphItselfGoesOnOnThePageThatIsAddedAndWhatFollowedItKeepsItsDistance`, `aParagraphThatGrowsByHalfAPageTakesAPictureAndARuleAlong`. More than a page: `textOfMoreThanAPageGetsAsManyPagesAsItTakes`, `anEditMayAddTwentyPagesAndNoMore`. What lies on the page: `highlightsGoWithTheirLinesToTheNextPage` (one of them parted between two pages; a link), `aSignatureGoesDownWithTheTextAndOnToTheNextPage`. One edit after another: `aPageThatTookTextInTakesInMoreAndCanBeEditedOn`, `aParagraphThatGetsShorterDoesNotBringBackWhatWentOn`, `aSavedCopyOfADocumentThatGrewIsTheDocumentAsItIsShown`. The page that is added: `aPageThatIsAddedIsAsLargeAsThePageBeforeItWhereverThatPageBegins`, `aPageThatIsAddedTakesItsPlaceAmongThePagesTheirNumbersAndTheirBookmarks`. And `whenTheSaveIsTurnedDownNoPageIsAddedAndEveryPageIsAsItWas`. After each edit every page of the document is compared with what it was: each word and each drawn thing stayed, moved by the distance, left for the next page or came from the one before, and nothing else is there; each edit is undone to the byte |
+| `FlowOverflowTest` (18) | engine | what no longer fits, on the report and on other documents. What the app's check is told: `whoeverChecksTheSaveIsToldWhatMovedWhereAndWhichPagesAreNew` (on each changed page, what moved there, from which page and by how far – the words in each part are the words that stood there before; a page that was added; what Undo reports back: the pages it changed and the pages it took away). Onto the page that carries on: `whatNoLongerFitsOnAFullPageGoesOnAtTheHeadOfTheNext`, `aParagraphAtTheFootOfAFullPageGoesOnOnTheNextPage`. A page is added: `atTheEndOfTheDocumentAPageIsAddedForWhatNoLongerFits`, `onAPageThatEndsEarlyAParagraphThatNoLongerFitsGetsAPageOfItsOwn`, `aParagraphThatThePageEndPartsGoesOnOnThePageThatIsAdded`, `theParagraphItselfGoesOnOnThePageThatIsAddedAndWhatFollowedItKeepsItsDistance`, `aParagraphThatGrowsByHalfAPageTakesAPictureAndARuleAlong`. More than a page: `textOfMoreThanAPageGetsAsManyPagesAsItTakes`, `anEditMayAddTwentyPagesAndNoMore`. What lies on the page: `highlightsGoWithTheirLinesToTheNextPage` (one of them parted between two pages; a link), `aSignatureGoesDownWithTheTextAndOnToTheNextPage`. One edit after another: `aPageThatTookTextInTakesInMoreAndCanBeEditedOn`, `aParagraphThatGetsShorterDoesNotBringBackWhatWentOn`, `aSavedCopyOfADocumentThatGrewIsTheDocumentAsItIsShown`. The page that is added: `aPageThatIsAddedIsAsLargeAsThePageBeforeItWhereverThatPageBegins`, `aPageThatIsAddedTakesItsPlaceAmongThePagesTheirNumbersAndTheirBookmarks`. And `whenTheSaveIsTurnedDownNoPageIsAddedAndEveryPageIsAsItWas`. After each edit every page of the document is compared with what it was: each word and each drawn thing stayed, moved by the distance, left for the next page or came from the one before, and nothing else is there; each edit is undone to the byte |
 | `FlowBookTest` (7) | engine | a book of 25 pages with wider inner margins, chapters that end early and begin lower, a table on a page on its side, a plate with a white caption, and a page in two columns: `whatNoLongerFitsGoesFromPageToPageUntilAPageHasRoom`, `aParagraphThatEndedWithItsPageKeepsItsDistanceAndAChapterThatDidGetsAPage`, `aPageOfAnotherShapeOrKindIsNotWrittenOn`, `aChangeGoesThroughTheFullPagesThatFollowToTheEndOfTheBook`, `whereMoreThanEightPagesWouldChangeAPageIsAddedRightBehindTheParagraph`, `lightTextOnAPictureStaysOnIt`, `columnsOfAFullPageStayAsTheyAre` |
 | `FlowFootTest` (8) | engine | the foot of the page, on real pages. A document made for it (a full page with initials and a rule in the margin; the page it carries on to, which ends with a line to sign on and a signature on it; a letter signed on the last line of its page): `whatStandsInTheMarginStaysAndASignatureGoesWithItsLine`, `whiteSpaceAboveALineToSignOnIsUsedUpBeforeTheLineLeavesThePage` (as many lines as leave an empty line, then one more; each step undone). Put on a page with this app: `aSignatureAtTheFootOfAPageStaysThereWhileThereIsWhiteSpaceAboveIt`, `initialsPutInTheMarginOfAFullPageStayThereWhenItsTextGoesOn`. A form, a letter and a table that end with something under a short line: `linesToWriteOnInTheMarginGoWithTheirLabelAndAStripeAcrossTheFootStays` (and come up with it when the text gets shorter), `linesToWriteOnThatHaveNoRoomLeaveTogetherAndTakeTheirLabelAlong`, `aSignatureUnderTheClosingOfALetterGoesOnWithTheClosing`, `theRuleUnderTheLastRowOfATableGoesOnWithThatRow`. Switched off for a trial, the rules for labels make nine of these and of the planner's and the survey's tests fail |
 | `WordMarksTest` (15) | engine | what is marked on the edited paragraph. Every test reads the page again after the edit and asks which words lie under each box of each mark. Which words are the same: `wordsArePairedInTheirOrderAndAsManyAsCanBe`. Highlights: `aHighlightGoesWithItsWordsToAnotherLine`, `aHighlightOverTwoLinesIsOneBoxWhereItsWordsStandOnOneLineAndTwoAgainWhereTheyDoNot`, `wordsPutInBetweenMarkedWordsAreMarkedAndWordsPutInBesideThemAreNot` (also words put in their stead, and one taken out), `aMarkWhoseWordsAreTakenOutIsGoneAndTheOthersStay` (and all text replaced), `aMarkIsPartedWhereThePageEnds`, `aMarkThatRunsOnIntoTheNextParagraphIsFoundOnItsWordsInBoth`, `aMarkFollowsWhereTheParagraphIsNotMovedAndItsTypeIsMadeSmaller` (`reflow = false`), `aMarkOnAWordThatWasPartedAtTheEndOfALineIsOnTheWordWhereItStandsWhole` (and a mark on one part of such a word). However the paragraph is set: `marksFollowInCentredRightAlignedAndJustifiedText`, `marksFollowOnPagesThatAreShownTurned` (every quarter turn, cropped, a page that does not begin at 0, 0; along the line, then parted by its end). Links: `aLinkGoesWithItsWordsAndIsTwoWhereTheyStandOnTwoLines` (a link with a rectangle and one with a box for each line; their targets; the linked words taken out). Other programs' marks: `marksMadeElsewhereFollowTheirWords` (boxes in either order of corners, a rectangle only, an underline; boxes that end inside a word; a comma put behind the last marked word), `underlinesStrikeOutsAndHiddenMarksFollowAndWhatHangsOnAMarkGoesWithIt` (each is drawn where it is now; a highlight with a note window and a reply goes with its sentence), `aBoxThatLiesOnOtherTextAsWellIsNotThisParagraphsAndIsLeftAsItIs`. Steps are undone to the byte |
@@ -2593,13 +2659,22 @@ own).
 | `ImagePlacementTest` | engine | `textOnASignedPageCanStillBeEditedHighlightedAndSignedAgain` edits in place (`reflow = false`): it counts what the page's own content draws, and a picture that was moved is drawn from a block |
 | cross-check | script | for 50 parts of pages that the tests say were moved, and for 28 parts that went on to another page, PDFium, MuPDF and Poppler each draw the part at its new place pixel for pixel as they drew it at the old one in the document before the edit. Outside the edited paragraph, the moved parts and what came in, the pages are pixel-identical to what they were; a page that was added is empty paper but for what went on to it; pages that were not changed are identical altogether, also when they are one place further on. Words that left a page or came to one are counted on both pages, before and after, in the text PDFium, MuPDF and Poppler read (12 counts). For 44 boxes of marks on edited paragraphs (`marked`): PDFium has an annotation of that kind with a box at that place and MuPDF one whose rectangle holds it; the characters each of the two reads inside the box spell exactly the words the test expects, no letter more and none less; and drawn with and without annotations by both, the box is tinted (a highlight) or has a line along it (underline, strike-out, squiggly line) |
 
-In the app, today: `DocumentViewModelTest.aHighlightStaysOnItsWordsWhenItsParagraphIsEditedAndGoesWithThemWhenTheyAreTakenOut`
+| `ParagraphMovingTest` (7) | app | the app's part, with the real engine: `whatFollowsMovesDownTheMessageSaysSoAndUndoPutsItBack` (the message, its Undo, the page drawn again, the next paragraph lower by as many lines as the paragraph grew, the file byte for byte after Undo), `whatFollowsAParagraphThatGotShorterMovesUp`, `whatNoLongerFitsGoesOnToTheNextPageAndBothPagesAreDrawnAgain` (pages 1 and 2, highlights read again, Undo draws both), `aPageAddedAtTheEndKeepsTheReadersPlaceAndUndoTakesItAwayAgain` (the count and number in the message; the reader's place and the four pages whose pictures stay up; the same for Undo), `aPageAddedBetweenOthersMovesTheirNumbersOnAndOnlyThePagesBeforeItKeepTheirPictures` (`page_tree.pdf`), `whereNothingCouldMoveTheMessageSaysWhy` (a running head: the reason, and the sentence it makes), `aParagraphThatKeepsItsLengthMovesNothingAndSaysSoPlainly` |
+| `PdfPagesViewTest` | app | `whenAPageIsPutInBehindThePageBeingEditedTheReaderStaysAndThePicturesBeforeItStayUpUntilTheNewOnesArrive`: drawn pixel for pixel, the page in front of the new one shows its old picture, the new page is paper, both are asked for afresh, the place and the zoom are kept; without pages to keep, every picture goes at once |
+| `RenderComparisonTest` | app | the arithmetic of the app's check: `whatWasMovedIsLookedAtAPixelInsideItsEdgesAtTheScaleOfThePictures`, `thePageAThingCameFromIsDrawnShiftedBackByTheDistance`, `whatWasMovedMustLookExactlyAsItDidWhereItWas` |
+| device | app | `theSaveVerifierChecksThatWhatWasMovedLooksAsItDidAndThatAnAddedPageHoldsNothingElse`: edits that move text down a page, on to the next and on to a page that is added pass the real check with the device's renderer; told a distance two points off or one point to the side, the wrong page of origin, a page that is not new as new, an added page as holding nothing, or what is on it as coming from a line higher, the check turns them down. `feature13_whatFollowsAnEditedParagraphMovesWithItAndGoesOnToANewPageWhenThePageIsFull`: through the editor on the screen – the message whole, the moved line drawn where it is now, Undo from the message; a page added while the reader stays on page 4, the text on the new page drawn, Undo from the tool bar; the reason why nothing moved, whole |
+
+Also in the app: `DocumentViewModelTest.aHighlightStaysOnItsWordsWhenItsParagraphIsEditedAndGoesWithThemWhenTheyAreTakenOut`
 – the highlight the screen draws lies on the same words after an edit made through the
 app, is gone from the screen and the file when its words are taken out, and is back after
 Undo.
 
-Not tested yet, because not built yet: moving in the app (messages, the page comparison
-after a save) and devices.
+Not tested: the reasons other than "not part of what runs down the page" in the app (each
+comes from the engine, whose tests produce every one of them; the app turns each into its
+sentence in one place, `DocumentViewModel.whyNothingMoved`); the message for a paragraph
+that goes on at the top of the next page and for several pages added (the engine's tests
+produce both; the app's tests do not); the check of a save on a page that is shown turned,
+on a device.
 
 ---
 

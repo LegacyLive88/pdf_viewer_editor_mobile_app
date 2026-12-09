@@ -23,6 +23,7 @@ web link it has, in *About*, opens in your browser).
 | 10 | **Only some pages** | Save copy and Share ask "all pages, or from page … to page …" |
 | 11 | **Sign** | Choose a picture of your signature once; then tap *Sign* and tap the page wherever it should go, as often as needed. *Smaller* and *Larger* fit it to its line |
 | 12 | **Tick boxes** | With Select and Sign off, tap a box: the app offers to *Tick* it, or to *Clear* it if there is something in it. Works for the boxes of fillable forms and for boxes that are only printed or scanned |
+| 13 | **Text moves with an edited paragraph** | When an edited paragraph gets longer or shorter, what is below it moves down or up; what no longer fits on the page goes on to the next page, or to a page that is added for it |
 
 Every change (5 to 9, 11 and 12) is **saved instantly over the same file**. Highlights are standard PDF
 annotations, so other PDF apps show them too. Paragraph edits really replace the text in the
@@ -35,9 +36,15 @@ PDF – the old text is no longer part of the page, it is not just covered up.
   New), because a PDF's own fonts usually contain only the characters already in the document.
   Size, colour, alignment and line spacing are kept; mixed bold/italic *inside* a paragraph is
   not.
-- **A paragraph that gets longer does not run over what is under it.** Where it would reach
-  the next text, a rule, a picture, the edge of its frame or the field of a form, it is set
-  in smaller type instead (down to 60 %), and the app says so.
+- **A paragraph that gets longer pushes down what is under it**, as in a word processor, and
+  what then no longer fits on the page goes on to the next page – or to a new page, where the
+  next one begins something else. Highlights, links, signatures and form fields go along
+  with the text they are on. Where nothing can be moved – a running head, a full column, a
+  frame or table cell, a page in columns at its foot – the paragraph is set in smaller type
+  in the room it has (down to 60 %), and the app says why.
+- **Text is not pulled back from the next page** when a paragraph gets shorter: what is
+  below it on its own page comes up, and the page then ends higher. A page that is added
+  has no running head or page number, and printed page numbers are not changed.
 - **Double tap edits, so it does not zoom.** Pinch with two fingers.
 - **Whole words are selected**, and a tap near text counts as a tap on it.
 - **Scanned pages** have no text to select or edit unless they carry an OCR text layer; that
@@ -149,5 +156,6 @@ by tapping the page, and removing the zoom buttons of feature 4 in favour of the
 gesture.
 
 Asked for after that (version 1.2, in the making): the link to Legacy Live Web at the end
-of *About*, ticking and clearing boxes with a tap, and – not built yet – moving the text
-below an edited paragraph up or down as the paragraph grows or shrinks.
+of *About*, ticking and clearing boxes with a tap, and moving the text below an edited
+paragraph down or up as the paragraph grows or shrinks – on to the next page, or a page that
+is added, when it no longer fits (docs/FEATURES.md → 13).

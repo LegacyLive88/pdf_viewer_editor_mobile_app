@@ -386,6 +386,9 @@ class PageFrame(
  * @property previousIndex the number the page had in the document as it was. It differs from
  *   [pageIndex] when the same edit put a page in before this one. [NEW_PAGE] for a page the
  *   edit added: there is nothing to compare it with, and outside [area] it must be empty.
+ * @property moves what the edit moved to a new place on this page – down or up the page, or
+ *   from another page – and that must look there as it looked where it was. Each lies within
+ *   [area] as well.
  */
 class PageChange(
     val pageIndex: Int,
@@ -396,6 +399,7 @@ class PageChange(
     val overhang: Float = MIN_OVERHANG,
     val picture: PlacedPicture? = null,
     val previousIndex: Int = pageIndex,
+    val moves: List<PageMove> = emptyList(),
 ) {
     /** True for a page that the edit added to the document. */
     val isNew: Boolean get() = previousIndex == NEW_PAGE
@@ -414,6 +418,17 @@ class PageChange(
         const val NEW_PAGE = -1
     }
 }
+
+/**
+ * Something an edit moved, as told to a [SaveVerifier]: what stands in [area] now (display
+ * space of the page of the [PageChange]) stood on page [fromPage] of the document as it was,
+ * [dx] points further left and [dy] points further up – and must look the same there.
+ *
+ * Everything that moves on a page moves by the same distance, so the moves of a page have
+ * one [fromPage], [dx] and [dy] for all that moved down or up it, and another for each page
+ * that something came from.
+ */
+class PageMove(val area: Quad, val fromPage: Int, val dx: Float, val dy: Float)
 
 /**
  * A picture to put on a page with [PdfSession.placeImage].
@@ -517,5 +532,19 @@ enum class EditKind {
  *
  * @property pageIndex the page to show the user: where the edit had been made, as a page
  *   number of the document as it is now
+ * @property lastPageIndex the last page, numbered as the document is now, that may look
+ *   different now: an edited paragraph may have moved what was on the pages behind its own.
+ *   Every page from [pageIndex] to this one may have changed. For the other kinds of edit,
+ *   [pageIndex].
+ * @property pagesRemoved how many pages the undo took out of the document because the
+ *   paragraph edit that was taken back had added them; 0 for the other kinds of edit
+ *   (deleting and adding pages say what they did by their kind)
+ * @property pagesRemovedAt the number the first of those pages had; -1 when there were none
  */
-class UndoneEdit(val kind: EditKind, val pageIndex: Int)
+class UndoneEdit(
+    val kind: EditKind,
+    val pageIndex: Int,
+    val lastPageIndex: Int = pageIndex,
+    val pagesRemoved: Int = 0,
+    val pagesRemovedAt: Int = -1,
+)

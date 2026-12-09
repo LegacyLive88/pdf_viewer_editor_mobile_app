@@ -36,7 +36,7 @@ JVM tests using Robolectric, because PdfBox-Android needs Android classes.
 | `GraphicsTest` | 10 | what a page draws besides text – lines, shapes, pictures, forms, shadings – read where it is drawn, on plain and turned pages; what is clipped away; pages that cannot be taken apart; the straight sides of a shape, as far as they can be seen (a panel, a frame, a grid drawn as one shape, an oval, open shapes that are filled, clipped lines, a shape of 6,400 lines) |
 | `ParagraphFlowTest` | 12 | editing a paragraph of a report with running heads and feet, within its page: what is below goes down or comes up, links and highlights go along, edits follow each other and are undone, moved text is found, selected, highlighted and edited again; furniture, the switch; a failed move falls back to an edit in place |
 | `FlowLayoutsTest` | 25 | the same on an invoice (rows, cells, a panel, an address, a highlight across rows, a tick in a box), in two columns, beside a picture, in rows of labels, on pages with forms drawn twice, pictures in the content and shadings, on a turned page, on a page that cannot be taken apart, and in older fixtures (two columns, a form drawn on two pages, the fields of a fillable form) |
-| `FlowOverflowTest` | 17 | what no longer fits on its page: on to the head of the page that carries on, which makes room; on to a page that is added – at the end of the document, between two pages, for a paragraph the page end parts, for the paragraph's own last lines, with a picture and a rule; text of more than a page and the limit of twenty; highlights and a link that go on, one highlight parted between two pages; a signature that goes down with the text and on; edits one after another, undo of each, nothing brought back; a saved copy; the added page's size, its place among the pages, page labels, bookmarks and links; a save that is turned down |
+| `FlowOverflowTest` | 18 | what the app's check of a save is told (what moved where, from which page; pages that are new; what Undo changed back and took away); what no longer fits on its page: on to the head of the page that carries on, which makes room; on to a page that is added – at the end of the document, between two pages, for a paragraph the page end parts, for the paragraph's own last lines, with a picture and a rule; text of more than a page and the limit of twenty; highlights and a link that go on, one highlight parted between two pages; a signature that goes down with the text and on; edits one after another, undo of each, nothing brought back; a saved copy; the added page's size, its place among the pages, page labels, bookmarks and links; a save that is turned down |
 | `FlowFootTest` | 8 | the foot of a page, on real pages: white space above a line to sign on is used up before that line leaves the page, and a signature put low on a page stays while there is white above it; initials, a rule and a stripe in the margin stay, a signature on its rule goes with it; lines to write on, a signature under the closing of a letter and the rule under the last row of a table go on with the short line they stand under, and come up with it; undo of each |
 | `FlowBookTest` | 7 | the same through a book of 25 pages: from page to page until a page has room, the margins of left and right pages, the end of a chapter, pages that are not written on (another size, a plate, a chapter opening, columns), through nine pages to the end of the book, the limit of eight pages, light text on a picture, columns at the foot of a full page |
 | `WordMarksTest` | 15 | what is marked on an edited paragraph stays on its words: highlights, underlines, strike-outs, squiggly lines and links that go along the line, to another line (one box becoming two, two becoming one) and to another page (parted where the page ends); words put in between, beside and in the stead of marked words; words taken out and marks that go with them, with their note window and replies; punctuation put beside a marked word; marks that end inside a word; words parted by a hyphen at the end of a line; centred, right-aligned and justified text; turned and cropped pages; type made smaller; marks made by other programs; a box over other text; how the other kinds are drawn afterwards; undo. Each test asks which words lie under each box after the edit |
@@ -95,21 +95,22 @@ every fixture (dates, identifiers); to rebuild only some, call their functions, 
 
 | Class | Tests | Covers |
 |---|---|---|
-| `DocumentViewModelTest` | 50 | opening, working copies (what an earlier run left behind; a document's own while another screen of the app opens one), pages that are tapped before they have been measured, a renderer that counts pages in other units than the engine, the select gesture, copy/highlight/remove, paragraph editing (and a highlight that stays on its words through it, goes with them and comes back with Undo), undo, deleting pages, adding a PDF, save copy and share (whole, some pages, after something was taken out), "Save as…", read-only sources, error messages, the notice for content that cannot be shown, a choice that arrives while the document is still being re-opened |
+| `DocumentViewModelTest` | 50 | opening, working copies (what an earlier run left behind; a document's own while another screen of the app opens one), pages that are tapped before they have been measured, a renderer that counts pages in other units than the engine, the select gesture, copy/highlight/remove, paragraph editing (and a highlight that stays on its words through it, goes with them and comes back with Undo; a long edit that goes on to a new page, and stays in its room where the renderer counts other pages than the engine), undo, deleting pages, adding a PDF, save copy and share (whole, some pages, after something was taken out), "Save as…", read-only sources, error messages, the notice for content that cannot be shown, a choice that arrives while the document is still being re-opened |
 | `PageRangeTest` | 3 | what counts as "pages X to Y" (digits of any script, order, limits) and how copies are named (plain JUnit) |
 | `DocumentSourceTest` | 9 | writing only the tail vs the whole file, cutting the end off for an undo, read-only detection, recent documents |
 | `SigningTest` | 16 | Sign from the first use to removing the signature: choosing a picture, errors, the tap, the user's file, sizes and placing again, warnings for what lies on top, refusals, read-only and protected documents, keeping the signature between sessions |
 | `SignaturePictureTest` | 9 | taking the paper out of a photo of a signature: made-up photos with uneven and tinted light, a shadow and grain, compared with the known ink pixel by pixel; see-through pictures; pictures without a signature; size (plain JUnit) |
 | `SignatureStoreTest` | 5 | the signature kept on the device: exact, replaced, removed, a damaged file, a full device (plain JUnit) |
 | `JpegOrientationTest` | 4 | reading which way up a camera says its photo is, in both byte orders and from every kind of stream; damaged and random files do no harm (plain JUnit) |
-| `PdfPagesViewTest` | 31 | page layout, scrolling, pinch zoom (limits, focus, not a tap), render requests, pictures made for a page before its size was known, tap and double-tap reporting (also while signing), how far a finger reaches on the page at each zoom, which page counts as the current one, pages being removed or added, keeping the reader's place when the phone is turned; what stands in for the tick boxes of a form and the frame around a box on offer, as drawn; a box on offer kept in view above the strip that offers it; every page in view rendered again when all may have changed |
+| `PdfPagesViewTest` | 32 | page layout, scrolling, pinch zoom (limits, focus, not a tap), render requests, pictures made for a page before its size was known, tap and double-tap reporting (also while signing), how far a finger reaches on the page at each zoom, which page counts as the current one, pages being removed or added – also behind the page being edited, where the place and the pictures in front of the new page are kept –, keeping the reader's place when the phone is turned; what stands in for the tick boxes of a form and the frame around a box on offer, as drawn; a box on offer kept in view above the strip that offers it; every page in view rendered again when all may have changed |
 | `BoxFinderTest` | 31 | finding a box to tick in the picture of a page (plain JUnit): on PDFium's pictures of `boxes.pdf` and on made-up ones – boxes of lines, bars and symbol characters, rounded, faint, on tinted ground, cells, on scans, askew, from 5 to 40 points, with lines from a quarter of a point to two points, at every place on the pixels; marked or not; what is not a box; which of several boxes a tap means and how far it reaches; the colour of the paper; the rounding of corners |
 | `BoxesTest` | 31 | ticking and clearing from the tap to the user's file: the offer for each kind of box, Tick, Clear and Choose and what each writes, Undo, the offer going away for each reason, taps while something is being saved or before a page is measured, both ways a renderer may lay out a page, warnings and refusals, read-only and protected documents, pages that cannot be added to; the boxes of a form switched in the form, drawn by the app where the renderer leaves them out and by the renderer where it does not |
 | `PageFitTest` | 7 | whether the device's renderer draws a page that is not whole points fitted into them or true to size: the two as arithmetic, reading the picture of the small page the app renders to find out (also blank, wrong and ambiguous pictures), and that page itself |
-| `RenderComparisonTest` | 17 | the before/after picture comparison used to verify edits, and the check that a placed picture shows: recognised however a renderer scales it and wherever it falls on the pixels – also a signature of thin pen lines, in sixty sizes half a pixel apart, beside a printed line, and in the corner of an A4 page whichever way a renderer lays that page out; measured where it fits best when it would pass in two places; not recognised when missing, misplaced, mirrored, upside down, resized or partly covered (plain JUnit) |
+| `RenderComparisonTest` | 20 | the before/after picture comparison used to verify edits; what was moved, compared with the page it came from drawn shifted (where to look, by how much to shift, what counts as a difference); and the check that a placed picture shows: recognised however a renderer scales it and wherever it falls on the pixels – also a signature of thin pen lines, in sixty sizes half a pixel apart, beside a printed line, and in the corner of an A4 page whichever way a renderer lays that page out; measured where it fits best when it would pass in two places; not recognised when missing, misplaced, mirrored, upside down, resized or partly covered (plain JUnit) |
 | `TurnedPagesTest` | 5 | what a renderer is told that forgets how a page is turned (Android 7): the defect as arithmetic, and told, every point of every turned or cut fixture page is where it is displayed; the small PDF the app renders to find out whether a device needs it |
 | `AnnotationProbeTest` | 3 | the small PDF the app renders to find out which annotations the device's renderer draws |
 | `OpenSourceNoticesTest` | 6 | the licences screen names everything the app contains; a new library cannot be added without its licence (plain JUnit) |
+| `ParagraphMovingTest` | 7 | feature 13 through the app, with the real engine: the message for what moved (down, up, on to the next page, on to a page added at the end and between two pages) and its Undo; the pages drawn again; the reader's place and the pictures that stay up; Undo of each, to the byte; the reason given where nothing could move; a paragraph that keeps its length |
 | `AboutTest` | 4 | About on the real screen: its last line and the link in it, the address a tap hands to the browser, what the dialog says on a device without one, the way to the licences |
 
 The view model tests use the **real engine and real files**; only the pixel renderer is
@@ -411,7 +412,7 @@ deleted page at all – it would have reported "gone" for a page that was plainl
 
 ## 4. Device tests (`app/src/androidTest`)
 
-`ViewerDeviceTest` (43 tests) launches the real activity through an "Open with" intent, sends
+`ViewerDeviceTest` (45 tests) launches the real activity through an "Open with" intent, sends
 real touch events and checks pixels on screen, the clipboard and the file on disk. Screenshots
 of the key moments are written to the app's `files/device-test-screens/`.
 
@@ -492,6 +493,11 @@ Notes:
   way while the app had done everything right (the log showed the message being sent, and
   one failed look followed by the files of a failure report). Every wait now asks with a
   failure handler that does nothing but pass the answer on (`quietly` in the test class).
+- **Undo in a message is tapped at once.** A message that offers Undo stays for six seconds.
+  The first version of the test for moving text read the file, looked at the screen and took
+  a screenshot before it reached for the message's Undo – on the emulator that took longer
+  than six seconds, and the message was gone. It now taps Undo first and makes the edit a
+  second time to look at it.
 - All tests of a run share one app process. That is deliberate: it is how the Android 7 crash
   after a failed open was found (see FEATURES.md → Opening and viewing).
 - **A race is tested by fixing its order.** Pages are drawn as soon as a document is open
@@ -519,8 +525,15 @@ Release 1.1.0 – the signed APK itself, not a debug build – on three emulator
 `theOfferForABoxFitsOnANarrowPhoneInLargePrint`) have been run on all three emulators,
 against a debug build: 4 of 4 on Android 7.0, 14 and 16. They show both ways a form's tick
 boxes reach the screen: Android 7.0 and 14 leave form fields out and the app draws the
-boxes, Android 16 draws them itself. The whole suite on all three emulators, against the
-signed APK, is part of releasing 1.2.0 and has not been done yet.
+boxes, Android 16 draws them itself. The two tests for moving text
+(`theSaveVerifierChecksThatWhatWasMovedLooksAsItDidAndThatAnAddedPageHoldsNothingElse`,
+`feature13_whatFollowsAnEditedParagraphMovesWithItAndGoesOnToANewPageWhenThePageIsFull`)
+and the tests of editing whose edits now move text
+(`theSaveVerifierAcceptsACleanEditAndRejectsOneThatChangesSomethingElse`,
+`feature6_doubleTapOpensTheParagraphEditorAndSavingRewritesTheFile`,
+`aDocumentOpenedThroughAContentUriIsEditedInPlaceThroughItsProvider`) have passed on
+Android 14 against a debug build; Android 7.0 and 16 follow. The whole suite on all three
+emulators, against the signed APK, is part of releasing 1.2.0 and has not been done yet.
 
 It has **not** been run on a physical phone, and not on the versions in between. The runs on
 old and new versions were worth their time. Android 7 exposed a crash in the platform's
@@ -590,12 +603,13 @@ above its title bar – empty in the screenshots, where a phone shows the clock.
   where they are to moving the wrong ones; real layouts will still be read wrongly now and
   then (FEATURES.md → 13 lists what is known). The same goes, more so, for text that goes on
   to the next page: whether a page "carries on" from the one before is a judgement, and the
-  book it was tried on was made for the purpose. On a device it is not tested at all yet:
-  the app does not switch it on.
-- The room a paragraph has where nothing moves, through the app and on a device. The app
-  uses it (it is the engine's edit in place), but no app or device test asks for it yet;
-  and no test has a shape drawn round a paragraph by hand in another program, or a shape in
-  the colour of the paper (FEATURES.md → 6 says what happens).
+  book it was tried on was made for the purpose. On a device it is tested on the report
+  (`flow.pdf`) only: down a page, on to a page that is added, and the app's check of both
+  with the device's renderer.
+- The room a paragraph has where nothing moves, through the app and on a device: tested for
+  a running head only (the reason in the message). No test has a shape drawn round a
+  paragraph by hand in another program, or a shape in the colour of the paper (FEATURES.md
+  → 6 says what happens).
 - Real forms. The finder of boxes to tick is tuned on one page of boxes drawn in the ways
   that came to mind, and on made-up pictures; real documents will have boxes it does not
   see and things it takes for boxes (FEATURES.md → Tick boxes lists the known ones). It

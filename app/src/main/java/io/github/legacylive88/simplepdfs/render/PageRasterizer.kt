@@ -170,7 +170,11 @@ class PlatformRasterizer private constructor(
          *  - opens it and agrees on the page count,
          *  - can draw every page that was touched,
          *  - for a page whose content was rewritten, draws it **identically to before outside
-         *    the edited area** (see [RenderComparison]), and
+         *    the edited area** (see [RenderComparison]) – before being the page it was
+         *    ([PageChange.previousIndex]); a page that the edit added must be **empty paper**
+         *    outside it,
+         *  - draws **what was moved at its new place as it drew it at the old one**, on the
+         *    same page or on the page it came from ([PageChange.moves]), and
          *  - draws pages that were only moved, or copied in from another document, **exactly
          *    like the page they came from**.
          * This is the gate every edit passes before it may replace the user's document.
@@ -196,8 +200,13 @@ class PlatformRasterizer private constructor(
                             }
                             continue
                         }
-                        val old = before ?: open(previous).also { before = it }
-                        val pictures = Pictures.of(old, change.pageIndex, after, change.pageIndex)
+                        val pictures = if (change.isNew) {
+                            // nothing to compare with: the page was not there
+                            Pictures.ofNew(after, change.pageIndex)
+                        } else {
+                            val old = before ?: open(previous).also { before = it }
+                            Pictures.of(old, change.previousIndex, after, change.pageIndex)
+                        }
                         // The engine and the renderer normally agree on the page size; if not (a PDF
                         // "UserUnit"), the change's coordinates are converted.
                         val shown = pictures.pageWidth
@@ -208,10 +217,32 @@ class PlatformRasterizer private constructor(
                         }
                         val different = pictures.differingPixels(RenderComparison.mask(change, pictures.scale, unitScale))
                         if (different > pictures.tolerated) {
-                            throw IOException("The edit would also change other parts of page ${change.pageIndex + 1} ($different pixels differ)")
+                            throw IOException(
+                                if (change.isNew) {
+                                    "Page ${change.pageIndex + 1}, which the edit added, would show more than what went on to it ($different pixels differ)"
+                                } else {
+                                    "The edit would also change other parts of page ${change.pageIndex + 1} ($different pixels differ)"
+                                },
+                            )
+                        }
+                        if (change.moves.isNotEmpty()) {
+                            val old = before ?: open(previous).also { before = it }
+                            var moved = 0
+                            for ((from, group) in change.moves.groupBy { Triple(it.fromPage, it.dx, it.dy) }) {
+                                val offset = RenderComparison.offsetFor(group[0], pictures.scale, unitScale)
+                                val there = pictures.drawn(old, from.first, offset[0], offset[1])
+                                moved += RenderComparison.differingPixelsInside(
+                                    there, pictures.after, pictures.width, pictures.height,
+                                    RenderComparison.movedRects(group, pictures.scale, unitScale),
+                                )
+                            }
+                            if (moved > pictures.tolerated) {
+                                throw IOException("What was moved would not look on page ${change.pageIndex + 1} as it looked where it was ($moved pixels differ)")
+                            }
                         }
                         val picture = change.picture
                         if (picture != null) {
+                            val old = before ?: open(previous).also { before = it }
                             // Something that was taken off the page is looked for the other way
                             // round: the page as it was is the page as it is now with that on it.
                             val off = if (picture.removed) {
@@ -367,7 +398,45 @@ class PlatformRasterizer private constructor(
 
         fun differingPixels(masked: List<IntArray>): Int = RenderComparison.differingPixels(before, after, width, height, masked)
 
+        /**
+         * Page [pageIndex] of [r] drawn at the scale and in the size of these pictures, with
+         * page pixel ([offsetX], [offsetY]) on the top left.
+         */
+        @Throws(IOException::class)
+        fun drawn(r: PlatformRasterizer, pageIndex: Int, offsetX: Float, offsetY: Float): IntArray {
+            if (pageIndex !in 0 until r.pageCount) throw IOException("There is no page ${pageIndex + 1} to compare with")
+            val out = IntArray(width * height)
+            val bitmap = createBitmap(width, height)
+            try {
+                r.render(pageIndex, bitmap, scale, offsetX, offsetY)
+                bitmap.getPixels(out, 0, width, 0, 0, width, height)
+            } finally {
+                bitmap.recycle()
+            }
+            return out
+        }
+
         companion object {
+            /** A page that was added, and what it would be if it were empty paper. */
+            @Throws(IOException::class)
+            fun ofNew(new: PlatformRasterizer, newPage: Int): Pictures {
+                val size = new.pageSize(newPage)
+                if (size[0] <= 0f || size[1] <= 0f) throw IOException("Page ${newPage + 1} has no size")
+                val scale = minOf(COMPARE_WIDTH / size[0], COMPARE_MAX_HEIGHT / size[1])
+                val width = maxOf(1, (size[0] * scale).toInt())
+                val height = maxOf(1, (size[1] * scale).toInt())
+                val paper = IntArray(width * height) { Color.WHITE }
+                val b = IntArray(width * height)
+                val bitmap = createBitmap(width, height)
+                try {
+                    new.render(newPage, bitmap, scale, 0f, 0f)
+                    bitmap.getPixels(b, 0, width, 0, 0, width, height)
+                } finally {
+                    bitmap.recycle()
+                }
+                return Pictures(paper, b, width, height, scale, size[0])
+            }
+
             @Throws(IOException::class)
             fun of(old: PlatformRasterizer, oldPage: Int, new: PlatformRasterizer, newPage: Int): Pictures {
                 if (oldPage !in 0 until old.pageCount) throw IOException("There is no page ${oldPage + 1} to compare with")
