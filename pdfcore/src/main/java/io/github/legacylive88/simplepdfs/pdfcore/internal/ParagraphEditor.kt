@@ -40,6 +40,16 @@ internal class ParagraphEditor(
         @JvmField val lineCount: Int,
         /** Number of operators in the page stream that precede the newly added text block. */
         @JvmField val originalOperatorCount: Int,
+        /** How the paragraph was set before, which is how the new text was set. */
+        @JvmField val plan: Plan,
+        /** The new text as it was set (made safe, without space around it) and the lines it was broken into. */
+        @JvmField val text: String,
+        @JvmField val lines: List<TextLayout.Line>,
+        /** The size of the type and the distance from line to line it was set with (both smaller where it had to be made to fit). */
+        @JvmField val size: Float,
+        @JvmField val leading: Float,
+        /** The width of a character at size 1 in the fonts it was set in. */
+        @JvmField val measure: (Int) -> Float,
     )
 
     /** How the paragraph was set, measured before anything is changed. */
@@ -353,8 +363,14 @@ internal class ParagraphEditor(
         return Outcome(
             fontScale = typeset?.scale ?: 1f,
             overflowed = typeset?.overflowed ?: false,
-            lineCount = typeset?.lineCount ?: 0,
+            lineCount = typeset?.lines?.size ?: 0,
             originalOperatorCount = originalOperatorCount,
+            plan = plan,
+            text = text,
+            lines = typeset?.lines ?: emptyList(),
+            size = plan.fontSize * (typeset?.scale ?: 1f),
+            leading = plan.leading * (typeset?.scale ?: 1f),
+            measure = typeset?.measure ?: { 0f },
         )
     }
 
@@ -429,7 +445,7 @@ internal class ParagraphEditor(
     // Typesetting the replacement text
     // ---------------------------------------------------------------------------------------------
 
-    private class Typeset(val scale: Float, val overflowed: Boolean, val lineCount: Int)
+    private class Typeset(val scale: Float, val overflowed: Boolean, val lines: List<TextLayout.Line>, val measure: (Int) -> Float)
 
     private fun typeset(plan: Plan, text: String, resources: ResourceEditor, out: ArrayList<Any>): Typeset {
         val setter = TextSetter(doc, fonts, plan.style)
@@ -475,7 +491,7 @@ internal class ParagraphEditor(
         setter.write(out, resources, pt.geom, plan, lines, 0, lines.size, size, { plan.firstBaseline + it * leading }, preamble)
         // Build the subset font programs now that every character is known.
         setter.finish()
-        return Typeset(scale, overflowed, lines.size)
+        return Typeset(scale, overflowed, lines, setter.measure)
     }
 
     companion object {

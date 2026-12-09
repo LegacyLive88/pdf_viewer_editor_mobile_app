@@ -153,6 +153,10 @@ abstract class PdfTestBase {
      *   the earlier one with the picture on it
      * @param outlines boxes whose inside was covered: the cross check has every renderer draw
      *   their lines before and after, and they must not have got lighter
+     * @param marked what is marked on the pages and has to be on its words: "page|kind|left,top,
+     *   right,bottom|words", the kind being that of the annotation ("Highlight", "Underline",
+     *   "StrikeOut", "Squiggly", "Link"). The cross check has two other programs find an
+     *   annotation of that kind with a box at that place, and read the words in the box
      */
     protected fun publish(
         label: String,
@@ -186,6 +190,7 @@ abstract class PdfTestBase {
         pictures: List<Shown> = emptyList(),
         formValues: Map<String, String>? = null,
         outlines: List<Outline> = emptyList(),
+        marked: List<String> = emptyList(),
     ) {
         val dir = artifactDir()
         val target = File(dir, "$label.pdf")
@@ -239,6 +244,7 @@ abstract class PdfTestBase {
             if (links != null) append(",\"links\":${strings(links)}")
             if (fields != null) append(",\"fields\":${strings(fields)}")
             if (absent.isNotEmpty()) append(",\"absent\":${strings(absent)}")
+            if (marked.isNotEmpty()) append(",\"marked\":${strings(marked)}")
             if (singleRevision) append(",\"single_revision\":true")
             if (layers != null) append(",\"layers\":" + layers.entries.joinToString(",", "{", "}") { "\"${esc(it.key)}\":${it.value}" })
             if (attachments != null) append(",\"attachments\":${strings(attachments)}")

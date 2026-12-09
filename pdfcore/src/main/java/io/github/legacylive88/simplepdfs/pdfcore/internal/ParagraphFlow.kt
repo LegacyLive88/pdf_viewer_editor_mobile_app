@@ -29,7 +29,8 @@ import kotlin.math.roundToInt
  *     room it has ([ParagraphEditor]).
  *  2. [apply] writes the page's content anew with everything in its new place ([FlowWriter]),
  *     sets the new text ([TextSetter]) and takes along what lies on moved text: highlights,
- *     links, the fields of a form ([AnnotationFlow]).
+ *     links, the fields of a form ([AnnotationFlow]). What was marked on the paragraph's own
+ *     words is put on those words where they stand now ([WordMarks]).
  *  3. [verify] reads the pages again and checks them against the plan: every letter and every
  *     line, shape and picture that was there before is there now, where it was or where it
  *     was sent, and nothing else is there but the new text.
@@ -111,6 +112,8 @@ internal class ParagraphFlow(
     class Prepared(
         @JvmField val plan: ParagraphEditor.Plan,
         @JvmField val setter: TextSetter,
+        /** The new text, made safe and without space around it, and the lines it is broken into. */
+        @JvmField val text: String,
         @JvmField val lines: List<TextLayout.Line>,
         @JvmField val request: FlowRequest,
         @JvmField val survey: Survey,
@@ -273,7 +276,7 @@ internal class ParagraphFlow(
         } else {
             chain(plan, kept, lines.size - kept, asked, survey, settled)
         }
-        return Prepared(plan, setter, lines, asked, survey, settled, kept, stages)
+        return Prepared(plan, setter, text, lines, asked, survey, settled, kept, stages)
     }
 
     /**
@@ -601,6 +604,8 @@ internal class ParagraphFlow(
         private val stay: AnnotationFlow.Destination?,
         /** Where each thing that leaves the page goes. */
         private val out: Map<FlowItem, AnnotationFlow.Destination>,
+        /** On the paragraph's own page: where the words of the paragraph are now. */
+        private val marks: WordMarks?,
     ) : AnnotationFlow.Follows {
         private val items = survey.page.items
         private val standing = survey.standing
@@ -620,6 +625,8 @@ internal class ParagraphFlow(
         }
 
         private fun of(item: FlowItem): AnnotationFlow.Destination? = out[item] ?: if (item in moved) stay else null
+
+        override fun rewritten(boxes: List<Quad>): AnnotationFlow.Rewritten? = marks?.rewritten(boxes)
 
         override fun where(left: Float, top: Float, right: Float, bottom: Float): AnnotationFlow.Destination? {
             if (moved.isEmpty()) return null
@@ -733,6 +740,35 @@ internal class ParagraphFlow(
             }
         }
 
+        // How the paragraph is set on each page it goes on on, and where each of its lines
+        // stands: for the new text, and for what was marked on the old.
+        val lines = prepared.lines
+        val plans = ArrayList<ParagraphEditor.Plan>(count)
+        plans.add(plan)
+        for (stage in stages) {
+            plans.add(
+                if (stage.dx == 0f) plan else ParagraphEditor.Plan(
+                    plan.frame, plan.style, plan.color, plan.fontSize, plan.leading, plan.alignment,
+                    plan.firstLeft + stage.dx, plan.bodyLeft + stage.dx, plan.right + stage.dx, plan.centre + stage.dx,
+                    plan.halfWidth, plan.leftLimit + stage.dx, plan.firstBaseline, plan.bottomLimit, plan.descent,
+                ),
+            )
+        }
+        val onward = arrayOfNulls<AnnotationFlow.Destination>(count)
+        val marks = WordMarks(pt, p, prepared.text, lines, prepared.setter.measure) { n ->
+            if (n < prepared.kept) {
+                WordMarks.Place(null, plan, plan.firstBaseline + n * plan.leading, plan.fontSize)
+            } else {
+                var place: WordMarks.Place? = null
+                for ((k, stage) in stages.withIndex()) {
+                    if (n < stage.lineFrom || n >= stage.lineTo) continue
+                    val to = onward[k + 1] ?: AnnotationFlow.Destination(indices[k + 1], pages[k + 1], geoms[k + 1], 0f, 0f).also { onward[k + 1] = it }
+                    place = WordMarks.Place(to, plans[k + 1], stage.textBaseline + (n - stage.lineFrom) * plan.leading, plan.fontSize)
+                }
+                place
+            }
+        }
+
         // 1. Each page's content anew, with what moves on it moved and what leaves it taken out.
         val contents = arrayOfNulls<PageContent>(count)
         val exports = ArrayList<List<FlowWriter.Piece>>(count)
@@ -776,7 +812,7 @@ internal class ParagraphFlow(
             if (outOf.size != flow.overflow.size) {
                 throw PdfEditException(PdfEditException.Reason.FAILED, "Not everything that leaves page ${indices[i] + 1} has a page to go to")
             }
-            val follows = Followers(survey, flow, stay, outOf)
+            val follows = Followers(survey, flow, stay, outOf, if (i == 0) marks else null)
             followers[i] = follows
 
             if (i == 0) for (line in p.lines) for (g in line.glyphs) writer.delete(g)
@@ -843,7 +879,6 @@ internal class ParagraphFlow(
         }
 
         // 3. The new text: on the paragraph's page, and the lines that go on on the pages behind it.
-        val lines = prepared.lines
         if (prepared.kept > 0) {
             val content = contents[0]!!
             prepared.setter.write(
@@ -854,13 +889,8 @@ internal class ParagraphFlow(
         for ((n, stage) in stages.withIndex()) {
             if (stage.lineTo <= stage.lineFrom) continue
             val content = contents[n + 1]!!
-            val there = if (stage.dx == 0f) plan else ParagraphEditor.Plan(
-                plan.frame, plan.style, plan.color, plan.fontSize, plan.leading, plan.alignment,
-                plan.firstLeft + stage.dx, plan.bodyLeft + stage.dx, plan.right + stage.dx, plan.centre + stage.dx,
-                plan.halfWidth, plan.leftLimit + stage.dx, plan.firstBaseline, plan.bottomLimit, plan.descent,
-            )
             prepared.setter.write(
-                content.tokens, content.resources, geoms[n + 1], there, lines, stage.lineFrom, stage.lineTo,
+                content.tokens, content.resources, geoms[n + 1], plans[n + 1], lines, stage.lineFrom, stage.lineTo,
                 plan.fontSize, { stage.textBaseline + (it - stage.lineFrom) * plan.leading },
             )
         }

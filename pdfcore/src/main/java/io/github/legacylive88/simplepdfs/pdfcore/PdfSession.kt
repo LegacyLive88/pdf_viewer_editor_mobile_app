@@ -9,6 +9,7 @@ import com.tom_roush.pdfbox.io.RandomAccessBufferedFileInputStream
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.pdmodel.encryption.InvalidPasswordException
 import com.tom_roush.pdfbox.pdmodel.font.PDType1Font
+import io.github.legacylive88.simplepdfs.pdfcore.internal.AnnotationFlow
 import io.github.legacylive88.simplepdfs.pdfcore.internal.BoxMark
 import io.github.legacylive88.simplepdfs.pdfcore.internal.BundledFontMapper
 import io.github.legacylive88.simplepdfs.pdfcore.internal.Exporter
@@ -29,6 +30,8 @@ import io.github.legacylive88.simplepdfs.pdfcore.internal.PageText
 import io.github.legacylive88.simplepdfs.pdfcore.internal.PageTree
 import io.github.legacylive88.simplepdfs.pdfcore.internal.ParagraphEditor
 import io.github.legacylive88.simplepdfs.pdfcore.internal.ParagraphFlow
+import io.github.legacylive88.simplepdfs.pdfcore.internal.TextLayout
+import io.github.legacylive88.simplepdfs.pdfcore.internal.WordMarks
 import java.io.BufferedOutputStream
 import java.io.Closeable
 import java.io.File
@@ -564,6 +567,12 @@ class PdfSession private constructor(
         return transact(EditKind.PARAGRAPH_EDITED, pageIndex) {
             val outcome = editor.replace(edited, newText)
             val page = doc.getPage(pageIndex)
+            // What was marked on the paragraph's words is put on those words where they stand now.
+            val marked = ArrayList<Quad>()
+            val marks = WordMarks(before, edited, outcome.text, outcome.lines, outcome.measure) { n ->
+                WordMarks.Place(null, outcome.plan, outcome.plan.firstBaseline + n * outcome.leading, outcome.size)
+            }
+            dirty.addAll(AnnotationFlow.follow(doc, page, pageIndex, before.geom, marks) { _, box -> marked.add(box) })
             dirty.add(page.cosObject)
             revisions[pageIndex]++
             textCache.remove(pageIndex)
@@ -572,6 +581,7 @@ class PdfSession private constructor(
             val area = ArrayList(oldArea)
             val written = after.glyphs.filter { it.ctx == 0 && it.op >= outcome.originalOperatorCount }
             boundsOf(written)?.let { area.add(it) }
+            area.addAll(marked)
             val largestType = maxOf(
                 edited.lines.maxOf { line -> line.glyphs.maxOfOrNull { it.size } ?: 0f },
                 written.maxOfOrNull { it.size } ?: 0f,
@@ -958,7 +968,13 @@ class PdfSession private constructor(
         return if (right < left) null else Quad(left, top, right, top, right, bottom, left, bottom)
     }
 
-    private fun normalise(s: String): String = s.trim().replace(Regex("\\s+"), " ")
+    /**
+     * Text as it is compared to tell whether a paragraph was changed. How much space stands
+     * between two words makes no difference – it is set as one space anyway. A new line that
+     * was begun does: it is kept when the text is set.
+     */
+    private fun normalise(s: String): String =
+        TextLayout.sanitize(s).trim('\n', ' ').split('\n').joinToString("\n") { it.trim().replace(Regex(" +"), " ") }
 
     /**
      * Safety net for the content-stream rewrite: every glyph that was *not* part of the edited

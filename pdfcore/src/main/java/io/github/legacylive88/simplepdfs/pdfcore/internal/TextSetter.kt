@@ -100,13 +100,7 @@ internal class TextSetter(
         for (index in from until to) {
             val line = lines[index]
             if (line.words.isEmpty()) continue
-            val natural = line.width * size
-            val avail = lineWidth(plan, index)
-            val start = when (plan.alignment) {
-                Alignment.LEFT, Alignment.JUSTIFIED -> if (index == 0) plan.firstLeft else plan.bodyLeft
-                Alignment.RIGHT -> plan.right - natural
-                Alignment.CENTER -> plan.centre - natural / 2f
-            }
+            val start = startOf(plan, line, index, size)
             val v = baseline(index)
             val dx = f.x(start, v).toDouble()
             val dy = f.y(start, v).toDouble()
@@ -115,15 +109,7 @@ internal class TextSetter(
             out.add(COSFloat(d2u.x(dx, dy).toFloat())); out.add(COSFloat(d2u.y(dx, dy).toFloat()))
             out.add(op("Tm"))
 
-            // Justified text: share the slack between the word spaces (never on a last line, and
-            // not when it would tear the line apart).
-            var extraPerSpace = 0f
-            if (plan.alignment == Alignment.JUSTIFIED && !line.last && line.spaces > 0) {
-                val slack = avail - natural
-                val each = slack / line.spaces
-                if (each > 0f && each <= ParagraphEditor.MAX_JUSTIFY_STRETCH * size) extraPerSpace = each
-            }
-            val adjustment = -extraPerSpace * 1000f / size
+            val adjustment = -stretchOf(plan, line, index, size) * 1000f / size
 
             val s = line.text
             var array = COSArray()
@@ -196,6 +182,24 @@ internal class TextSetter(
             Alignment.LEFT, Alignment.JUSTIFIED -> plan.right - (if (index == 0) plan.firstLeft else plan.bodyLeft)
             Alignment.RIGHT -> plan.right - plan.leftLimit
             Alignment.CENTER -> 2f * plan.halfWidth
+        }
+
+        /** Where [line], line [index] of a paragraph, begins along its baseline when set at [size] points. */
+        fun startOf(plan: ParagraphEditor.Plan, line: TextLayout.Line, index: Int, size: Float): Float = when (plan.alignment) {
+            Alignment.LEFT, Alignment.JUSTIFIED -> if (index == 0) plan.firstLeft else plan.bodyLeft
+            Alignment.RIGHT -> plan.right - line.width * size
+            Alignment.CENTER -> plan.centre - line.width * size / 2f
+        }
+
+        /**
+         * By how much each space between the words of [line] is widened so that the line fills
+         * its width. More than nothing only in justified text, never on a last line, and not
+         * when it would tear the line apart.
+         */
+        fun stretchOf(plan: ParagraphEditor.Plan, line: TextLayout.Line, index: Int, size: Float): Float {
+            if (plan.alignment != Alignment.JUSTIFIED || line.last || line.spaces == 0) return 0f
+            val each = (lineWidth(plan, index) - line.width * size) / line.spaces
+            return if (each > 0f && each <= ParagraphEditor.MAX_JUSTIFY_STRETCH * size) each else 0f
         }
     }
 }

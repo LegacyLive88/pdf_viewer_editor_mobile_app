@@ -614,6 +614,19 @@ def make_a4():
     ], out("a4_turned.pdf"))
 
 
+def make_hyphen():
+    # hyphen.pdf: a paragraph in which words are parted at the ends of lines, as books and
+    # newspapers set them: the hyphen is on the page and not in the word ("reno-" / "vation"
+    # is "renovation"). The third line ends with a hyphen that does belong to its word: a
+    # capital letter follows ("Anglo-" / "Saxon").
+    lines = ["The committee was glad to see that the reno-",
+             "vation of the boathouse had gone well, and con-",
+             "gratulated the builders on their work. The Anglo-",
+             "Saxon rowing week will be held there next year."]
+    raw_document([{"content": para_stream(lines, 72, 720) + para_stream(["A line below the paragraph."], 72, 630)}],
+                 out("hyphen.pdf"))
+
+
 def make_raw():
     # rotated.pdf: same content on pages rotated 0/90/180/270, plus crop box and media box offsets
     content = (para_stream(["Rotated page text line one", "and a second line below it."], 72, 700)
@@ -630,6 +643,7 @@ def make_raw():
     ], out("rotated.pdf"))
 
     make_a4()
+    make_hyphen()
 
     # operators.pdf: the less common ways of showing text
     p1 = "\n".join([

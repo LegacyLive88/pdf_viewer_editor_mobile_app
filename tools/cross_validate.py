@@ -23,6 +23,9 @@ PdfTestBase.publish) that states what must be true:
                        page of the original - or just one, on a page named in new_pages
     highlights         expected highlight boxes, "page:left,top,right,bottom" in display space
     highlight_count    number of highlight annotations per page
+    marked             boxes of marks that must lie on certain words:
+                       "page|kind|left,top,right,bottom|words" (display space); kind is
+                       Highlight, Underline, StrikeOut, Squiggly or Link
     original           file whose bytes the artifact must start with (incremental save)
     changed_areas      boxes "page:left,top,right,bottom" where an edit removed or put text
     moved_areas        boxes "page:left,top,right,bottom:down" (display space, as the page was):
@@ -69,6 +72,14 @@ Checks per artifact:
     computed with PDFium's own page-to-device mapping, so page rotation and crop boxes are
     verified independently of the engine's geometry code
   * rendered with PDFium, each highlight box is actually tinted and the text in it is still dark
+  * a mark that must lie on certain words (after the paragraph under it was edited): PDFium
+    has an annotation of that kind with a box at that place, MuPDF has one whose rectangle
+    holds it, and the characters each of the two reads inside the box - those whose middle
+    is in it, placed with the program's own mapping of the page - spell exactly those words:
+    no letter of a neighbouring word is in the box and none of its own is outside. Drawn
+    with and without annotations by both, the box is tinted (a highlight) or has a line
+    along it (an underline, a strike-out, a squiggly line) - also where the mark's own
+    drawing was made by the engine and not left to the viewer
   * rendered with PDFium, an edited page is pixel-identical to the original everywhere outside
     the edited area, and pages listed as unchanged are identical altogether
   * rendered with PDFium, MuPDF and Poppler, what an edit moved looks at its new place exactly
@@ -190,6 +201,7 @@ outlines_checked = 0
 moves_checked = 0
 carries_checked = 0
 texts_counted = 0
+marks_checked = 0
 
 
 def norm(s):
@@ -249,6 +261,154 @@ def pdfium_highlights(doc, i):
             raw.FPDFPage_CloseAnnot(annot)
     page.close()
     return count, boxes
+
+
+MARK_KINDS = {
+    "Highlight": raw.FPDF_ANNOT_HIGHLIGHT, "Underline": raw.FPDF_ANNOT_UNDERLINE,
+    "StrikeOut": raw.FPDF_ANNOT_STRIKEOUT, "Squiggly": raw.FPDF_ANNOT_SQUIGGLY, "Link": raw.FPDF_ANNOT_LINK,
+}
+
+
+def pdfium_marks(doc, i, kind):
+    """The boxes (left, top, right, bottom in display space) of every annotation of one kind on a
+    page as PDFium has it: one for each line it marks, or its rectangle when it has only that."""
+    page = doc[i]
+    w, h = page.get_size()
+    boxes = []
+    for a in range(raw.FPDFPage_GetAnnotCount(page.raw)):
+        annot = raw.FPDFPage_GetAnnot(page.raw, a)
+        try:
+            if raw.FPDFAnnot_GetSubtype(annot) != MARK_KINDS[kind]:
+                continue
+            corners = []
+            n = raw.FPDFAnnot_CountAttachmentPoints(annot) if raw.FPDFAnnot_HasAttachmentPoints(annot) else 0
+            for q in range(n):
+                qp = raw.FS_QUADPOINTSF()
+                raw.FPDFAnnot_GetAttachmentPoints(annot, q, ctypes.byref(qp))
+                corners.append(((qp.x1, qp.y1), (qp.x2, qp.y2), (qp.x3, qp.y3), (qp.x4, qp.y4)))
+            if not corners:
+                rect = raw.FS_RECTF()
+                raw.FPDFAnnot_GetRect(annot, ctypes.byref(rect))
+                corners.append(((rect.left, rect.top), (rect.right, rect.bottom)))
+            for points in corners:
+                pts = [to_display(page, w, h, x, y) for x, y in points]
+                boxes.append((min(p[0] for p in pts), min(p[1] for p in pts), max(p[0] for p in pts), max(p[1] for p in pts)))
+        finally:
+            raw.FPDFPage_CloseAnnot(annot)
+    page.close()
+    return boxes
+
+
+def pdfium_chars_in(doc, i, box):
+    """What PDFium reads inside a box (display space): the characters whose middle is in it."""
+    page = doc[i]
+    w, h = page.get_size()
+    tp = page.get_textpage()
+    out = []
+    try:
+        left, right, bottom, top = ctypes.c_double(), ctypes.c_double(), ctypes.c_double(), ctypes.c_double()
+        for k in range(raw.FPDFText_CountChars(tp.raw)):
+            ch = chr(raw.FPDFText_GetUnicode(tp.raw, k))
+            if ch.isspace() or ord(ch) < 32 or ord(ch) == 0xFFFE:
+                continue
+            if not raw.FPDFText_GetCharBox(tp.raw, k, ctypes.byref(left), ctypes.byref(right), ctypes.byref(bottom), ctypes.byref(top)):
+                continue
+            x, y = to_display(page, w, h, (left.value + right.value) / 2, (bottom.value + top.value) / 2)
+            if box[0] <= x <= box[2] and box[1] <= y <= box[3]:
+                out.append(ch)
+    finally:
+        tp.close()
+        page.close()
+    return "".join(out)
+
+
+def mupdf_chars_in(mu_page, box):
+    """What MuPDF reads inside a box (display space): the characters whose middle is in it.
+    (PyMuPDF gives places on the page as it is before it is turned; its own matrix turns them.)"""
+    turn = mu_page.rotation_matrix
+    out = []
+    for block in mu_page.get_text("rawdict")["blocks"]:
+        for line in block.get("lines", []):
+            for span in line["spans"]:
+                for c in span["chars"]:
+                    if c["c"].isspace():
+                        continue
+                    x0, y0, x1, y1 = c["bbox"]
+                    p = pymupdf.Point((x0 + x1) / 2, (y0 + y1) / 2) * turn
+                    if box[0] <= p.x <= box[2] and box[1] <= p.y <= box[3]:
+                        out.append(c["c"])
+    return "".join(out)
+
+
+def mupdf_marks(mu_page, kind):
+    """The rectangle (display space) of every annotation of one kind on a page as MuPDF has it."""
+    if kind == "Link":
+        rects = [pymupdf.Rect(link["from"]) for link in mu_page.get_links()]
+    else:
+        rects = [a.rect for a in (mu_page.annots() or []) if a.type[1] == kind]
+    out = []
+    for r in rects:
+        r = (r * mu_page.rotation_matrix).normalize()
+        out.append((r.x0, r.y0, r.x1, r.y1))
+    return out
+
+
+def check_marked(name, items, doc, mu):
+    """See "a mark that must lie on certain words" in the header."""
+    global marks_checked
+    drawn = {}
+
+    def drawings(i):
+        if i not in drawn:
+            def mupdf(annots):
+                pix = mu[i].get_pixmap(matrix=pymupdf.Matrix(SCALE, SCALE), alpha=False, annots=annots)
+                return np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)[:, :, :3].copy()
+            drawn[i] = {"PDFium": (render(doc, i, True), render(doc, i, False)), "MuPDF": (mupdf(True), mupdf(False))}
+        return drawn[i]
+
+    for item in items:
+        page_s, kind, box_s, words = item.split("|", 3)
+        i = int(page_s)
+        box = tuple(float(v) for v in box_s.split(","))
+        where = "page %d: %s at %s" % (i, kind.lower(), box_s)
+        marks_checked += 1
+        # --- there is such a mark there
+        found = pdfium_marks(doc, i, kind)
+        if not any(all(abs(a[k] - box[k]) <= 0.6 for k in range(4)) for a in found):
+            fail(name, "%s: PDFium has no such box (it has %s)" % (where, [tuple(round(v, 1) for v in a) for a in found]))
+        held = mupdf_marks(mu[i], kind)
+        if not any(a[0] - 0.6 <= box[0] and a[1] - 0.6 <= box[1] and a[2] + 0.6 >= box[2] and a[3] + 0.6 >= box[3] for a in held):
+            fail(name, "%s: MuPDF has none whose rectangle holds it (it has %s)" % (where, [tuple(round(v, 1) for v in a) for a in held]))
+        # --- and these words are in it, no letter more and none less
+        for engine, read in (("PDFium", pdfium_chars_in(doc, i, box)), ("MuPDF", mupdf_chars_in(mu[i], box))):
+            if norm(read) != norm(words):
+                fail(name, "%s: %s reads %r in it, expected %r" % (where, engine, read, words))
+        # --- and it is drawn there
+        if kind == "Link":
+            continue
+        for engine, (with_annots, without) in drawings(i).items():
+            l, t, r, b = [int(round(v * SCALE)) for v in box]
+            l, t = max(l, 0), max(t, 0)
+            r, b = min(r, with_annots.shape[1]), min(b, with_annots.shape[0])
+            if r - l < 3 or b - t < 3:
+                fail(name, "%s: the box is empty on the page %s draws" % (where, engine))
+                continue
+            region = with_annots[t:b, l:r, :3].astype(np.int32)
+            plain = without[t:b, l:r, :3].astype(np.int32)
+            changed = np.abs(region - plain).sum(axis=2) > 40
+            if kind == "Highlight":
+                background = plain.min(axis=2) > 235
+                inner = np.zeros_like(background)
+                inner[1:-1, 1:-1] = True
+                ratio = (changed & background & inner).sum() / max((background & inner).sum(), 1)
+                if ratio < 0.85:
+                    fail(name, "%s: only %.0f%% of it is tinted as %s draws it" % (where, ratio * 100, engine))
+            else:
+                # a line along the box, whichever way its text runs: nearly every column
+                # (or row) of the box has some of it
+                along = max(changed.any(axis=0).mean(), changed.any(axis=1).mean())
+                if along < 0.8:
+                    fail(name, "%s: %s draws a line along only %.0f%% of it" % (where, engine, along * 100))
 
 
 def render(doc, i, annots):
@@ -871,6 +1031,9 @@ def check(json_path):
             elif (region[ink].max(axis=1) < 140).mean() < 0.9:
                 fail(name, "page %d: text under highlight box %s is no longer dark" % (i, box))
 
+    if spec.get("marked"):
+        check_marked(name, spec["marked"], doc, mu)
+
     # --- nothing else on the page changed -----------------------------------------------------
     areas = {}
     for item in spec.get("changed_areas", []):
@@ -1387,6 +1550,9 @@ def main():
               % (carries_checked, " and Poppler" if PDFTOPPM else ""))
     if texts_counted:
         print("Text that left a page or came to one counted before and after: %d counts." % texts_counted)
+    if marks_checked:
+        print("Marks on edited paragraphs: %d boxes, each found, read (the words in it) and looked at as drawn with PDFium and MuPDF."
+              % marks_checked)
     if pictures_checked:
         print("%d placed pictures looked at as the app looks at a signature (refused above %.0f%%); furthest off where placed: %s; "
               "looked for a pixel around: %s." % (

@@ -467,7 +467,9 @@ into the file immediately.
 - **Remove highlight** removes highlighting *from the selected text only*: a longer highlight
   is trimmed or split, not deleted. It also works on highlights made in other apps. Leftovers
   thinner than a character (padding of other apps' highlights) are dropped.
-- Other markup (underline, strike-out, squiggly) is displayed but never changed.
+- Other markup (underline, strike-out, squiggly) is displayed; selecting never changes it.
+  (When the paragraph under it is edited it stays on its words, like a highlight: feature 13,
+  "What is marked on the paragraph".)
 - If the document's author disallowed copying, the selection can be shown but Copy explains
   why it does nothing. Encrypted documents cannot be highlighted (see "Saving").
 
@@ -550,7 +552,10 @@ paragraph's text. **Save** replaces the paragraph in the PDF, immediately and in
   inside the editor, so the text can be corrected. Liberation covers Latin, Greek and
   Cyrillic; DejaVu Sans supplies many symbols.
 - Line breaks typed in the editor are kept; tabs become four spaces.
-- Saving unchanged text writes nothing.
+- Saving unchanged text writes nothing. Text that differs only in how many spaces stand
+  between two words is unchanged; a line break that was put in or taken out is a change.
+  (Up to 1.1 a paragraph in which nothing was typed but a line break counted as unchanged,
+  and the line break was lost.)
 - An empty text deletes the paragraph.
 - Words hyphenated across lines are shown re-joined in the editor.
 - Not editable, each with its own message: text of a scan's OCR layer (invisible text);
@@ -564,8 +569,10 @@ paragraph's text. **Save** replaces the paragraph in the PDF, immediately and in
   It is right for ordinary documents and can be wrong for unusual layouts: a table row may be
   taken as one paragraph, or two separate short lines as one. The editor shows exactly what
   will be replaced, so a wrong guess is visible before saving.
-- Decorations drawn separately from the text (underlines, link boxes, coloured backgrounds)
-  stay where they were.
+- Decorations that are *drawn into the page* separately from the text (an underline that is
+  a drawn line, a box drawn round a link, a coloured background) stay where they were. Marks
+  that lie *on* the page as annotations – highlights, underlines, strike-outs, squiggly
+  lines and links – stay on their words (feature 13, "What is marked on the paragraph").
 - In tagged (accessible) PDFs the new text is not added to the structure tree.
 
 **Should be tested**
@@ -1967,10 +1974,11 @@ Every step can be taken back with **Undo**.
 ## 13. A longer or shorter paragraph moves what is below it, and what no longer fits goes on to the next page
 
 > **Where this stands.** The engine does everything described here, and every test named
-> below runs against it. The app does not use it yet: it still asks the engine to change a
-> paragraph in the room it has (`reflow = false`, feature 6 as it was). It is switched on in
-> the app in the next step, together with the app's own check of saved pages, its messages
-> and the device tests.
+> below runs against it. The app does not use the moving yet: it still asks the engine to
+> change a paragraph in the room it has (`reflow = false`, feature 6 as it was). It is
+> switched on in the app in the next step, together with the app's own check of saved pages,
+> its messages and the device tests. One part works in the app already, because it needs no
+> moving: what is marked on a paragraph stays on its words when the paragraph is edited.
 
 **What it does.** When the new text of a paragraph takes up more lines than the old, what is
 below it on the page goes down by the difference; when it takes up fewer, what is below comes
@@ -2005,6 +2013,16 @@ longer or shorter. What does not move: what every page has (running heads and fe
 numbers and the rules beside them), what is as large as the page (a ground, a border), text
 that runs up the margin, a column beside the one that was edited, a picture the text runs
 beside, what stands by itself in the margin at the foot.
+
+**What is marked on the paragraph stays on its words.** A highlight, an underline, a
+strike-out, a squiggly line and a link are boxes that lie on a page; nothing in the file ties
+them to the words under them. When the paragraph is edited, its words stand elsewhere
+afterwards – further along the line, on another line, on the next page – and some of them
+are other words. Each mark is put round the same words where they stand now: one box for
+each line they stand on, as high as it was and in its colour. Words typed in between marked
+words are marked, words typed in front of the first or behind the last are not, and a mark
+whose words were all taken out is taken away. This happens in every edit of a paragraph,
+whether anything below it moves or not (so also with `reflow = false`).
 
 `PdfSession.replaceParagraph` reports what happened in `ParagraphEditResult.flow`:
 `MOVED` (with `movedBy`, in points, down when positive), `NOT_NEEDED` (as many lines as
@@ -2220,7 +2238,76 @@ own).
   cannot be told from them and stays as well (see the known limits). A stripe or bar that
   reaches across the page beyond the text is the page's too, however near the text it is.
 
+**Decisions: what is marked on the paragraph**
+- **Which marks.** Text markup – highlight, underline, strike-out, squiggly line – and
+  links: the annotations that mean *these words*. Whatever else lies on a paragraph (a note,
+  a stamp, a drawing, a field of a form) has a place and no words; it stays, or goes with
+  the line it lies on, as before.
+- **A box is the paragraph's when it covers letters of the paragraph and of nothing else.**
+  A letter counts when its middle is in the box, on a line the box overlaps by half its own
+  height or half the line's. A box that also covers other text – one rectangle drawn over
+  the end of one paragraph and the beginning of the next, a link round a whole block – is
+  not tied to this paragraph's words and is left as it is. A mark with a box for each line,
+  some on this paragraph and some on the next, is followed here and moved there.
+- **Which words are the same** is found by comparing the old text with the new, word by
+  word: the longest run of words that both have, in the same order, are the words that
+  stayed (`WordMarks.paired`; what both texts begin with and end with alike is taken first,
+  so the usual edit – a change in one place – costs nothing). A word is the same word with
+  a comma behind it or without, in a bracket or not, with a capital or without: "costs" is
+  "Costs,". From that, as in a word processor:
+  - a word that stayed keeps its mark, wherever it stands now;
+  - words put in *between* marked words are marked – the mark ran from the one to the
+    other, and still does;
+  - words put in in front of the first marked word or behind the last are not marked, and
+    neither is a comma or a bracket put beside it;
+  - words put in *the stead of* marked words are marked. Where several words were replaced
+    by others and only some of them were marked, each new word stands for its share of the
+    old ones, in their order, and is marked when at least half of that share was: one word
+    in the stead of two marked words and a third is marked; one word in the stead of a
+    whole sentence that had a marked word in it is not;
+  - a mark that began or ended inside a word (a box drawn by hand) begins or ends at the
+    same letter.
+- **A mark whose words are all gone is taken away**, and with it the window its note opens
+  in and the replies to it. Left on the page, it would mark whatever stands there now. Undo
+  brings all of it back.
+- **One box for each line.** Where the marked words stand on two lines now, the mark has two
+  boxes; where they have come to stand on one, one. Text markup stays one annotation. A
+  link that has only a rectangle – most links – cannot go round the end of a line: it
+  becomes one link for each line, all leading where it led. A link that has a box for each
+  line stays one link, and its outline keeps the margin it had round its boxes.
+- **Where the page ends between marked words** the mark is parted: an annotation lies on one
+  page, so there is one on each – as for marks that go on with lines that were only moved.
+- **Height and reach are kept.** How far the box rose above the baseline and dropped below
+  it, and how far it reached beyond its first and last letter (up to half the size of the
+  type: a box drawn to the edge of the column was not drawn round its words), are taken
+  from the boxes it had, and made smaller with the type where that was made smaller.
+  Colour, opacity, author and note stay as they are.
+- **The mark is drawn anew for the boxes it has**: a highlight as this app draws one (the
+  boxes filled in its colour, the text showing through), an underline as a line just under
+  the baseline, a strike-out as a line through the middle of the small letters, a squiggly
+  line as a zigzag under the baseline – in the mark's colour, a fifteenth of the box's
+  height thick. What it looked like before was drawn for the boxes it had. Most viewers
+  would draw a mark that has no drawing of its own from its boxes, but not every one does,
+  and not all alike; so none is left without.
+- **The new boxes are worked out, not measured**: from the lines as they were set – where
+  each begins (`TextSetter.startOf`), the widths of its characters in the font they were
+  written in, the stretch of a justified line – along the direction the paragraph runs, so
+  also on pages that are shown turned. The tests then measure: they read the page again and
+  ask which words lie under each box.
+- **Where the paragraph's text cannot be tied to its letters one for one** – what the editor
+  showed is not what the letters on the page spell out, character for character – nothing
+  is followed, and marks stay where they were, as in 1.1. Better no change than a mark on a
+  guess.
+- **Words parted at the end of a line** ("reno-" / "vation") are one word in the text; the
+  hyphen is on the page only. A mark over both parts is one box round the whole word
+  afterwards, a mark over one part lies on those letters of it.
+
 **Assumptions**
+- A mark means the words under it and not the place on the page: when the words move, the
+  reader wants the mark on the words.
+- Who types between two marked words wants the new words marked; who types beside a mark
+  does not.
+- A box that covers letters of two paragraphs was not drawn round the words of either.
 - What is told from geometry alone can be wrong. The rules are chosen so that a wrong
   reading leaves things where they are rather than moving the wrong ones.
 - What stands more than three empty lines below the text above it was put where it is, not
@@ -2259,8 +2346,20 @@ own).
   what stood there has moved down or on to the next page.
 - In a tagged (accessible) document, what was moved is not described anew for screen readers.
 - When a column gets shorter, what stands under both columns stays where it is.
-- Marks on the edited paragraph itself (a highlight on its words) stay where they were; the
-  words under them are new.
+- **Marks follow words in the edited paragraph only**, and only text markup and links do.
+  A note, a stamp, a drawing or a field of a form on the paragraph stays where it was or
+  goes down with the line it lay on. An underline or a coloured ground that is drawn into
+  the page (not an annotation) stays where it was (feature 6).
+- A mark that had a look of its own – an underline twice as thick, a highlight with rounded
+  ends – is drawn in the plain look afterwards.
+- A link that comes to stand on two lines is two links: a screen reader announces it twice.
+- Where a sentence is written anew, marks on single words in it are taken away rather than
+  put on a guess (the share rule above); marks on words that stayed are kept.
+- In a paragraph of more than some 1,400 words that is changed at both ends at once, the
+  words in between are not compared one by one (two million pairs at most): what stands
+  between the two changes counts as put in their stead.
+- A mark that the end of a page parted stays two when the text gets shorter again: text is
+  not brought back from the next page.
 - Something that stays and was drawn *after* text that moves (a stamp laid over it) is drawn
   before it afterwards. On pages where things do not lie on each other – nearly all – that
   changes nothing.
@@ -2322,6 +2421,16 @@ own).
   down.
 - That other PDF software shows what went to another page exactly as it showed it on the
   page it came from, shows an added page empty but for that, and counts the text once.
+- What is marked on the edited paragraph: marks that go along the line, to another line and
+  to another page; one box that becomes two and two that become one; words put in between,
+  beside and in the stead of marked words; words taken out, and all of them; punctuation
+  and capitals changed; a mark that ends inside a word; words parted at the end of a line;
+  each kind of markup, a hidden mark, marks made by other programs (boxes in either order
+  of corners, nothing but a rectangle); links with a rectangle and with a box for each
+  line; a note and a reply on a mark that goes; centred, right-aligned and justified text;
+  turned and cropped pages; type that was made smaller; a mark over two paragraphs; a box
+  over other text; undo of each step – and that other PDF software reads the same words
+  under each mark and draws it there.
 - The foot of the page. White space: one place, several, none; as many lines as leave one
   empty line, and one more; a frame that grows towards what is held; the paragraph itself
   going on; a page that takes lines in; a line to sign on and a signature on real pages,
@@ -2344,13 +2453,19 @@ own).
 | `FlowOverflowTest` (17) | engine | what no longer fits, on the report and on other documents. Onto the page that carries on: `whatNoLongerFitsOnAFullPageGoesOnAtTheHeadOfTheNext`, `aParagraphAtTheFootOfAFullPageGoesOnOnTheNextPage`. A page is added: `atTheEndOfTheDocumentAPageIsAddedForWhatNoLongerFits`, `onAPageThatEndsEarlyAParagraphThatNoLongerFitsGetsAPageOfItsOwn`, `aParagraphThatThePageEndPartsGoesOnOnThePageThatIsAdded`, `theParagraphItselfGoesOnOnThePageThatIsAddedAndWhatFollowedItKeepsItsDistance`, `aParagraphThatGrowsByHalfAPageTakesAPictureAndARuleAlong`. More than a page: `textOfMoreThanAPageGetsAsManyPagesAsItTakes`, `anEditMayAddTwentyPagesAndNoMore`. What lies on the page: `highlightsGoWithTheirLinesToTheNextPage` (one of them parted between two pages; a link), `aSignatureGoesDownWithTheTextAndOnToTheNextPage`. One edit after another: `aPageThatTookTextInTakesInMoreAndCanBeEditedOn`, `aParagraphThatGetsShorterDoesNotBringBackWhatWentOn`, `aSavedCopyOfADocumentThatGrewIsTheDocumentAsItIsShown`. The page that is added: `aPageThatIsAddedIsAsLargeAsThePageBeforeItWhereverThatPageBegins`, `aPageThatIsAddedTakesItsPlaceAmongThePagesTheirNumbersAndTheirBookmarks`. And `whenTheSaveIsTurnedDownNoPageIsAddedAndEveryPageIsAsItWas`. After each edit every page of the document is compared with what it was: each word and each drawn thing stayed, moved by the distance, left for the next page or came from the one before, and nothing else is there; each edit is undone to the byte |
 | `FlowBookTest` (7) | engine | a book of 25 pages with wider inner margins, chapters that end early and begin lower, a table on a page on its side, a plate with a white caption, and a page in two columns: `whatNoLongerFitsGoesFromPageToPageUntilAPageHasRoom`, `aParagraphThatEndedWithItsPageKeepsItsDistanceAndAChapterThatDidGetsAPage`, `aPageOfAnotherShapeOrKindIsNotWrittenOn`, `aChangeGoesThroughTheFullPagesThatFollowToTheEndOfTheBook`, `whereMoreThanEightPagesWouldChangeAPageIsAddedRightBehindTheParagraph`, `lightTextOnAPictureStaysOnIt`, `columnsOfAFullPageStayAsTheyAre` |
 | `FlowFootTest` (8) | engine | the foot of the page, on real pages. A document made for it (a full page with initials and a rule in the margin; the page it carries on to, which ends with a line to sign on and a signature on it; a letter signed on the last line of its page): `whatStandsInTheMarginStaysAndASignatureGoesWithItsLine`, `whiteSpaceAboveALineToSignOnIsUsedUpBeforeTheLineLeavesThePage` (as many lines as leave an empty line, then one more; each step undone). Put on a page with this app: `aSignatureAtTheFootOfAPageStaysThereWhileThereIsWhiteSpaceAboveIt`, `initialsPutInTheMarginOfAFullPageStayThereWhenItsTextGoesOn`. A form, a letter and a table that end with something under a short line: `linesToWriteOnInTheMarginGoWithTheirLabelAndAStripeAcrossTheFootStays` (and come up with it when the text gets shorter), `linesToWriteOnThatHaveNoRoomLeaveTogetherAndTakeTheirLabelAlong`, `aSignatureUnderTheClosingOfALetterGoesOnWithTheClosing`, `theRuleUnderTheLastRowOfATableGoesOnWithThatRow`. Switched off for a trial, the rules for labels make nine of these and of the planner's and the survey's tests fail |
-| `FlowSweepTest` (1) | engine | `everyParagraphOfEveryDocumentCanBeMadeLongerShorterAndEmptyAndThePageStaysInOrder`: in each of 36 test documents (all that open without a password), up to five paragraphs on each of four pages are made longer, shorter and (two of them) empty, and two of them much longer – some thirty lines, which no page has room for; about 860 edits. After each one every other word and every drawn thing of the page is where it was or lower by exactly `movedBy`, in the order it was read in, or has left the page; the page before is untouched; no moved block is drawn inside another; undo gives back the document as it was, page for page; no edit ends as `FAILED`. What each edit came to is written to `pdfcore/build/flow-sweep-edits.txt` |
+| `WordMarksTest` (15) | engine | what is marked on the edited paragraph. Every test reads the page again after the edit and asks which words lie under each box of each mark. Which words are the same: `wordsArePairedInTheirOrderAndAsManyAsCanBe`. Highlights: `aHighlightGoesWithItsWordsToAnotherLine`, `aHighlightOverTwoLinesIsOneBoxWhereItsWordsStandOnOneLineAndTwoAgainWhereTheyDoNot`, `wordsPutInBetweenMarkedWordsAreMarkedAndWordsPutInBesideThemAreNot` (also words put in their stead, and one taken out), `aMarkWhoseWordsAreTakenOutIsGoneAndTheOthersStay` (and all text replaced), `aMarkIsPartedWhereThePageEnds`, `aMarkThatRunsOnIntoTheNextParagraphIsFoundOnItsWordsInBoth`, `aMarkFollowsWhereTheParagraphIsNotMovedAndItsTypeIsMadeSmaller` (`reflow = false`), `aMarkOnAWordThatWasPartedAtTheEndOfALineIsOnTheWordWhereItStandsWhole` (and a mark on one part of such a word). However the paragraph is set: `marksFollowInCentredRightAlignedAndJustifiedText`, `marksFollowOnPagesThatAreShownTurned` (every quarter turn, cropped, a page that does not begin at 0, 0; along the line, then parted by its end). Links: `aLinkGoesWithItsWordsAndIsTwoWhereTheyStandOnTwoLines` (a link with a rectangle and one with a box for each line; their targets; the linked words taken out). Other programs' marks: `marksMadeElsewhereFollowTheirWords` (boxes in either order of corners, a rectangle only, an underline; boxes that end inside a word; a comma put behind the last marked word), `underlinesStrikeOutsAndHiddenMarksFollowAndWhatHangsOnAMarkGoesWithIt` (each is drawn where it is now; a highlight with a note window and a reply goes with its sentence), `aBoxThatLiesOnOtherTextAsWellIsNotThisParagraphsAndIsLeftAsItIs`. Steps are undone to the byte |
+| `FlowSweepTest` (1) | engine | `everyParagraphOfEveryDocumentCanBeMadeLongerShorterAndEmptyAndThePageStaysInOrder`: in each of 37 test documents (all that open without a password), up to five paragraphs on each of four pages are made longer, shorter and (two of them) empty, and two of them much longer – some thirty lines, which no page has room for; about 870 edits. After each one every other word and every drawn thing of the page is where it was or lower by exactly `movedBy`, in the order it was read in, or has left the page; the page before is untouched; no moved block is drawn inside another; undo gives back the document as it was, page for page; no edit ends as `FAILED`. What each edit came to is written to `pdfcore/build/flow-sweep-edits.txt` |
 | `ParagraphEditTest` | engine | the edits in place of feature 6, unchanged; `embeddedUnicodeAndType3FontsCanBeEdited` now also sees a line in a font of the document's own come up |
 | `ImagePlacementTest` | engine | `textOnASignedPageCanStillBeEditedHighlightedAndSignedAgain` edits in place (`reflow = false`): it counts what the page's own content draws, and a picture that was moved is drawn from a block |
-| cross-check | script | for 50 parts of pages that the tests say were moved, and for 28 parts that went on to another page, PDFium, MuPDF and Poppler each draw the part at its new place pixel for pixel as they drew it at the old one in the document before the edit. Outside the edited paragraph, the moved parts and what came in, the pages are pixel-identical to what they were; a page that was added is empty paper but for what went on to it; pages that were not changed are identical altogether, also when they are one place further on. Words that left a page or came to one are counted on both pages, before and after, in the text PDFium, MuPDF and Poppler read (12 counts) |
+| cross-check | script | for 50 parts of pages that the tests say were moved, and for 28 parts that went on to another page, PDFium, MuPDF and Poppler each draw the part at its new place pixel for pixel as they drew it at the old one in the document before the edit. Outside the edited paragraph, the moved parts and what came in, the pages are pixel-identical to what they were; a page that was added is empty paper but for what went on to it; pages that were not changed are identical altogether, also when they are one place further on. Words that left a page or came to one are counted on both pages, before and after, in the text PDFium, MuPDF and Poppler read (12 counts). For 44 boxes of marks on edited paragraphs (`marked`): PDFium has an annotation of that kind with a box at that place and MuPDF one whose rectangle holds it; the characters each of the two reads inside the box spell exactly the words the test expects, no letter more and none less; and drawn with and without annotations by both, the box is tinted (a highlight) or has a line along it (underline, strike-out, squiggly line) |
 
-Not tested yet, because not built yet: the app (messages, the page comparison after a save)
-and devices.
+In the app, today: `DocumentViewModelTest.aHighlightStaysOnItsWordsWhenItsParagraphIsEditedAndGoesWithThemWhenTheyAreTakenOut`
+– the highlight the screen draws lies on the same words after an edit made through the
+app, is gone from the screen and the file when its words are taken out, and is back after
+Undo.
+
+Not tested yet, because not built yet: moving in the app (messages, the page comparison
+after a save) and devices.
 
 ---
 

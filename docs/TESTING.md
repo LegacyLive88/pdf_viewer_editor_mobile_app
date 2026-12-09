@@ -10,7 +10,7 @@ There are four layers. Each catches things the others cannot.
 | Device tests | The real app on real Android: platform renderer, touch input, the file on disk | `./gradlew :app:connectedDebugAndroidTest` | emulator or phone |
 
 Everything except the device tests runs on any machine with a JDK, in a few minutes:
-343 engine tests and 230 app tests.
+358 engine tests and 231 app tests.
 
 ```bash
 ./gradlew :pdfcore:testDebugUnitTest :app:testDebugUnitTest
@@ -38,7 +38,8 @@ JVM tests using Robolectric, because PdfBox-Android needs Android classes.
 | `FlowOverflowTest` | 17 | what no longer fits on its page: on to the head of the page that carries on, which makes room; on to a page that is added – at the end of the document, between two pages, for a paragraph the page end parts, for the paragraph's own last lines, with a picture and a rule; text of more than a page and the limit of twenty; highlights and a link that go on, one highlight parted between two pages; a signature that goes down with the text and on; edits one after another, undo of each, nothing brought back; a saved copy; the added page's size, its place among the pages, page labels, bookmarks and links; a save that is turned down |
 | `FlowFootTest` | 8 | the foot of a page, on real pages: white space above a line to sign on is used up before that line leaves the page, and a signature put low on a page stays while there is white above it; initials, a rule and a stripe in the margin stay, a signature on its rule goes with it; lines to write on, a signature under the closing of a letter and the rule under the last row of a table go on with the short line they stand under, and come up with it; undo of each |
 | `FlowBookTest` | 7 | the same through a book of 25 pages: from page to page until a page has room, the margins of left and right pages, the end of a chapter, pages that are not written on (another size, a plate, a chapter opening, columns), through nine pages to the end of the book, the limit of eight pages, light text on a picture, columns at the foot of a full page |
-| `FlowSweepTest` | 1 | every test document: paragraphs made longer, shorter, empty and much longer than their page has room for, about 860 edits, each checked against everything else on its page and undone; writes `build/flow-sweep.txt` and `build/flow-sweep-edits.txt` |
+| `WordMarksTest` | 15 | what is marked on an edited paragraph stays on its words: highlights, underlines, strike-outs, squiggly lines and links that go along the line, to another line (one box becoming two, two becoming one) and to another page (parted where the page ends); words put in between, beside and in the stead of marked words; words taken out and marks that go with them, with their note window and replies; punctuation put beside a marked word; marks that end inside a word; words parted by a hyphen at the end of a line; centred, right-aligned and justified text; turned and cropped pages; type made smaller; marks made by other programs; a box over other text; how the other kinds are drawn afterwards; undo. Each test asks which words lie under each box after the edit |
+| `FlowSweepTest` | 1 | every test document: paragraphs made longer, shorter, empty and much longer than their page has room for, about 870 edits, each checked against everything else on its page and undone; writes `build/flow-sweep.txt` and `build/flow-sweep-edits.txt` |
 | `UndoTest` | 6 | every edit taken back to exactly the earlier bytes; editing on after an undo; stale handles; failed edits; edits of earlier sessions; file structures |
 | `PageOperationsTest` | 10 | deleting pages anywhere in the page tree; bookmarks, links, form fields and page numbering that referred to them; refusals and rollback; file structures; a large document |
 | `PageInsertTest` | 18 | adding the pages of another PDF: where they go, every kind of file on both sides, a long document, a document added to itself, a page listed twice, a place that sets rotation or crop for its pages; what comes along (links, form fields, layers) and what stays behind (bookmarks, attachments, structure, signatures); refusals and rollback |
@@ -60,6 +61,7 @@ each has its own habits:
 |---|---|---|
 | `basic`, `justified`, `columns`, `form_shared`, `big` | reportlab | plain text; justification by word spacing; two columns; nested and shared form XObjects, clipped text; 300 pages |
 | `operators`, `rotated`, `scan`, `tight` | hand-written | every text operator, leftover transforms, split streams; all rotations, crop/media box offsets; scans with and without OCR layer; tables and centred blocks |
+| `hyphen` | hand-written | a paragraph whose words are parted at the ends of lines ("reno-" / "vation", "con-" / "gratulated") – the hyphen is on the page and not in the word – and one line that ends with a hyphen which belongs to its word ("Anglo-" / "Saxon") |
 | `a4_turned` | hand-written | pages whose size is not a whole number of points – A4 is 595.276 × 841.89 – upright, turned each way, cropped, and with a media box that starts elsewhere. Android's renderer counts in whole points and, depending on its version, draws such pages a fraction of a percent smaller than they are; whatever is checked against its drawing by coordinates has to allow for that |
 | `lo_letter` | LibreOffice | embedded subset TrueType, kerned `TJ` arrays, lists, tables |
 | `chrome_article` | Chromium (Skia) | flipped, scaled top-level transform; composite fonts |
@@ -91,7 +93,7 @@ every fixture (dates, identifiers); to rebuild only some, call their functions, 
 
 | Class | Tests | Covers |
 |---|---|---|
-| `DocumentViewModelTest` | 49 | opening, working copies (what an earlier run left behind; a document's own while another screen of the app opens one), pages that are tapped before they have been measured, a renderer that counts pages in other units than the engine, the select gesture, copy/highlight/remove, paragraph editing, undo, deleting pages, adding a PDF, save copy and share (whole, some pages, after something was taken out), "Save as…", read-only sources, error messages, the notice for content that cannot be shown, a choice that arrives while the document is still being re-opened |
+| `DocumentViewModelTest` | 50 | opening, working copies (what an earlier run left behind; a document's own while another screen of the app opens one), pages that are tapped before they have been measured, a renderer that counts pages in other units than the engine, the select gesture, copy/highlight/remove, paragraph editing (and a highlight that stays on its words through it, goes with them and comes back with Undo), undo, deleting pages, adding a PDF, save copy and share (whole, some pages, after something was taken out), "Save as…", read-only sources, error messages, the notice for content that cannot be shown, a choice that arrives while the document is still being re-opened |
 | `PageRangeTest` | 3 | what counts as "pages X to Y" (digits of any script, order, limits) and how copies are named (plain JUnit) |
 | `DocumentSourceTest` | 9 | writing only the tail vs the whole file, cutting the end off for an undo, read-only detection, recent documents |
 | `SigningTest` | 16 | Sign from the first use to removing the signature: choosing a picture, errors, the tap, the user's file, sizes and placing again, warnings for what lies on top, refusals, read-only and protected documents, keeping the signature between sessions |
@@ -150,6 +152,14 @@ implementations that share no code with the engine:
 - **PDFium** reports each highlight at the expected place – computed with PDFium's own
   page-to-device mapping, which independently verifies rotation and crop-box handling – and
   when the page is rendered the box is tinted while the text in it is still dark;
+- a mark that must lie on certain words after the paragraph under it was edited (`marked`:
+  the kind of mark, its box, the words): **PDFium** has an annotation of that kind with a
+  box at that place, **MuPDF** one whose rectangle holds it, and the characters each of the
+  two reads *inside the box* – those whose middle is in it, placed with the program's own
+  mapping of the page, so turned and cropped pages are checked apart from the engine's
+  geometry – spell exactly those words: no letter of a neighbouring word and none missing.
+  Drawn with and without annotations by both, the box is tinted (a highlight) or has a line
+  along it (an underline, a strike-out, a squiggly line);
 - rendered by **PDFium**, an edited page is pixel-identical to the original everywhere outside
   the edited paragraph, and pages that were not edited are identical altogether;
 - where an edit **moved what is below the paragraph**, **PDFium, MuPDF and Poppler** each draw

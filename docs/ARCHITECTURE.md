@@ -27,6 +27,8 @@ that reads or changes the *content* of a PDF is done by an engine module that ha
 │ TextSetter, AnnotationFlow                                    │
 │                       what is below an edited paragraph moves │
 │                       with it                                 │
+│ WordMarks             what is marked on an edited paragraph   │
+│                       stays on its words                      │
 │ PageTree, PageRemoval taking pages out, and what pointed at   │
 │                       them                                    │
 │ GraphCopy, PageImport bringing in the pages of another PDF    │
@@ -176,7 +178,10 @@ in the stream.
 ## Highlights (`Markup`)
 
 A highlight is a standard `/Highlight` annotation with `/QuadPoints` and an appearance stream
-(multiply blend), so every other viewer shows it and any PDF editor can remove it. On screen
+(multiply blend), so every other viewer shows it and any PDF editor can remove it. The other
+kinds of text markup – underline, strike-out, squiggly line – are never made by the app, but
+when one has to be given other boxes (its paragraph was edited) it gets an appearance
+stream too: a line across each box. On screen
 the app draws markup itself on top of the page bitmap, because Android's renderer does not draw
 highlights (on any version, unless asked to on Android 15+; the app never asks, so a highlight
 is never drawn twice).
@@ -227,7 +232,32 @@ One edit goes through six small parts, each of which can be tested by itself:
 | `FlowPlanner` | pure geometry, no PDF: which boxes move, how far, which paths grow, what no longer fits (`FlowPlan.overflow`, with the label that leaves together with what stands under it: `overflowOf`), what stays after all because there is white space to use up (`FlowPlan.held`, `heldBack`), what a page does that takes lines in (`planIncoming`) – or a refusal with its reason |
 | `FlowWriter` | writes the content anew. Each glyph and each drawn thing is given a destination – stay, gone, a move on its page, or a place on another page – and the content is drawn once per destination through a copy that leaves out everything else |
 | `TextSetter` | wraps and writes the new text (shared with `ParagraphEditor`) |
-| `AnnotationFlow` | moves what lies on moved content: `/Rect`, `/QuadPoints` and the points of drawings; a highlight across lines that part is pulled apart with them. What lies on content that goes to another page goes there (out of one page's `/Annots`, into the other's, `/P` set anew); a highlight or link over lines of which only some go becomes two |
+| `AnnotationFlow` | moves what lies on moved content: `/Rect`, `/QuadPoints` and the points of drawings; a highlight across lines that part is pulled apart with them. What lies on content that goes to another page goes there (out of one page's `/Annots`, into the other's, `/P` set anew); a highlight or link over lines of which only some go becomes two. Text markup and links on the paragraph that was written anew are given boxes round their words where those stand now (`Follows.rewritten`), or taken out of the page with their note window and replies when the words are gone |
+| `WordMarks` | answers `Follows.rewritten` for one edit: which letters of the old paragraph a box covered, which words of the new text those are, and where they stand |
+
+**What is marked on the paragraph** (`WordMarks`, used by both ways of editing a paragraph:
+`ParagraphFlow.apply` and the edit in place in `PdfSession.replaceParagraph`). Three steps,
+none of which looks at the page after it was written:
+
+1. *From a box to characters.* The paragraph's text is put together from its lines exactly
+   as `LayoutAnalyzer.joinLines` does it, and every glyph is given the characters of that
+   text it stands for. A box covers the glyphs whose middle is in it. If the text put
+   together this way is not the paragraph's text, the step gives up and nothing is followed.
+2. *From old characters to new.* Both texts are cut into words; a word's identity is its
+   letters and figures in small letters (`core`). `paired` finds the longest common
+   subsequence of the two lists of words – after taking off what they begin and end with
+   alike – in a table of at most two million cells. A range of old characters becomes a
+   range of new ones by the rules in FEATURES.md → 13 (`mapped`, `into`, `share`).
+3. *From new characters to boxes.* Where each character of the new text stands is worked out
+   from the lines as `TextSetter` set them (`startOf`, `stretchOf`, the widths it measured);
+   a `Place` says for each line on which page, at which baseline and in which frame it
+   stands, which is how lines that went on to the next page are found. One box per line, in
+   the paragraph's own frame, so that it lies along the text on turned pages.
+
+`AnnotationFlow.found` writes the result: `/QuadPoints` and `/Rect`, a new appearance for
+text markup (`Markup.requad`: filled boxes for a highlight, a line for the other kinds),
+copies of the annotation for other pages and for the lines of a link that has only a
+rectangle.
 
 **How content is moved.** Operators are not taken out and put back elsewhere: what an
 operator draws depends on everything before it. Instead the content stream is copied into
