@@ -200,10 +200,34 @@ class ParagraphEditResult internal constructor(
     /** Why what is below the paragraph was left where it is; null unless [flow] is [TextFlow.LEFT_IN_PLACE]. */
     val flowObstacle: FlowObstacle? = null,
     /**
-     * How far what is below the paragraph was moved, in points down the page as displayed
-     * (negative: up). 0 unless [flow] is [TextFlow.MOVED].
+     * How far what is below the paragraph was moved on its page, in points down the page as
+     * displayed (negative: up). 0 unless [flow] is [TextFlow.MOVED] – and 0 as well when all
+     * that moved went on to the next page (see [lastPageChanged]).
      */
     val movedBy: Float = 0f,
+    /**
+     * The last page the edit changed: the paragraph's own page, or a later one when what no
+     * longer fitted on a page went on to the next. Every page from the paragraph's own to this
+     * one may look different now.
+     */
+    val lastPageChanged: Int = -1,
+    /**
+     * The number of the first page the edit added to the document to hold what no longer
+     * fitted; -1 when it added none. See [pagesAdded].
+     */
+    val pageAdded: Int = -1,
+    /**
+     * How many lines of the paragraph itself stand on the pages behind its own – at the head
+     * of the next page, and of further pages where they are more than a page holds – because
+     * its own page was full.
+     */
+    val linesOnNextPage: Int = 0,
+    /**
+     * How many pages the edit added: 0, mostly 1, more where the text that was put in is
+     * longer than a page. They follow each other from [pageAdded] to [lastPageChanged], and
+     * the pages behind them have each moved on by that many.
+     */
+    val pagesAdded: Int = 0,
 )
 
 /** What became of the things below a paragraph whose text was changed; see [PdfSession.replaceParagraph]. */
@@ -247,13 +271,19 @@ enum class FlowObstacle {
     /** The paragraph is in a frame or table that would have to grow past what is below or around it. */
     FRAME_FULL,
 
-    /** The page has no room for what would have to move down. */
+    /**
+     * The page is full, and what no longer fits cannot go on to another page: light text on a
+     * dark page, for one, which would not be seen on a page of its own.
+     */
     PAGE_FULL,
 
     /** The page's content is put together in a way that does not allow parts of it to be moved safely. */
     PAGE_LAYOUT,
 
-    /** Things would have to move further than can be trusted to look right. */
+    /**
+     * What no longer fits on the page would fill more pages than one edit may add (twenty),
+     * or holds something that is larger than a page.
+     */
     TOO_FAR,
 
     /** Moving was tried and its result did not pass the checks; it was taken back. */
@@ -348,6 +378,9 @@ class PageFrame(
  *   boxes (italics, accents, long descenders), and the larger the type the further.
  * @property picture set when the edit put a picture on the page: besides nothing having
  *   changed outside [area], the picture must be there
+ * @property previousIndex the number the page had in the document as it was. It differs from
+ *   [pageIndex] when the same edit put a page in before this one. [NEW_PAGE] for a page the
+ *   edit added: there is nothing to compare it with, and outside [area] it must be empty.
  */
 class PageChange(
     val pageIndex: Int,
@@ -357,7 +390,11 @@ class PageChange(
     val area: List<Quad>,
     val overhang: Float = MIN_OVERHANG,
     val picture: PlacedPicture? = null,
+    val previousIndex: Int = pageIndex,
 ) {
+    /** True for a page that the edit added to the document. */
+    val isNew: Boolean get() = previousIndex == NEW_PAGE
+
     companion object {
         /** Overhang assumed for ordinary text sizes, in points. */
         const val MIN_OVERHANG = 6f
@@ -367,6 +404,9 @@ class PageChange(
 
         /** Overhang allowed for type of the given em size (points). */
         fun overhangFor(fontSize: Float): Float = (fontSize * 0.35f).coerceIn(MIN_OVERHANG, MAX_OVERHANG)
+
+        /** [previousIndex] of a page that was not there before. */
+        const val NEW_PAGE = -1
     }
 }
 
@@ -418,8 +458,8 @@ class CopiedPage(val source: java.io.File, val sourcePage: Int, val page: Int)
  * What a newly written file has to satisfy before the engine accepts it.
  *
  * @property expectedPageCount number of pages the file must have
- * @property changes pages whose own content or annotations were changed (same page number
- *   before and after)
+ * @property changes pages whose own content or annotations were changed, and pages the edit
+ *   added (see [PageChange.previousIndex])
  * @property unchanged pages that only moved, or did not change at all, and must look the same
  * @property copied pages that came from another document
  */

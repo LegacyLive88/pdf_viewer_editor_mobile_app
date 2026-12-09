@@ -144,22 +144,6 @@ class ParagraphFlowTest : FlowTestBase() {
     }
 
     @Test
-    fun onAFullPageTheParagraphIsEditedInTheRoomItHas() {
-        // The last line of page 1 stands where the text of this document ends: nothing can
-        // go further down. (Taking what no longer fits to the next page is the next step.)
-        val s = open("flow.pdf")
-        val bravo = paragraphWith(s, 0, "Bravo:")
-        val before = record(s, 0)
-        val result = s.replaceParagraph(bravo, bravo.text + more)
-        assertTrue(result.changed)
-        assertEquals(TextFlow.LEFT_IN_PLACE, result.flow)
-        assertEquals(FlowObstacle.PAGE_FULL, result.flowObstacle)
-        assertEquals(0f, result.movedBy, 0f)
-        assertFlowed(before, record(s, 0), bravo, 0f, nothing)
-        assertEquals(Pair(0, false), flowBlocks(s.currentFile, 0))
-    }
-
-    @Test
     fun whatEveryPageHasIsEditedWhereItIs() {
         val s = open("flow.pdf")
         val head = paragraphWith(s, 0, "Riverside")

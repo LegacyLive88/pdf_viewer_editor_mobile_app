@@ -58,6 +58,24 @@ class FlowPlannerTest {
 
     private fun plan(id: Int, lines: Int, page: FlowPage = page()): FlowPlan = FlowPlanner.plan(page, request(id, lines))
 
+    /** The paragraph [id] gets more lines than the page has room for: [here] of them stand on this page. */
+    private fun goesOn(id: Int, here: Int): FlowRequest {
+        val own = items.filter { it.paragraph == id }
+        val first = own.minOf { it.baseline }
+        return FlowRequest(
+            id, own.minOf { it.left }, own.minOf { it.top }, own.maxOf { it.right }, first, own.maxOf { it.baseline }, own[0].size,
+            first + 14f * (here - 1), splits = true,
+        )
+    }
+
+    private fun refusalOf(request: FlowRequest): FlowRefusal = try {
+        FlowPlanner.plan(page(), request)
+        fail("the plan should have been refused")
+        throw IllegalStateException()
+    } catch (e: FlowRefused) {
+        e.why
+    }
+
     private fun refusal(id: Int, lines: Int, page: FlowPage = page()): FlowRefusal = try {
         FlowPlanner.plan(page, request(id, lines))
         fail("the plan should have been refused")
@@ -655,6 +673,143 @@ class FlowPlannerTest {
     }
 
     // ---------------------------------------------------------------------------------------------
+    // What no longer fits on the page
+    // ---------------------------------------------------------------------------------------------
+
+    @Test
+    fun aParagraphThatGoesOnOnTheNextPageTakesAllThatIsBelowItAlong() {
+        letter()
+        paragraph("d", 4, 744f, 3) // 744, 758, 772: the page is full
+        // "c" (214 to 256) gets forty lines: 214 + 39 x 14 = 760 is the last that fits above 772
+        val request = goesOn(3, 40)
+        val plan = FlowPlanner.plan(page(), request)
+        assertEquals("as far as the paragraph goes on this page", 760f - 256f, plan.shift, 0.001f)
+        assertEquals("all that is below it, however little", setOf("d1", "d2", "d3"), overflow(plan))
+        assertEquals(setOf("d1", "d2", "d3"), moved(plan))
+        // and also where nothing of it would have passed the last line by itself
+        items.clear()
+        letter()
+        line("note", 4, 300f, 72f, 200f)
+        val little = FlowPlanner.plan(page(), goesOn(3, 40))
+        assertEquals(setOf("note"), overflow(little))
+    }
+
+    @Test
+    fun aParagraphInAFrameOrAColumnDoesNotGoOnOnTheNextPage() {
+        box("panel", 72f, 96f, 523f, 700f)
+        paragraph("a", 1, 112f, 2, 84f, 511f)
+        line("bank", 2, 160f, 84f, 300f)
+        assertEquals("a frame is not cut in two", FlowRefusal.FRAME_FULL, refusalOf(goesOn(1, 48)))
+
+        items.clear()
+        article()
+        assertEquals("a column goes on in the next column, which is not this paragraph's to take", FlowRefusal.COLUMN_FULL, refusalOf(goesOn(1, 48)))
+    }
+
+    @Test
+    fun theLowerEndsOfTwoColumnsDoNotLeaveThePage() {
+        // a paragraph across the page, and below it two columns that begin where the paragraphs
+        // before them happened to end, down to the last line of the page
+        paragraph("a", 1, 110f, 3)
+        paragraph("l1_", 2, 170f, 20, 72f, 285f)   // 170 … 436
+        paragraph("l2_", 3, 457f, 23, 72f, 285f)   // 457 … 765
+        paragraph("r1_", 5, 170f, 12, 310f, 523f)  // 170 … 324
+        paragraph("r2_", 6, 345f, 31, 310f, 523f)  // 345 … 765
+        assertEquals(FlowRefusal.COLUMN_FULL, refusal(1, 4))
+        // with room below them, they move like anything else
+        assertEquals(14f, plan(1, 4, page(lastBaseline = 786f, lowestEdge = 800f)).shift, 0.001f)
+    }
+
+    @Test
+    fun theLastRowsOfATableLeaveThePageTogether() {
+        paragraph("a", 1, 110f, 3)
+        // a list of prices without any lines: a label and a figure in every row
+        for (i in 0 until 6) {
+            line("item$i", 10 + i, 702f + 14f * i, 72f, 300f)
+            line("price$i", 20 + i, 702f + 14f * i, 440f, 523f)
+        }
+        val plan = plan(1, 5) // two lines more: the rows at 758 and 772 no longer fit
+        assertEquals(28f, plan.shift, 0.001f)
+        assertEquals(setOf("item4", "price4", "item5", "price5"), overflow(plan))
+    }
+
+    @Test
+    fun aTableWithLinesDownItIsNotPartedByTheEndOfThePage() {
+        // A table that fills the page: a row every 28 points down to the last line, a rule
+        // under each, and lines down it from top to bottom. The paragraph is one of its cells:
+        // the lines down the table grow with its row – and would be left reaching down beside
+        // a row that is gone.
+        for (r in 0..24) {
+            line("r${r}c1", 100 + r, 100f + 28f * r, 78f, 180f)
+            line("r${r}c2", 200 + r, 100f + 28f * r, 336f, 380f)
+            box("under$r", 72f, 106f + 28f * r, 523f, 106.5f + 28f * r)
+        }
+        for ((i, x) in floatArrayOf(72f, 330f, 523f).withIndex()) box("line$i", x - 0.25f, 85f, x + 0.25f, 778.5f)
+        val roomy = FlowPage(595f, 842f, ArrayList(items), 772f, 800f)
+        assertEquals(FlowRefusal.FRAME_FULL, refusal(101, 2, roomy))
+        // on a page that has a line to spare the row is simply made taller
+        val spare = FlowPage(595f, 842f, ArrayList(items), 786f, 800f)
+        assertEquals(setOf("line0", "line1", "line2"), stretched(plan(101, 2, spare)))
+        assertTrue(plan(101, 2, spare).overflow.isEmpty())
+
+        // a small table, moved as a whole by a paragraph above it, leaves as a whole
+        items.clear()
+        paragraph("intro", 1, 60f, 1)
+        table()
+        val height = 772f - 170f
+        for (item in items.filter { names[it] != "intro1" }) {
+            // put the table at the foot of the page: its last line of text on the last line
+            val moved = FlowItem(item.baseline + height, item.left, item.top + height, item.right, item.bottom + height, item.size, item.paragraph, item.path, item.slanted)
+            names[moved] = names.remove(item)!!
+            items[items.indexOf(item)] = moved
+        }
+        val plan = plan(1, 2)
+        assertEquals(14f, plan.shift, 0.001f)
+        assertTrue("nothing of it is made longer", plan.stretched.isEmpty())
+        assertEquals("the line below the table no longer fits", setOf("total"), overflow(plan))
+        // three lines more, and its last row no longer fits: the rule under that row goes
+        // with it, the lines down the table touch the rule, and with them every row goes
+        assertEquals(setOf("total"), overflow(plan(1, 3)))
+        val two = plan(1, 4)
+        assertTrue(overflow(two).containsAll(setOf("down0", "down1", "down2", "down3", "r1c1", "r2c3", "r3c1", "rule1", "rule3", "total")))
+        assertEquals("all but the paragraph itself", items.size - 1, two.overflow.size)
+    }
+
+    @Test
+    fun whatIsDrawnAsOneLeavesAsOne() {
+        paragraph("a", 1, 110f, 3)
+        // a box of four lines that touch at their corners, the lowest of them at the foot of the page
+        box("top", 72f, 700f, 523f, 700.5f)
+        box("left", 72f, 700f, 72.5f, 776f)
+        box("right", 522.5f, 700f, 523f, 776f)
+        box("bottom", 72f, 775.5f, 523f, 776f)
+        paragraph("inside", 2, 720f, 3, 84f, 511f)
+        paragraph("above", 3, 660f, 2)
+        val moved = items.filter { it.paragraph != 1 }
+        val out = FlowPlanner.overflowOf(page(), moved, 14f).map { names[it]!! }.toSet()
+        // only "bottom" passes where content ends (780): the sides touch it, the top touches them
+        assertEquals(setOf("top", "left", "right", "bottom", "inside1", "inside2", "inside3"), out)
+        assertTrue(FlowPlanner.overflowOf(page(), moved, 3f).isEmpty())
+    }
+
+    @Test
+    fun aPageInColumnsThatIsFullTakesNothingIn() {
+        line("head", 9, 36f, 72f, 250f, 9f).furniture = true
+        paragraph("l1_", 2, 72f, 20, 72f, 285f)    // 72 … 338
+        paragraph("l2_", 3, 359f, 30, 72f, 285f)   // 359 … 765
+        paragraph("r1_", 5, 72f, 12, 310f, 523f)   // 72 … 226
+        paragraph("r2_", 6, 247f, 38, 310f, 523f)  // 247 … 765
+        try {
+            FlowPlanner.planIncoming(page(), 28f)
+            fail("the lower ends of two columns would have to go on")
+        } catch (e: FlowRefused) {
+            assertEquals(FlowRefusal.COLUMN_FULL, e.why)
+        }
+        // nothing comes in, nothing is planned
+        assertTrue(FlowPlanner.planIncoming(page(), 0f).nothingMoves)
+    }
+
+    // ---------------------------------------------------------------------------------------------
     // A page that takes in what the page before it could not hold
     // ---------------------------------------------------------------------------------------------
 
@@ -664,7 +819,7 @@ class FlowPlannerTest {
         paragraph("a", 1, 72f, 3)
         paragraph("b", 2, 730f, 4)
         line("page number", 8, 806f, 280f, 315f, 9f).furniture = true
-        val plan = FlowPlanner.planIncoming(page(), 60f, 28f)
+        val plan = FlowPlanner.planIncoming(page(), 28f)
         assertEquals(28f, plan.shift, 0.001f)
         assertEquals(setOf("a1", "a2", "a3", "b1", "b2", "b3", "b4"), moved(plan))
         assertEquals(setOf("b3", "b4"), overflow(plan))

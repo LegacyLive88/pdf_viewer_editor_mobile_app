@@ -1191,10 +1191,12 @@ class ImagePlacementTest : PdfTestBase() {
         val image = signature()
         val first = s.placeImage(0, PdfPoint(420f, 700f), 150f, 70f, image)
 
-        // replace a paragraph: the whole content of the page is rewritten, picture included
+        // Replace a paragraph in the room it has: the whole content of the page is rewritten,
+        // picture included. (With what is below it moving, the picture would move as well –
+        // see FlowOverflowTest.aSignatureGoesDownWithTheTextAndOnToTheNextPage.)
         val paragraph = paragraphWith(s, 0, s.wordBoxes(0).first().first)
         val old = paragraph.text
-        val result = s.replaceParagraph(paragraph, "This paragraph was replaced on a page that had been signed.")
+        val result = s.replaceParagraph(paragraph, "This paragraph was replaced on a page that had been signed.", reflow = false)
         assertTrue(result.changed)
         assertTrue(s.pageTextContent(0).contains("replaced on a page that had been signed"))
         assertFalse(s.pageTextContent(0).contains(old))

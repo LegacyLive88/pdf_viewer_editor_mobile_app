@@ -214,7 +214,8 @@ class ParagraphEditTest : PdfTestBase() {
         val s = open("basic.pdf")
         val para = paragraphWith(s, 0, "second", 0)
         val huge = (1..60).joinToString(" ") { "Sentence number $it keeps going." }
-        val result = s.replaceParagraph(para, huge)
+        // in the room the paragraph has: with what is below it moving, nothing would overflow
+        val result = s.replaceParagraph(para, huge, reflow = false)
         assertTrue(result.overflowed)
         assertEquals(0.6f, result.fontScale, 0.001f)
         // nothing was lost: the whole text is in the document

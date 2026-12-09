@@ -51,7 +51,33 @@ internal class Survey(
      * given as.
      */
     @JvmField val standing: List<FlowItem> = emptyList(),
-)
+    /** From where to where across the page its text goes. */
+    @JvmField val bodyLeft: Float = 0f,
+    @JvmField val bodyRight: Float = 0f,
+    /** How far apart the lines of a paragraph stand on this page, baseline to baseline. */
+    @JvmField val pitch: Float = 1.2f * bodySize,
+    /** How far below the last line of a paragraph the first line of the next one stands. */
+    @JvmField val paragraphGap: Float = 1.5f * pitch,
+) {
+    /**
+     * True when the text of the page goes down to where the pages of this document end, or
+     * nearly: a page that is full. One that ends higher up ends there for a reason – a
+     * chapter is over, a letter is signed – and what follows it on the next page does not
+     * carry on from it.
+     */
+    val full: Boolean get() = ownLast >= page.lastBaseline - FULL_WITHIN * pitch
+
+    /** Where the upper edge of the first line of a page of this document is. */
+    val bodyTop: Float get() = firstBaseline - ASCENT * bodySize
+
+    companion object {
+        /** A page is full when no more than this many lines would still have fitted on it. */
+        const val FULL_WITHIN = 3.2f
+
+        /** How far above its baseline a line of text begins, in sizes of its type. */
+        const val ASCENT = 0.75f
+    }
+}
 
 /**
  * Looks at a page, and at pages around it, to find out what a reader would say without
@@ -348,7 +374,48 @@ internal object FlowSurvey {
         edge = min(edge, min(h - 12f, footerTop - 1f))
         edge = max(edge, lowestDrawn)
 
-        return Survey(FlowPage(w, h, items, last, edge), itemOf, ghosts, bodySize, firstBaseline, ownLast, standing)
+        // --- how its lines and paragraphs are spaced ------------------------------------------
+        val pitches = ArrayList<Float>()
+        val gaps = ArrayList<Float>()
+        var before: TextLine? = null
+        for (paragraph in pt.layout.paragraphs) {
+            var previous: TextLine? = null
+            for (line in paragraph.lines) {
+                val item = itemOf[line]
+                if (item == null || !item.isText || item.furniture || abs(line.size - bodySize) > 0.1f * bodySize) {
+                    previous = null
+                    continue
+                }
+                val above = previous
+                if (above != null && line.v > above.v) pitches.add(line.v - above.v)
+                previous = line
+            }
+            val first = paragraph.lines.firstOrNull()
+            val last = paragraph.lines.lastOrNull()
+            val usable = first != null && last != null && itemOf[first]?.let { it.isText && !it.furniture } == true &&
+                abs(first.size - bodySize) <= 0.1f * bodySize && abs(last.size - bodySize) <= 0.1f * bodySize
+            if (!usable) {
+                before = null
+                continue
+            }
+            val prev = before
+            // the paragraph that follows in the same column
+            if (prev != null && first!!.v > prev.v && min(first.u1, prev.u1) - max(first.u0, prev.u0) > 0f) gaps.add(first.v - prev.v)
+            before = last
+        }
+        pitches.sort()
+        val pitch = if (pitches.isEmpty()) 1.2f * bodySize else pitches[pitches.size / 2]
+        val ordinary = gaps.filter { it >= 0.8f * pitch && it <= 3.5f * pitch }.sorted()
+        val paragraphGap = if (ordinary.isEmpty()) 1.5f * pitch else ordinary[ordinary.size / 2]
+        if (bodyLeft > bodyRight) {
+            bodyLeft = 0f
+            bodyRight = w
+        }
+
+        return Survey(
+            FlowPage(w, h, items, last, edge), itemOf, ghosts, bodySize, firstBaseline, ownLast, standing,
+            bodyLeft, bodyRight, pitch, paragraphGap,
+        )
     }
 
     /**

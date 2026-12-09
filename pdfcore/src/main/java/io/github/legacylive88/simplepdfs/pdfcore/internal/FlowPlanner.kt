@@ -67,6 +67,11 @@ internal class FlowRequest(
     @JvmField val size: Float,
     /** Where its last line will stand, as far as it is set on this page. Null when the paragraph is deleted. */
     @JvmField val newLastBaseline: Float?,
+    /**
+     * The paragraph has more lines than the page has room for and goes on on the next page.
+     * Whatever is below it then leaves the page with it, however little that is.
+     */
+    @JvmField val splits: Boolean = false,
 )
 
 /** Why the text below a paragraph is left where it is. */
@@ -86,7 +91,7 @@ internal enum class FlowRefusal {
     /** The page is written in a way that does not allow moving parts of it (see [GlyphExtractor.immovable]). */
     IMMOVABLE,
 
-    /** Too many pages would have had to change. */
+    /** What no longer fits on the page would fill more pages than may be added, or holds something larger than a page. */
     TOO_FAR,
 
     /** What no longer fits on the page cannot be taken to the next one. */
@@ -114,6 +119,14 @@ internal class FlowPlan(
     @JvmField val overflow: List<FlowItem>,
 ) {
     val nothingMoves: Boolean get() = moved.isEmpty() && stretched.isEmpty()
+
+    /** Those of [moved] that stay on the page, from the top down. */
+    val kept: List<FlowItem>
+        get() {
+            if (overflow.isEmpty()) return moved
+            val gone = HashSet<FlowItem>(overflow)
+            return moved.filter { it !in gone }
+        }
 }
 
 /**
@@ -154,7 +167,11 @@ internal class FlowPlan(
  * as the text below it moves.
  *
  * **What no longer fits leaves the page**, from the first thing that would pass the lowest
- * line of text down: see [FlowPlan.overflow].
+ * line of text down: see [FlowPlan.overflow]. A paragraph may be parted between two of its
+ * lines there, as a page break parts it in any book. A table that is held together by
+ * lines down the page is not parted: it leaves as a whole, or the page is left as it is.
+ * Neither are columns of text that stand side by side: what does not fit at the foot of one
+ * belongs at the head of the next, not on the next page.
  */
 internal object FlowPlanner {
 
@@ -169,6 +186,12 @@ internal object FlowPlanner {
 
     /** How near, in sizes of the type, a line down the page has to be to moving text to be a line of its table. */
     private const val REACH = 1.5f
+
+    /** Lines and boxes that are no further apart than this, in points, are drawn as one thing: the grid of a table. */
+    private const val TOUCH = 1f
+
+    /** A paragraph of this many lines or more is running text rather than the cell of a table (see [partsColumns]). */
+    private const val LONG = 5
 
     /**
      * Two lines whose baselines are further apart than this, in sizes of the type, are set
@@ -368,7 +391,13 @@ internal object FlowPlanner {
             }
         }
         if (kotlin.math.abs(shift) < TOO_LITTLE * cutSize) shift = 0f
-        if (shift == 0f) return FlowPlan(columns, threshold(), 0f, emptyList(), emptyList(), emptyList())
+        if (r.splits) {
+            if (columns) throw FlowRefused(FlowRefusal.COLUMN_FULL, "the column has no room for the longer paragraph")
+            // as far as the paragraph goes on this page, and nothing of it beside a taller neighbour
+            shift = max(0f, (r.newLastBaseline ?: r.lastBaseline) - r.lastBaseline)
+        } else if (shift == 0f) {
+            return FlowPlan(columns, threshold(), 0f, emptyList(), emptyList(), emptyList())
+        }
 
         // 5. In columns, a picture that reaches across the cut stays where it is. Text of the
         //    paragraph's column must not be on it: then it is no neighbour but a ground, and
@@ -504,6 +533,9 @@ internal object FlowPlanner {
                 m.top < item.bottom && m.left - reach <= item.right && m.right + reach >= item.left
             }
             if (!around && !beside) continue
+            if (r.splits) {
+                throw FlowRefused(FlowRefusal.FRAME_FULL, "a frame or a table with lines down it cannot go on on the next page")
+            }
             if (shift < 0f && item.bottom + shift <= cut + 0.5f) continue
             if (shift > 0f && item.bottom + shift > page.lowestEdge) {
                 throw FlowRefused(FlowRefusal.FRAME_FULL, "a frame or line down the page would reach below where the page's content ends")
@@ -555,19 +587,104 @@ internal object FlowPlanner {
         }
 
         // 10. What no longer fits.
-        val overflow = ArrayList<FlowItem>()
-        if (shift > 0f) {
-            var first = Float.MAX_VALUE
-            for (m in moved) {
-                val over = if (m.isText) m.baseline + shift > page.lastBaseline + 0.05f else m.bottom + shift > page.lowestEdge + 0.05f
-                if (over && m.top < first) first = m.top
+        val overflow: List<FlowItem> = when {
+            r.splits -> ArrayList(moved)
+            shift > 0f -> overflowOf(page, moved, shift)
+            else -> emptyList()
+        }
+        if (overflow.isNotEmpty()) {
+            if (columns) throw FlowRefused(FlowRefusal.COLUMN_FULL, "the column has no room for the longer paragraph")
+            if (partsColumns(overflow, page.items)) {
+                throw FlowRefused(FlowRefusal.COLUMN_FULL, "columns of text stand side by side where the page is full")
             }
-            if (first < Float.MAX_VALUE) {
-                for (m in moved) if (m.top >= first - 0.05f) overflow.add(m)
-                if (columns) throw FlowRefused(FlowRefusal.COLUMN_FULL, "the column has no room for the longer paragraph")
+            // a line down a table that stays must not be left reaching down beside rows that are gone
+            val first = overflow.minOf { it.top }
+            if (stretched.any { it.bottom > first + 0.5f }) {
+                throw FlowRefused(FlowRefusal.FRAME_FULL, "a table with lines down it cannot go on on the next page")
             }
         }
         return FlowPlan(columns, cut, shift, moved, stretched, overflow)
+    }
+
+    /**
+     * Of what moves down a page by [shift], that which no longer fits on it: everything from
+     * the first thing down that would pass the lowest line of text.
+     *
+     * What is drawn as one goes as one. Lines and boxes that touch – the grid of a table –
+     * are not parted: when one of them leaves, those it touches leave, and with them
+     * everything from the highest of them down.
+     */
+    fun overflowOf(page: FlowPage, moved: List<FlowItem>, shift: Float): List<FlowItem> {
+        var first = Float.MAX_VALUE
+        for (m in moved) {
+            val over = if (m.isText) m.baseline + shift > page.lastBaseline + 0.05f else m.bottom + shift > page.lowestEdge + 0.05f
+            if (over && m.top < first) first = m.top
+        }
+        if (first == Float.MAX_VALUE) return emptyList()
+        val out = HashSet<FlowItem>()
+        for (m in moved) if (m.top >= first - 0.05f) out.add(m)
+        var round = 0
+        while (round++ < 50) {
+            var higher = false
+            for (m in moved) {
+                if (m.isText || m in out) continue
+                val touches = out.any { o ->
+                    !o.isText && m.left <= o.right + TOUCH && m.right >= o.left - TOUCH && m.top <= o.bottom + TOUCH && m.bottom >= o.top - TOUCH
+                }
+                if (!touches) continue
+                out.add(m)
+                if (m.top < first) first = m.top
+                higher = true
+            }
+            if (!higher) break
+            for (m in moved) if (m.top >= first - 0.05f) out.add(m)
+        }
+        return moved.filter { it in out }
+    }
+
+    /**
+     * Whether what leaves a page, [overflow], is the lower ends of columns of text that stand
+     * side by side – rather than the last rows of a table, whose cells stand side by side as
+     * well. Told apart as everywhere here: the cells of a row begin at one height, the
+     * paragraphs of two columns wherever the ones before them happened to end. A single line
+     * beside a paragraph is a label or a figure, not a column (a price beside the last line
+     * of what it is for); and two long paragraphs side by side are columns even where they
+     * begin level, as the first paragraphs of two columns do.
+     *
+     * @param all everything on the page, for the lines of those paragraphs that stay
+     */
+    fun partsColumns(overflow: List<FlowItem>, all: List<FlowItem>): Boolean {
+        val leaving = HashMap<Int, ArrayList<FlowItem>>()
+        for (item in overflow) if (item.isText) leaving.getOrPut(item.paragraph) { ArrayList() }.add(item)
+        if (leaving.size < 2) return false
+        val firstOf = HashMap<Int, Float>()
+        val linesOf = HashMap<Int, Int>()
+        for (item in all) {
+            if (!item.isText || item.paragraph !in leaving) continue
+            val first = firstOf[item.paragraph]
+            if (first == null || item.baseline < first) firstOf[item.paragraph] = item.baseline
+            linesOf[item.paragraph] = (linesOf[item.paragraph] ?: 0) + 1
+        }
+        val ids = leaving.keys.toList()
+        var level = 0
+        var apart = 0
+        for (i in ids.indices) {
+            val a = leaving.getValue(ids[i])
+            for (j in i + 1 until ids.size) {
+                val b = leaving.getValue(ids[j])
+                val size = min(a[0].size, b[0].size)
+                // side by side: at one height, and neither under the other
+                val sideways = min(a.maxOf { it.right }, b.maxOf { it.right }) - max(a.minOf { it.left }, b.minOf { it.left })
+                if (sideways > OVERLAP) continue
+                val together = min(a.maxOf { it.bottom }, b.maxOf { it.bottom }) - max(a.minOf { it.top }, b.minOf { it.top })
+                if (together < 0.5f * size) continue
+                val fewer = min(linesOf.getValue(ids[i]), linesOf.getValue(ids[j]))
+                val rowLike = fewer < 2 ||
+                    (fewer < LONG && kotlin.math.abs(firstOf.getValue(ids[i]) - firstOf.getValue(ids[j])) <= 0.3f * size)
+                if (rowLike) level++ else apart++
+            }
+        }
+        return apart > level
     }
 
     /**
@@ -664,23 +781,22 @@ internal object FlowPlanner {
 
     /**
      * What happens to a page that takes in content from the page before it: everything in
-     * the part of the page that text is in moves down by [height], beginning at [from].
+     * the part of the page that text is in moves down by [height] to make room at its head.
+     *
+     * @throws FlowRefused when what no longer fits at its foot cannot be taken further
      */
-    fun planIncoming(page: FlowPage, from: Float, height: Float): FlowPlan {
+    fun planIncoming(page: FlowPage, height: Float): FlowPlan {
         val moved = ArrayList<FlowItem>()
         for (item in page.items) {
             if (item.furniture || item.pageLevel) continue
-            if (item.bottom <= from) continue
             moved.add(item)
         }
         moved.sortWith(compareBy({ it.top }, { it.left }))
-        val overflow = ArrayList<FlowItem>()
-        var first = Float.MAX_VALUE
-        for (m in moved) {
-            val over = if (m.isText) m.baseline + height > page.lastBaseline + 0.05f else m.bottom + height > page.lowestEdge + 0.05f
-            if (over && m.top < first) first = m.top
+        if (height <= 0f || moved.isEmpty()) return FlowPlan(false, -Float.MAX_VALUE, 0f, emptyList(), emptyList(), emptyList())
+        val overflow = overflowOf(page, moved, height)
+        if (overflow.isNotEmpty() && partsColumns(overflow, page.items)) {
+            throw FlowRefused(FlowRefusal.COLUMN_FULL, "columns of text stand side by side where the next page is full")
         }
-        if (first < Float.MAX_VALUE) for (m in moved) if (m.top >= first - 0.05f) overflow.add(m)
-        return FlowPlan(false, from, height, moved, emptyList(), overflow)
+        return FlowPlan(false, -Float.MAX_VALUE, height, moved, emptyList(), overflow)
     }
 }

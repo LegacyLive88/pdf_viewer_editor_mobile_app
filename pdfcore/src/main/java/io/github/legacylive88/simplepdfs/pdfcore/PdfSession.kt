@@ -481,7 +481,14 @@ class PdfSession private constructor(
             flow = TextFlow.LEFT_IN_PLACE
             obstacle = FlowObstacle.SWITCHED_OFF
         } else {
-            val mover = ParagraphFlow(doc, before, p, fonts, pageCount, ::summaryOf)
+            val mover = ParagraphFlow(doc, before, p, fonts, pageCount, ::summaryOf) { other ->
+                // Not through pageText: a page that cannot be read must not pass for an empty one.
+                try {
+                    PageText.extract(doc.getPage(other), other, revisions[other])
+                } catch (_: Exception) {
+                    null
+                }
+            }
             // Thinking it through changes nothing, so a "no" at this point costs nothing.
             val prepared = try {
                 mover.prepare(newText)
@@ -497,26 +504,46 @@ class PdfSession private constructor(
             if (prepared != null) {
                 try {
                     return transact(EditKind.PARAGRAPH_EDITED, pageIndex) {
-                        val also = mover.apply(prepared)
-                        val page = doc.getPage(pageIndex)
-                        dirty.add(page.cosObject)
-                        dirty.addAll(also)
-                        revisions[pageIndex]++
-                        textCache.remove(pageIndex)
+                        val pagesBefore = pageCount
+                        dirty.addAll(mover.apply(prepared))
+                        val last = prepared.lastPage(pageIndex)
+                        val added = prepared.pageAdded
+                        val addedCount = prepared.pagesAdded
+                        if (addedCount > 0) {
+                            // The pages behind the new ones have new numbers.
+                            invalidateHandles()
+                            textCache.clear()
+                        } else {
+                            for (i in pageIndex..last) {
+                                revisions[i]++
+                                textCache.remove(i)
+                            }
+                        }
                         // Not through pageText: a page that cannot be read now must not pass for an empty one.
-                        val after = PageText.extract(page, pageIndex, revisions[pageIndex])
-                        val written = mover.verify(prepared, after)
-                        textCache[pageIndex] = after
-                        onPage(
+                        val after = HashMap<Int, PageText>()
+                        for (i in pageIndex..last) after[i] = PageText.extract(doc.getPage(i), i, revisions[i])
+                        mover.verify(prepared) { after.getValue(it) }
+                        val pagesAfter = pagesBefore + addedCount
+                        // The pages behind pages that were put in must look as they did.
+                        val unchanged = if (addedCount == 0) {
+                            emptyList()
+                        } else {
+                            sortedSetOf(last + 1, pagesAfter - 1)
+                                .filter { it in last + 1 until pagesAfter }
+                                .map { PagePair(before = it - addedCount, after = it) }
+                        }
+                        val moves = !prepared.flow.nothingMoves || prepared.stages.isNotEmpty()
+                        // how far, of what is still on the page: what left it did not move down it
+                        val staysOnPage = prepared.flow.stretched.isNotEmpty() || prepared.flow.moved.size > prepared.flow.overflow.size
+                        Change(
                             ParagraphEditResult(
                                 true, 1f, false, prepared.lines.size,
-                                if (prepared.flow.nothingMoves) TextFlow.NOT_NEEDED else TextFlow.MOVED,
-                                null, if (prepared.flow.nothingMoves) 0f else prepared.flow.shift,
+                                if (moves) TextFlow.MOVED else TextFlow.NOT_NEEDED,
+                                null, if (staysOnPage) prepared.flow.shift else 0f,
+                                lastPageChanged = last, pageAdded = added,
+                                linesOnNextPage = prepared.lines.size - prepared.kept, pagesAdded = addedCount,
                             ),
-                            PageChange(
-                                pageIndex, pageSize(pageIndex), true, mover.area(prepared, written),
-                                PageChange.overhangFor(mover.largestType(prepared)),
-                            ),
+                            SaveCheck(pagesAfter, changes = mover.changes(prepared, ::pageSize), unchanged = unchanged),
                         )
                     }
                 } catch (e: PdfEditException) {
@@ -550,7 +577,9 @@ class PdfSession private constructor(
                 written.maxOfOrNull { it.size } ?: 0f,
             )
             onPage(
-                ParagraphEditResult(true, outcome.fontScale, outcome.overflowed, outcome.lineCount, flow, obstacle),
+                ParagraphEditResult(
+                    true, outcome.fontScale, outcome.overflowed, outcome.lineCount, flow, obstacle, lastPageChanged = pageIndex,
+                ),
                 PageChange(pageIndex, pageSize(pageIndex), true, area, PageChange.overhangFor(largestType)),
             )
         }

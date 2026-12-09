@@ -110,6 +110,11 @@ abstract class PdfTestBase {
      *
      * @param mustContain per page index: strings an independent text extractor must find
      * @param mustNotContain per page index: strings that must be gone
+     * @param textGone per page index: strings of which the page must hold one occurrence fewer
+     *   than the same page of the original – for text that repeats itself, of which "gone"
+     *   cannot be asked
+     * @param textCome per page index: strings of which the page must hold one occurrence more
+     *   than the same page of the original, or just one where the page is one of [newPages]
      * @param highlights expected highlight boxes as `page:left,top,right,bottom` in display space
      * @param untouchedPrefixOf if set, the artifact must start with exactly this file's bytes
      * @param changedAreas `page:left,top,right,bottom` boxes (display space) where an edit put or
@@ -117,6 +122,11 @@ abstract class PdfTestBase {
      * @param movedAreas `page:left,top,right,bottom:down` boxes (display space, as the page was)
      *   whose content an edit moved down by `down` points (up when negative): rendered, the
      *   box must look at its new place as it looked at its old one
+     * @param carriedAreas `page:left,top,right,bottom:to:dx,dy` boxes (display space, as the page
+     *   was) whose content an edit took to page `to`, where it stands moved by `dx`, `dy` from
+     *   where it stood on its own page: rendered, it must look there as it looked here
+     * @param newPages pages an edit added to the document: rendered, they must show nothing
+     *   but what [carriedAreas] and [changedAreas] put on them
      * @param unchangedPages pages that must render identically to the original
      * @param samePages page of this file to the page of the earlier document it must look like,
      *   for pages that moved; the earlier document is [comparedWith], or [untouchedPrefixOf]
@@ -150,11 +160,15 @@ abstract class PdfTestBase {
         pages: Int,
         mustContain: Map<Int, List<String>> = emptyMap(),
         mustNotContain: Map<Int, List<String>> = emptyMap(),
+        textGone: Map<Int, List<String>> = emptyMap(),
+        textCome: Map<Int, List<String>> = emptyMap(),
         highlights: List<String> = emptyList(),
         highlightCount: Map<Int, Int> = emptyMap(),
         untouchedPrefixOf: File? = null,
         changedAreas: List<String> = emptyList(),
         movedAreas: List<String> = emptyList(),
+        carriedAreas: List<String> = emptyList(),
+        newPages: List<Int> = emptyList(),
         unchangedPages: List<Int> = emptyList(),
         samePages: Map<Int, Int> = emptyMap(),
         comparedWith: File? = null,
@@ -203,10 +217,14 @@ abstract class PdfTestBase {
             append("{\"file\":\"${esc(target.name)}\",\"pages\":$pages")
             append(",\"must_contain\":${mapJson(mustContain)}")
             append(",\"must_not_contain\":${mapJson(mustNotContain)}")
+            if (textGone.isNotEmpty()) append(",\"text_gone\":${mapJson(textGone)}")
+            if (textCome.isNotEmpty()) append(",\"text_come\":${mapJson(textCome)}")
             append(",\"highlights\":" + highlights.joinToString(",", "[", "]") { "\"${esc(it)}\"" })
             append(",\"highlight_count\":" + highlightCount.entries.joinToString(",", "{", "}") { "\"${it.key}\":${it.value}" })
             append(",\"changed_areas\":" + changedAreas.joinToString(",", "[", "]") { "\"${esc(it)}\"" })
             if (movedAreas.isNotEmpty()) append(",\"moved_areas\":" + movedAreas.joinToString(",", "[", "]") { "\"${esc(it)}\"" })
+            if (carriedAreas.isNotEmpty()) append(",\"carried_areas\":" + carriedAreas.joinToString(",", "[", "]") { "\"${esc(it)}\"" })
+            if (newPages.isNotEmpty()) append(",\"new_pages\":" + newPages.joinToString(",", "[", "]"))
             append(",\"unchanged_pages\":" + unchangedPages.joinToString(",", "[", "]"))
             if (untouchedPrefixOf != null) append(",\"original\":\"${esc("$label.original.pdf")}\"")
             if (comparedWith != null) append(",\"reference\":\"${esc("$label.reference.pdf")}\"")

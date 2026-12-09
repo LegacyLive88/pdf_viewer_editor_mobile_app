@@ -81,11 +81,13 @@ internal object LayoutAnalyzer {
         @JvmField var penEnd = 0f
         @JvmField var lastSize = 0f
         @JvmField var lastPen = 0f
+        @JvmField var lastBlock = 0
         @JvmField var v = 0f
         @JvmField var size = 0f
 
         fun add(g: Glyph, gu: Float, gv: Float) {
             glyphs.add(g)
+            lastBlock = g.editBlock
             u0 = min(u0, gu)
             u1 = max(u1, gu + g.width)
             lastV = gv
@@ -110,8 +112,11 @@ internal object LayoutAnalyzer {
             val m = g.size
             if (g.ox < -m || g.oy < -m || g.ox > w + m || g.oy > h + m) continue
 
+            // Text an edit wrote follows in the content whatever happens to be drawn last, which
+            // says nothing about what it belongs to: it never goes on a run of other text, and
+            // other text never one of its. (Step 2 joins them where they are a word apart.)
             val run = cur
-            if (run != null && sameDirection(run.frame, g)) {
+            if (run != null && run.lastBlock == g.editBlock && sameDirection(run.frame, g)) {
                 val gu = run.frame.u(g.ox, g.oy)
                 val gv = run.frame.v(g.ox, g.oy)
                 val ref = max(run.lastSize, g.size)

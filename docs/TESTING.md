@@ -10,7 +10,7 @@ There are four layers. Each catches things the others cannot.
 | Device tests | The real app on real Android: platform renderer, touch input, the file on disk | `./gradlew :app:connectedDebugAndroidTest` | emulator or phone |
 
 Everything except the device tests runs on any machine with a JDK, in a few minutes:
-291 engine tests and 230 app tests.
+322 engine tests and 230 app tests.
 
 ```bash
 ./gradlew :pdfcore:testDebugUnitTest :app:testDebugUnitTest
@@ -30,12 +30,14 @@ JVM tests using Robolectric, because PdfBox-Android needs Android classes.
 | `SelectionTest` | 11 | two-point selection, word snapping, reading order, columns, hyphenation, search |
 | `HighlightTest` | 11 | writing, trimming and deleting highlights; foreign highlights; rollback |
 | `ParagraphEditTest` | 25 | replacing paragraphs: operators, forms, transforms, rotation, alignment, fitting, fonts, repeated edits, file structures, rollback |
-| `FlowPlannerTest` | 44 | what moves when a paragraph gets longer or shorter, on pages made of boxes (no PDF involved): rows and columns, tables, frames that grow, pictures, what stays, deleted paragraphs, full pages and columns, refusals |
+| `FlowPlannerTest` | 51 | what moves when a paragraph gets longer or shorter, on pages made of boxes (no PDF involved): rows and columns, tables, frames that grow, pictures, what stays, deleted paragraphs, full columns, refusals; what no longer fits and leaves the page – where the page is cut, what is drawn as one, tables and columns at its foot, a paragraph that goes on itself, a page that takes lines in |
 | `FlowSurveyTest` | 5 | what a page is seen to be beside its neighbours: running heads and page numbers, a long paragraph that only looks like one, how far down text goes, text up the margin |
 | `GraphicsTest` | 9 | what a page draws besides text – lines, shapes, pictures, forms, shadings – read where it is drawn, on plain and turned pages; what is clipped away; pages that cannot be taken apart |
-| `ParagraphFlowTest` | 13 | editing a paragraph of a report with running heads and feet: what is below goes down or comes up, links and highlights go along, edits follow each other and are undone, moved text is found, selected, highlighted and edited again; full pages, furniture, the switch; a failed move falls back to an edit in place |
+| `ParagraphFlowTest` | 12 | editing a paragraph of a report with running heads and feet, within its page: what is below goes down or comes up, links and highlights go along, edits follow each other and are undone, moved text is found, selected, highlighted and edited again; furniture, the switch; a failed move falls back to an edit in place |
 | `FlowLayoutsTest` | 25 | the same on an invoice (rows, cells, a panel, an address, a highlight across rows, a tick in a box), in two columns, beside a picture, in rows of labels, on pages with forms drawn twice, pictures in the content and shadings, on a turned page, on a page that cannot be taken apart, and in older fixtures (two columns, a form drawn on two pages, the fields of a fillable form) |
-| `FlowSweepTest` | 1 | every test document: paragraphs made longer, shorter and empty, about 570 edits, each checked against everything else on its page and undone; writes `build/flow-sweep.txt` and `build/flow-sweep-edits.txt` |
+| `FlowOverflowTest` | 18 | what no longer fits on its page: on to the head of the page that carries on, which makes room; on to a page that is added – at the end of the document, between two pages, for a paragraph the page end parts, for the paragraph's own last lines, with a picture and a rule; text of more than a page and the limit of twenty; highlights and a link that go on, one highlight parted between two pages; a signature that goes down with the text and on; edits one after another, undo of each, nothing brought back; a saved copy; the added page's size, its place among the pages, page labels, bookmarks and links; a save that is turned down |
+| `FlowBookTest` | 7 | the same through a book of 25 pages: from page to page until a page has room, the margins of left and right pages, the end of a chapter, pages that are not written on (another size, a plate, a chapter opening, columns), through nine pages to the end of the book, the limit of eight pages, light text on a picture, columns at the foot of a full page |
+| `FlowSweepTest` | 1 | every test document: paragraphs made longer, shorter, empty and much longer than their page has room for, about 700 edits, each checked against everything else on its page and undone; writes `build/flow-sweep.txt` and `build/flow-sweep-edits.txt` |
 | `UndoTest` | 6 | every edit taken back to exactly the earlier bytes; editing on after an undo; stale handles; failed edits; edits of earlier sessions; file structures |
 | `PageOperationsTest` | 10 | deleting pages anywhere in the page tree; bookmarks, links, form fields and page numbering that referred to them; refusals and rollback; file structures; a large document |
 | `PageInsertTest` | 18 | adding the pages of another PDF: where they go, every kind of file on both sides, a long document, a document added to itself, a page listed twice, a place that sets rotation or crop for its pages; what comes along (links, form fields, layers) and what stays behind (bookmarks, attachments, structure, signatures); refusals and rollback |
@@ -73,6 +75,7 @@ each has its own habits:
 | `flow` | hand-written | a report of four pages as a word processor would print it: a running head with a rule and "Page N of 4" at the foot of every page, paragraphs of 11 on 14 points, a picture with a caption, a heading with a rule, bullets, a link on a word, a first and a last page that are full to the last line and a second that is half empty |
 | `flow_table` | hand-written | four pages that are not one column of text: an invoice (a table with rules and lines down it, cells of one and two lines, totals, a tinted panel with text, a box to tick, a line to sign on, a footer), an article in two columns with a rule and a note under both, text beside a picture, and rows of labels with text beside them |
 | `flow_odd` | hand-written | pages written in unusual ways: a form drawn twice, a picture written into the content, a shading, text running up the margin; a page displayed turned; a page that draws through a clipping path in the shape of letters which is never closed |
+| `flow_book` | hand-written | a book of 25 pages for text that goes from page to page: left and right pages with the wider margin inside, three chapters whose last pages end early and whose first pages begin lower, a table on a page that lies on its side, a plate (a picture as large as the page, with a caption in white), a page in two columns, and eleven pages that are full to the last line. Every paragraph begins with a word of its own (`R01` … `R93`) |
 | `form_boxes`, `form_xfa` | hand-written | a fillable form of two pages: tick boxes off and on, a group of options one of which must stay chosen and one that can be left empty, a box the form locks, a box without pictures of its states, a box shown on both pages, and – to be left alone – a button to press and a field with a name typed into it. `form_xfa` is the same form with a second description of itself in XFA |
 
 Regenerate with `python3 tools/make_fixtures.py` (needs reportlab, pikepdf, fpdf2, matplotlib,
@@ -151,6 +154,12 @@ implementations that share no code with the engine:
   document before the edit (`moved_areas`; the pages are drawn two pixels to the point, so
   the distance has to be a whole number of pixels – the tests that hand a move over use
   line spacings that are);
+- where what no longer fitted **went on to another page**, the same three each draw it there
+  pixel for pixel as they drew it on the page it came from (`carried_areas`: the part, the
+  page it went to and how far across and down); a page that was **added** is empty paper
+  outside what went on to it (`new_pages`); and words that left a page or came to one are
+  counted on both pages, before and after, in the text each of the three reads
+  (`text_gone`, `text_come`) – so text is neither lost between two pages nor there twice;
 - after a page was deleted, every remaining page is drawn by **PDFium** pixel for pixel like
   the page it was before, and has the size it had (PDFium and MuPDF);
 - after pages were added, every earlier page is drawn pixel for pixel as before and **every
@@ -561,8 +570,10 @@ above its title bar – empty in the screenshots, where a phone shows the clock.
 - Moving what is below an edited paragraph, on real documents. The rules were worked out on
   pages made for the purpose and swept over every fixture, and they prefer leaving things
   where they are to moving the wrong ones; real layouts will still be read wrongly now and
-  then (FEATURES.md → 13 lists what is known). On a device it is not tested at all yet: the
-  app does not switch it on.
+  then (FEATURES.md → 13 lists what is known). The same goes, more so, for text that goes on
+  to the next page: whether a page "carries on" from the one before is a judgement, and the
+  book it was tried on was made for the purpose. On a device it is not tested at all yet:
+  the app does not switch it on.
 - Real forms. The finder of boxes to tick is tuned on one page of boxes drawn in the ways
   that came to mind, and on made-up pictures; real documents will have boxes it does not
   see and things it takes for boxes (FEATURES.md → Tick boxes lists the known ones). It

@@ -27,19 +27,36 @@ import kotlin.math.min
  *  - the points of a drawing (`/Vertices`, `/L`, `/CL`, `/InkList`).
  *
  * A highlight that begins on text which stays and ends on text which moves is pulled apart
- * with it: each of its boxes goes with its own line.
+ * with it: each of its boxes goes with its own line. When some of its lines go to another
+ * page, it becomes two: an annotation lies on one page.
  */
 internal object AnnotationFlow {
 
     private val QUADPOINTS: COSName = COSName.getPDFName("QuadPoints")
     private val INKLIST: COSName = COSName.getPDFName("InkList")
     private val POINT_LISTS = listOf(COSName.getPDFName("Vertices"), COSName.getPDFName("L"), COSName.getPDFName("CL"))
+    private val POPUP: COSName = COSName.getPDFName("Popup")
+    private val NM: COSName = COSName.getPDFName("NM")
+    private val STRUCT_PARENT: COSName = COSName.getPDFName("StructParent")
     private const val HIDDEN = 2
     private const val NO_VIEW = 32
 
-    /** Tells where what lies in a box of the page (left, top, right, bottom; display space) went: true when it moved. */
+    /** Where something goes: to the page [page] of the document, moved by ([dx], [dy]) in display space. */
+    class Destination(
+        @JvmField val pageIndex: Int,
+        @JvmField val page: PDPage,
+        @JvmField val geom: PageGeometry,
+        @JvmField val dx: Float, @JvmField val dy: Float,
+    )
+
+    /** Tells where what lies in a box of the page (left, top, right, bottom; display space) went: null when it stayed where it is. */
     fun interface Follows {
-        fun moved(left: Float, top: Float, right: Float, bottom: Float): Boolean
+        fun where(left: Float, top: Float, right: Float, bottom: Float): Destination?
+    }
+
+    /** Is told where something that lies on a page was or is now: the page and the box (display space). */
+    fun interface Noted {
+        fun at(pageIndex: Int, box: Quad)
     }
 
     /**
@@ -67,69 +84,162 @@ internal object AnnotationFlow {
     }
 
     /**
-     * Moves the annotations of [page] that lie on content which was moved down the page by
-     * [dy] points (display space; up when negative).
+     * Moves the annotations of [page] that lie on content which was moved: down or up the
+     * page, or to another page.
      *
-     * @param areas receives where each moved annotation was and where it is now
-     * @return the dictionaries that were changed and have to be saved
+     * @param pageIndex the number of [page]
+     * @param noted is told where each moved annotation was and where it is now
+     * @return the dictionaries that were changed and have to be saved. The pages themselves
+     *   are not among them: a page that lost or gained an annotation has a new list of them.
      */
     fun follow(
-        doc: PDDocument, page: PDPage, geom: PageGeometry, dy: Float, follows: Follows, areas: MutableList<Quad>,
+        doc: PDDocument, page: PDPage, pageIndex: Int, geom: PageGeometry, follows: Follows, noted: Noted,
     ): Set<COSDictionary> {
         val changed = LinkedHashSet<COSDictionary>()
-        if (dy == 0f) return changed
         val array = page.cosObject.getDictionaryObject(COSName.ANNOTS) as? COSArray ?: return changed
-        val d2u = geom.displayToUser
-        val tx = d2u.vx(0.0, dy.toDouble()).toFloat()
-        val ty = d2u.vy(0.0, dy.toDouble()).toFloat()
+        val leaving = LinkedHashMap<COSDictionary, Destination>()
+        val arriving = ArrayList<Pair<COSDictionary, Destination>>()
+        val here = HashSet<COSDictionary>()
+        for (i in 0 until array.size()) (array.getObject(i) as? COSDictionary)?.let { here.add(it) }
         for (i in 0 until array.size()) {
             val dict = array.getObject(i) as? COSDictionary ?: continue
-            // the window a note opens in is not on the text
+            // the window a note opens in is not on the text: it goes where its note goes
             if (dict.getNameAsString(COSName.SUBTYPE) == "Popup") continue
             try {
-                if (one(doc, dict, geom, dy, tx, ty, follows, areas)) changed.add(dict)
+                one(doc, dict, pageIndex, geom, follows, noted, changed, leaving, arriving)
             } catch (_: Exception) {
                 // an annotation that cannot be read stays where it is
             }
         }
+        // An annotation that changes pages takes the window of its note along.
+        for ((dict, to) in ArrayList(leaving.entries.map { it.key to it.value })) {
+            val popup = dict.getDictionaryObject(POPUP) as? COSDictionary ?: continue
+            if (popup !in here || popup in leaving) continue
+            val rect = numbers(popup.getDictionaryObject(COSName.RECT))
+            if (rect != null && rect.size == 4) {
+                val t = translation(geom, to)
+                popup.setItem(COSName.RECT, array(shifted(rect, t[0], t[1])))
+            }
+            leaving[popup] = to
+            changed.add(popup)
+        }
+        if (leaving.isEmpty() && arriving.isEmpty()) return changed
+
+        // The pages' lists of what lies on them. A list is never changed in place: it may be
+        // an object of its own, which would not be saved (see PageTree).
+        val kept = COSArray()
+        for (i in 0 until array.size()) {
+            val dict = array.getObject(i) as? COSDictionary
+            if (dict == null || dict !in leaving) kept.add(array.get(i))
+        }
+        page.cosObject.setItem(COSName.ANNOTS, kept)
+        val byPage = LinkedHashMap<PDPage, ArrayList<COSDictionary>>()
+        for ((dict, to) in leaving) {
+            dict.setItem(COSName.P, to.page.cosObject)
+            byPage.getOrPut(to.page) { ArrayList() }.add(dict)
+        }
+        for ((dict, to) in arriving) {
+            dict.setItem(COSName.P, to.page.cosObject)
+            byPage.getOrPut(to.page) { ArrayList() }.add(dict)
+            changed.add(dict)
+        }
+        for ((target, dicts) in byPage) {
+            val grown = COSArray()
+            val existing = target.cosObject.getDictionaryObject(COSName.ANNOTS) as? COSArray
+            if (existing != null) for (i in 0 until existing.size()) grown.add(existing.get(i))
+            for (dict in dicts) grown.add(dict)
+            target.cosObject.setItem(COSName.ANNOTS, grown)
+        }
         return changed
     }
 
+    /**
+     * By how much something moves in the coordinates the page is written in. Between two
+     * pages that are turned alike, going from one to the other is a plain move as well.
+     */
+    private fun translation(geom: PageGeometry, to: Destination): FloatArray {
+        val u2d = geom.userToDisplay
+        val d2u = to.geom.displayToUser
+        val x = u2d.x(0.0, 0.0) + to.dx
+        val y = u2d.y(0.0, 0.0) + to.dy
+        return floatArrayOf(d2u.x(x, y).toFloat(), d2u.y(x, y).toFloat())
+    }
+
     private fun one(
-        doc: PDDocument, dict: COSDictionary, geom: PageGeometry, dy: Float, tx: Float, ty: Float,
-        follows: Follows, areas: MutableList<Quad>,
-    ): Boolean {
-        val rect = numbers(dict.getDictionaryObject(COSName.RECT)) ?: return false
-        if (rect.size != 4) return false
+        doc: PDDocument, dict: COSDictionary, pageIndex: Int, geom: PageGeometry, follows: Follows, noted: Noted,
+        changed: MutableSet<COSDictionary>, leaving: MutableMap<COSDictionary, Destination>,
+        arriving: MutableList<Pair<COSDictionary, Destination>>,
+    ) {
+        val rect = numbers(dict.getDictionaryObject(COSName.RECT)) ?: return
+        if (rect.size != 4) return
         val quads = numbers(dict.getDictionaryObject(QUADPOINTS))?.takeIf { it.size >= 8 }
+        fun note(box: FloatArray, to: Destination) {
+            noted.at(pageIndex, Quad(box[0], box[1], box[2], box[1], box[2], box[3], box[0], box[3]))
+            noted.at(
+                to.pageIndex,
+                Quad(box[0] + to.dx, box[1] + to.dy, box[2] + to.dx, box[1] + to.dy, box[2] + to.dx, box[3] + to.dy, box[0] + to.dx, box[3] + to.dy),
+            )
+        }
         if (quads == null) {
             val box = displayBox(geom, floatArrayOf(rect[0], rect[1], rect[2], rect[1], rect[2], rect[3], rect[0], rect[3]), 0)
-            if (!follows.moved(box[0], box[1], box[2], box[3])) return false
-            shiftAll(dict, rect, null, tx, ty)
-            note(areas, box, dy)
-            return true
+            val to = follows.where(box[0], box[1], box[2], box[3]) ?: return
+            val t = translation(geom, to)
+            shiftAll(dict, rect, null, t[0], t[1])
+            note(box, to)
+            changed.add(dict)
+            if (to.pageIndex != pageIndex) leaving[dict] = to
+            return
         }
         val n = quads.size / 8
         val boxes = Array(n) { displayBox(geom, quads, it * 8) }
-        val goes = BooleanArray(n) { follows.moved(boxes[it][0], boxes[it][1], boxes[it][2], boxes[it][3]) }
-        val count = goes.count { it }
-        if (count == 0) return false
-        for (q in 0 until n) if (goes[q]) note(areas, boxes[q], dy)
-        if (count == n) {
-            shiftAll(dict, rect, quads, tx, ty)
-            return true
+        val goes = Array(n) { follows.where(boxes[it][0], boxes[it][1], boxes[it][2], boxes[it][3]) }
+        if (goes.all { it == null }) return
+        for (q in 0 until n) goes[q]?.let { note(boxes[q], it) }
+        val first = goes[0]
+        if (first != null && goes.all { it === first }) {
+            val t = translation(geom, first)
+            shiftAll(dict, rect, quads, t[0], t[1])
+            changed.add(dict)
+            if (first.pageIndex != pageIndex) leaving[dict] = first
+            return
         }
-        // Some of its lines moved and some did not.
+
+        // Its lines did not all go the same way. Those that are on this page afterwards stay
+        // one annotation, pulled apart as its lines were; those that went to another page
+        // become one there. If none is left here, the annotation itself goes with the first.
+        fun copy(): COSDictionary {
+            val copy = COSDictionary(dict)
+            copy.removeItem(COSName.AP)
+            copy.removeItem(POPUP)
+            copy.removeItem(NM)
+            copy.removeItem(STRUCT_PARENT)
+            return copy
+        }
         if (Markup.isHighlight(dict)) {
-            val now = Markup.displayQuads(dict, geom).map { q ->
-                if (follows.moved(q.left, q.top, q.right, q.bottom)) {
-                    Quad(q.x1, q.y1 + dy, q.x2, q.y2 + dy, q.x3, q.y3 + dy, q.x4, q.y4 + dy)
-                } else {
-                    q
-                }
+            val here = ArrayList<Quad>()
+            val there = LinkedHashMap<Destination, ArrayList<Quad>>()
+            for (q in Markup.displayQuads(dict, geom)) {
+                val to = follows.where(q.left, q.top, q.right, q.bottom)
+                val now = if (to == null) q else Quad(
+                    q.x1 + to.dx, q.y1 + to.dy, q.x2 + to.dx, q.y2 + to.dy, q.x3 + to.dx, q.y3 + to.dy, q.x4 + to.dx, q.y4 + to.dy,
+                )
+                if (to == null || to.pageIndex == pageIndex) here.add(now) else there.getOrPut(to) { ArrayList() }.add(now)
             }
-            Markup.requad(doc, dict, geom, now)
-            return true
+            val home = if (here.isEmpty()) there.keys.firstOrNull() else null
+            for ((to, list) in there) {
+                if (to === home) continue
+                val other = copy()
+                Markup.requad(doc, other, to.geom, list)
+                arriving.add(other to to)
+            }
+            if (home != null) {
+                Markup.requad(doc, dict, home.geom, there.getValue(home))
+                leaving[dict] = home
+            } else {
+                Markup.requad(doc, dict, geom, here)
+            }
+            changed.add(dict)
+            return
         }
         // The margin the box had around its lines is kept.
         val before = bounds(quads)
@@ -137,19 +247,42 @@ internal object AnnotationFlow {
             max(0f, before[0] - min(rect[0], rect[2])), max(0f, before[1] - min(rect[1], rect[3])),
             max(0f, max(rect[0], rect[2]) - before[2]), max(0f, max(rect[1], rect[3]) - before[3]),
         )
-        for (q in 0 until n) {
-            if (!goes[q]) continue
-            for (k in 0 until 4) {
-                quads[q * 8 + 2 * k] += tx
-                quads[q * 8 + 2 * k + 1] += ty
+        fun settle(target: COSDictionary, lines: List<Int>) {
+            val out = FloatArray(lines.size * 8)
+            for ((i, q) in lines.withIndex()) {
+                val to = goes[q]
+                val t = if (to == null) floatArrayOf(0f, 0f) else translation(geom, to)
+                for (k in 0 until 4) {
+                    out[i * 8 + 2 * k] = quads[q * 8 + 2 * k] + t[0]
+                    out[i * 8 + 2 * k + 1] = quads[q * 8 + 2 * k + 1] + t[1]
+                }
             }
+            val after = bounds(out)
+            target.setItem(QUADPOINTS, array(out))
+            target.setItem(COSName.RECT, array(floatArrayOf(after[0] - pad[0], after[1] - pad[1], after[2] + pad[2], after[3] + pad[3])))
+            // what it looked like was drawn for the lines where they were: viewers draw it anew
+            target.removeItem(COSName.AP)
         }
-        val after = bounds(quads)
-        dict.setItem(QUADPOINTS, array(quads))
-        dict.setItem(COSName.RECT, array(floatArrayOf(after[0] - pad[0], after[1] - pad[1], after[2] + pad[2], after[3] + pad[3])))
-        // what it looked like was drawn for the lines where they were: viewers draw it anew
-        dict.removeItem(COSName.AP)
-        return true
+        val here = ArrayList<Int>()
+        val there = LinkedHashMap<Destination, ArrayList<Int>>()
+        for (q in 0 until n) {
+            val to = goes[q]
+            if (to == null || to.pageIndex == pageIndex) here.add(q) else there.getOrPut(to) { ArrayList() }.add(q)
+        }
+        val home = if (here.isEmpty()) there.keys.firstOrNull() else null
+        for ((to, lines) in there) {
+            if (to === home) continue
+            val other = copy()
+            settle(other, lines)
+            arriving.add(other to to)
+        }
+        if (home != null) {
+            settle(dict, there.getValue(home))
+            leaving[dict] = home
+        } else {
+            settle(dict, here)
+        }
+        changed.add(dict)
     }
 
     /** Moves an annotation as a whole. */
@@ -174,11 +307,6 @@ internal object AnnotationFlow {
             }
             if (ok) dict.setItem(INKLIST, moved)
         }
-    }
-
-    private fun note(areas: MutableList<Quad>, box: FloatArray, dy: Float) {
-        areas.add(Quad(box[0], box[1], box[2], box[1], box[2], box[3], box[0], box[3]))
-        areas.add(Quad(box[0], box[1] + dy, box[2], box[1] + dy, box[2], box[3] + dy, box[0], box[3] + dy))
     }
 
     private fun numbers(value: COSBase?): FloatArray? {

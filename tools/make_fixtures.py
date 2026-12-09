@@ -1487,6 +1487,186 @@ def make_flow():
     ], out("flow.pdf"))
     make_flow_table()
     make_flow_odd()
+    make_flow_book()
+
+
+def make_flow_book():
+    """
+    flow_book.pdf: a book of 25 pages, for text that no longer fits on its page and has to go
+    on on the next - or cannot.
+
+    Body text is Helvetica 11 on 14 with 7 points between paragraphs, 451 wide; first baseline
+    770, the last 70 or a little above (nothing is made to stand on a grid). As in a book, the
+    text stands nearer the inner edge: from x = 80 on right-hand pages (1, 3, ...), from
+    x = 64 on left-hand pages. Running head with a rule under it: the chapter on right-hand
+    pages, the title of the book on left-hand ones; the page number at the foot. Every
+    paragraph begins with a word of its own (R01:, R02:, ...).
+
+      page  1      chapter 1 begins: its heading stands low on the page; text to the last line
+      page  2      full; a paragraph runs on from page 1
+      page  3      full
+      page  4      the chapter ends less than half way down
+      page  5      chapter 2 begins (heading low on the page); full
+      page  6      full, and its last paragraph ends with the page (its last line is short)
+      page  7      begins with a new paragraph; full, and the chapter ends with the page
+      page  8      chapter 3 begins (heading low on the page); full
+      page  9      full
+      page 10      a page on its side for a wide table (842 x 595)
+      page 11      full
+      page 12      a plate: a picture all over the page, with a caption
+      page 13      full
+      page 14      text in two columns, full
+      pages 15-24  ten full pages of text that runs on
+      page 25      full; the last page
+    """
+    try:
+        from reportlab.pdfbase.pdfmetrics import stringWidth
+    except ImportError:
+        warn("reportlab not available: flow_book.pdf")
+        return
+    width, first, last, lead, gap = 451, 770, 70, 14, 7
+    holder = {}
+    count = {"n": 0, "seed": 7}
+
+    def resources(pdf, f1, f2, f3):
+        if "id" not in holder:
+            holder["id"] = flow_image(pdf)
+        return "<< /Font << /F1 %d 0 R /F2 %d 0 R /F3 %d 0 R >> /XObject << /Im1 %d 0 R >> >>" % (
+            f1, f2, f3, holder["id"])
+
+    def left_of(number):
+        return 80 if number % 2 == 1 else 64
+
+    def furniture(number, chapter):
+        x = left_of(number)
+        head = chapter if number % 2 == 1 else "The River Book"
+        hx = x + width - stringWidth(head, "Helvetica", 9) if number % 2 == 1 else x
+        foot = str(number)
+        return ("BT /F1 9 Tf %.2f 806 Td (%s) Tj ET\n" % (hx, head)
+                + "0.5 w %d 798 m %d 798 l S\n" % (x, x + width)
+                + "BT /F1 9 Tf %.2f 36 Td (%s) Tj ET\n" % (x + (width - stringWidth(foot, "Helvetica", 9)) / 2, foot))
+
+    def paragraph(sentences=None):
+        count["n"] += 1
+        count["seed"] = (count["seed"] * 73 + 19) % 101
+        n = sentences or 4 + count["seed"] % 6
+        return flow_wrap(flow_text("R%02d" % count["n"], n, count["seed"] % 10), width)
+
+    class Story:
+        """Text that runs on from page to page."""
+
+        def __init__(self):
+            self.rest = None  # the lines of a paragraph that the end of a page parted
+            self.y = first
+
+        def fill(self, x, y=first, stop=last, until=None):
+            """
+            Sets text from the baseline y down to stop. With until, no paragraph begins below
+            that baseline. Leaves the baseline of the line after the last in self.y.
+            """
+            parts = []
+            while True:
+                if self.rest is None:
+                    if y < stop or (until is not None and y < until):
+                        break
+                    self.rest = paragraph()
+                room = int((y - stop) // lead) + 1
+                if room <= 0:
+                    break
+                take = self.rest[:room]
+                parts.append(para_stream(take, x, y, size=11, leading=lead))
+                y -= lead * len(take)
+                if len(take) < len(self.rest):
+                    self.rest = self.rest[len(take):]
+                    break
+                self.rest = None
+                y -= gap
+            self.y = y
+            return "".join(parts)
+
+        def close(self, x):
+            """A last paragraph that ends exactly with the page, on a short line."""
+            assert self.rest is None
+            room = int((self.y - last) // lead) + 1
+            lines = paragraph(14)[:room - 1] + ["and so it ended."]
+            assert len(lines) == room and room >= 3, room
+            self.y -= lead * room
+            return para_stream(lines, x, self.y + lead * room, size=11, leading=lead)
+
+    pages = []
+
+    def text_page(content):
+        pages.append({"content": content, "mediabox": A4, "resources_fn": resources, "compress": True})
+
+    def opening(number, chapter, title, story, **how):
+        x = left_of(number)
+        return (furniture(number, chapter) + "BT /F2 20 Tf %d 640 Td (%s) Tj ET\n" % (x, title)
+                + story.fill(x, 596, **how))
+
+    def running(number, chapter, story, **how):
+        return furniture(number, chapter) + story.fill(left_of(number), **how)
+
+    # ---- chapter 1: pages 1 to 4 ----
+    story = Story()
+    text_page(opening(1, "The river", "1  The river", story))
+    text_page(running(2, "The river", story))
+    text_page(running(3, "The river", story))
+    text_page(running(4, "The river", story, until=640))
+    assert story.rest is None and 420 < story.y < 640, story.y
+
+    # ---- chapter 2: pages 5 to 7 ----
+    story = Story()
+    text_page(opening(5, "The boats", "2  The boats", story))
+    text_page(running(6, "The boats", story, until=250) + story.close(left_of(6)))
+    assert story.rest is None
+    text_page(running(7, "The boats", story, until=250) + story.close(left_of(7)))
+    assert story.rest is None
+
+    # ---- chapter 3: pages 8, 9, 11 and 13, with a table and a plate between them ----
+    story = Story()
+    text_page(opening(8, "The crews", "3  The crews", story))
+    text_page(running(9, "The crews", story))
+    # page 10: on its side, for a wide table
+    c = ["BT /F2 12 Tf 60 540 Td (Table 1: crews and their results by season) Tj ET\n"]
+    rows = ["Season", "2019", "2020", "2021", "2022", "2023"]
+    cols = ["Senior eight", "Junior four", "Masters pair", "Novice eight", "Coxed four"]
+    c.append("0.75 w\n")
+    for r in range(len(rows) + 1):
+        c.append("60 %d m 782 %d l S\n" % (510 - 28 * r, 510 - 28 * r))
+    for k in range(len(cols) + 2):
+        c.append("%d 510 m %d %d l S\n" % (60 + 120.33 * k, 60 + 120.33 * k, 510 - 28 * len(rows)))
+    for r, label in enumerate(rows):
+        c.append("BT /F1 10 Tf 66 %d Td (%s) Tj ET\n" % (492 - 28 * r, label))
+        for k, name in enumerate(cols):
+            cell = name if r == 0 else "%d wins, %d races" % ((r * 3 + k * 5) % 7, 9 + (r + k) % 5)
+            c.append("BT /F1 10 Tf %d %d Td (%s) Tj ET\n" % (66 + 120.33 * (k + 1), 492 - 28 * r, cell))
+    pages.append({"content": "".join(c), "mediabox": "[0 0 842 595]", "resources_fn": resources, "compress": True})
+    text_page(running(11, "The crews", story))
+    # page 12: a plate
+    pages.append({"content": "q 595 0 0 842 0 0 cm /Im1 Do Q\n"
+                             "BT /F2 11 Tf 1 g 64 60 Td (Plate 1: the boathouse at dusk) Tj ET\n",
+                  "mediabox": A4, "resources_fn": resources, "compress": True})
+    text_page(running(13, "The crews", story))
+
+    # ---- page 14: two columns ----
+    c = [furniture(14, "The crews")]
+    for k, x in enumerate((64, 300)):
+        y = first
+        for marker, n, start in (("C%da" % (k + 1), 9, 2 + k), ("C%db" % (k + 1), 12, 5 + k), ("C%dc" % (k + 1), 40, 1 + k)):
+            lines = flow_wrap(flow_text(marker, n, start), 215)
+            room = int((y - last) // lead) + 1
+            take = lines[:room]
+            c.append(para_stream(take, x, y, size=11, leading=lead))
+            y -= lead * len(take) + gap
+    text_page("".join(c))
+
+    # ---- chapter 4: pages 15 to 25 ----
+    story = Story()
+    for number in range(15, 26):
+        text_page(running(number, "The seasons", story))
+
+    assert len(pages) == 25, len(pages)
+    raw_document(pages, out("flow_book.pdf"))
 
 
 def make_flow_table():

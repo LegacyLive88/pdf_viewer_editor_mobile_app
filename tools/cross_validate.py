@@ -16,6 +16,11 @@ PdfTestBase.publish) that states what must be true:
     pages              page count
     must_contain       text that has to be extractable per page
     must_not_contain   text that has to be gone per page
+    text_gone          per page: text of which the page has one occurrence fewer than the same
+                       page of the original (for text that repeats itself, where "gone" cannot
+                       be asked)
+    text_come          per page: text of which the page has one occurrence more than the same
+                       page of the original - or just one, on a page named in new_pages
     highlights         expected highlight boxes, "page:left,top,right,bottom" in display space
     highlight_count    number of highlight annotations per page
     original           file whose bytes the artifact must start with (incremental save)
@@ -23,6 +28,11 @@ PdfTestBase.publish) that states what must be true:
     moved_areas        boxes "page:left,top,right,bottom:down" (display space, as the page was):
                        what was in the box is now `down` points lower (higher when negative),
                        because the paragraph above it became longer or shorter
+    carried_areas      boxes "page:left,top,right,bottom:to:dx,dy" (display space, as the page
+                       was): what was in the box is now on page `to`, moved by dx, dy from
+                       where it stood on its own page, because its page was full
+    new_pages          pages of the artifact that an edit added: they show nothing but what
+                       was carried to them and what changed_areas names
     unchanged_pages    pages that must look exactly like the original
     same_pages         page of the artifact -> page of the earlier document it must look like
                        (pages that moved because others were deleted or added)
@@ -178,6 +188,8 @@ outline_kept_fine = {}
 outline_kept_as_rectangles = {}
 outlines_checked = 0
 moves_checked = 0
+carries_checked = 0
+texts_counted = 0
 
 
 def norm(s):
@@ -756,14 +768,18 @@ def check(json_path):
     if mu.page_count != spec["pages"]:
         fail(name, "MuPDF sees %d pages, expected %d" % (mu.page_count, spec["pages"]))
 
+    def page_texts(pdfium_doc, mu_doc, file_path, i):
+        texts = {"PDFium": pdfium_text(pdfium_doc, i), "MuPDF": mu_doc[i].get_text()}
+        if PDFTOTEXT:
+            r = subprocess.run([PDFTOTEXT, "-f", str(i + 1), "-l", str(i + 1), "-enc", "UTF-8", file_path, "-"],
+                               capture_output=True)
+            texts["Poppler"] = r.stdout.decode("utf-8", "replace")
+        return texts
+
     pages_with_text = set(spec["must_contain"]) | set(spec["must_not_contain"])
     for key in sorted(pages_with_text, key=int):
         i = int(key)
-        texts = {"PDFium": pdfium_text(doc, i), "MuPDF": mu[i].get_text()}
-        if PDFTOTEXT:
-            r = subprocess.run([PDFTOTEXT, "-f", str(i + 1), "-l", str(i + 1), "-enc", "UTF-8", path, "-"],
-                               capture_output=True)
-            texts["Poppler"] = r.stdout.decode("utf-8", "replace")
+        texts = page_texts(doc, mu, path, i)
         for engine, text in texts.items():
             n = norm(text)
             words = set(re.findall(r"\S+", text.replace("\u00a0", " ")))
@@ -779,6 +795,33 @@ def check(json_path):
             for needle in spec["must_not_contain"].get(key, []):
                 if norm(needle) in n:
                     fail(name, "%s still finds %r on page %d" % (engine, needle, i))
+
+    # --- text that left a page, and text that came to one -----------------------------------
+    gone = spec.get("text_gone", {})
+    come = spec.get("text_come", {})
+    if (gone or come) and "original" not in spec:
+        fail(name, "text_gone or text_come given without the document as it was")
+    elif gone or come:
+        global texts_counted
+        earlier_path = os.path.join(folder, spec["original"])
+        earlier_doc = pdfium.PdfDocument(earlier_path)
+        earlier_mu = pymupdf.open(earlier_path)
+        added = set(spec.get("new_pages", []))
+        for table, change in ((gone, -1), (come, 1)):
+            for key in sorted(table, key=int):
+                i = int(key)
+                now = page_texts(doc, mu, path, i)
+                was = {engine: "" for engine in now} if i in added else page_texts(earlier_doc, earlier_mu, earlier_path, i)
+                for engine in now:
+                    for needle in table[key]:
+                        before_n = norm(was[engine]).count(norm(needle))
+                        after_n = norm(now[engine]).count(norm(needle))
+                        if after_n - before_n != change:
+                            fail(name, "%s finds %r %d times on page %d, and found it %d times before: expected one %s" % (
+                                engine, needle, after_n, i, before_n, "fewer" if change < 0 else "more"))
+                        texts_counted += 1
+        earlier_doc.close()
+        earlier_mu.close()
 
     # --- highlights -------------------------------------------------------------------------
     for key, expected in spec.get("highlight_count", {}).items():
@@ -839,15 +882,30 @@ def check(json_path):
         moved.setdefault(int(page_s), []).append((tuple(float(v) for v in box_s.split(",")), float(down_s)))
     if moved and "original" not in spec:
         fail(name, "moved_areas given without the document as it was")
-    compare = sorted(set(areas) | set(moved) | set(spec.get("unchanged_pages", [])))
+    carried = {}
+    arriving = {}
+    for item in spec.get("carried_areas", []):
+        page_s, box_s, to_s, by_s = item.split(":")
+        box = tuple(float(v) for v in box_s.split(","))
+        dx, dy = (float(v) for v in by_s.split(","))
+        carried.setdefault(int(page_s), []).append(box)
+        arriving.setdefault(int(to_s), []).append((box, int(page_s), dx, dy))
+    new_pages = set(spec.get("new_pages", []))
+    if (carried or new_pages) and "original" not in spec:
+        fail(name, "carried_areas or new_pages given without the document as it was")
+    compare = sorted(set(areas) | set(moved) | set(spec.get("unchanged_pages", [])) | set(carried) | set(arriving) | new_pages)
     if compare and "original" in spec:
-        global moves_checked
+        global moves_checked, carries_checked
         original_path = os.path.join(folder, spec["original"])
         before_doc = pdfium.PdfDocument(original_path)
-        before_mu = pymupdf.open(original_path) if moved else None
+        before_mu = pymupdf.open(original_path) if moved or carried else None
         for i in compare:
-            before = render(before_doc, i, False)[:, :, :3].astype(np.int32)
             after = render(doc, i, False)[:, :, :3].astype(np.int32)
+            if i in new_pages:
+                # a page that was not there: nothing to compare it with but empty paper
+                before = np.full(after.shape, 255, dtype=np.int32)
+            else:
+                before = render(before_doc, i, False)[:, :, :3].astype(np.int32)
             if before.shape != after.shape:
                 fail(name, "page %d changed size" % i)
                 continue
@@ -895,12 +953,49 @@ def check(json_path):
                     different[y0:y1, x0:x1] = False
                     different[y0 + step:y1 + step, x0:x1] = False
                     moves_checked += 1
+            height, width = different.shape
+            # What went on to the next page: where it stood, this page need not look as it did.
+            for (l, t, r, b) in carried.get(i, []):
+                different[max(int(math.floor(t * SCALE)), 0):min(int(math.ceil(b * SCALE)), height),
+                          max(int(math.floor(l * SCALE)), 0):min(int(math.ceil(r * SCALE)), width)] = False
+            # What came from the page before: what this page shows of it has to be what that
+            # page showed, by every renderer's own account.
+            for (l, t, r, b), source, dx, dy in arriving.get(i, []):
+                sx, sy = int(round(dx * SCALE)), int(round(dy * SCALE))
+                if abs(dx * SCALE - sx) > 0.01 or abs(dy * SCALE - sy) > 0.01:
+                    fail(name, "page %d: a move of %g, %g points is not a whole number of pixels and cannot be compared" % (i, dx, dy))
+                    continue
+                x0, x1 = max(int(math.floor(l * SCALE)), 0, -sx), min(int(math.ceil(r * SCALE)), width, width - sx)
+                y0, y1 = max(int(math.floor(t * SCALE)), 0, -sy), min(int(math.ceil(b * SCALE)), height, height - sy)
+                if x1 <= x0 or y1 <= y0:
+                    fail(name, "page %d: carried area %s of page %d is not on the page" % (i, (l, t, r, b), source))
+                    continue
+                views = [("PDFium", render(before_doc, source, False)[:, :, :3].astype(np.int32), after),
+                         ("MuPDF", render_mupdf(before_mu, source).astype(np.int32), render_mupdf(mu, i).astype(np.int32))]
+                if PDFTOPPM:
+                    views.append(("Poppler", render_poppler(original_path, source).astype(np.int32), render_poppler(path, i).astype(np.int32)))
+                for renderer, was, now in views:
+                    if was.shape != now.shape or was.shape[:2] != (height, width):
+                        fail(name, "page %d: %s draws it in another size than page %d was, or than PDFium does" % (i, renderer, source))
+                        continue
+                    there = np.abs(was[y0:y1, x0:x1] - now[y0 + sy:y1 + sy, x0 + sx:x1 + sx]).max(axis=2) > 40
+                    there &= ~edited[y0 + sy:y1 + sy, x0 + sx:x1 + sx]
+                    if (was[y0:y1, x0:x1].min(axis=2) < 200).sum() == 0:
+                        fail(name, "page %d: nothing was drawn in the carried area %s of page %d" % (i, (l, t, r, b), source))
+                    count = int(there.sum())
+                    if count > max(24, there.size // 4000):
+                        ys, xs = np.nonzero(there)
+                        fail(name, "page %d: %s shows %d pixels of what came from page %d differently, around (%.0f..%.0f, %.0f..%.0f) pt" % (
+                            i, renderer, count, source, (xs.min() + x0 + sx) / SCALE, (xs.max() + x0 + sx) / SCALE,
+                            (ys.min() + y0 + sy) / SCALE, (ys.max() + y0 + sy) / SCALE))
+                different[y0 + sy:y1 + sy, x0 + sx:x1 + sx] = False
+                carries_checked += 1
             count = int(different.sum())
             allowed = max(24, different.size // 4000)
             if count > allowed:
                 ys, xs = np.nonzero(different)
-                fail(name, "page %d: %d pixels differ from the original outside the edited area, around (%.0f..%.0f, %.0f..%.0f) pt" % (
-                    i, count, xs.min() / SCALE, xs.max() / SCALE, ys.min() / SCALE, ys.max() / SCALE))
+                fail(name, "page %d: %d pixels differ from %s outside the edited area, around (%.0f..%.0f, %.0f..%.0f) pt" % (
+                    i, count, "empty paper" if i in new_pages else "the original", xs.min() / SCALE, xs.max() / SCALE, ys.min() / SCALE, ys.max() / SCALE))
         before_doc.close()
         if before_mu is not None:
             before_mu.close()
@@ -1287,6 +1382,11 @@ def main():
     if moves_checked:
         print("Moved parts of pages compared with where they were: %d, each with PDFium, MuPDF%s."
               % (moves_checked, " and Poppler" if PDFTOPPM else ""))
+    if carries_checked:
+        print("Parts of pages that went on to the next page compared with where they were: %d, each with PDFium, MuPDF%s."
+              % (carries_checked, " and Poppler" if PDFTOPPM else ""))
+    if texts_counted:
+        print("Text that left a page or came to one counted before and after: %d counts." % texts_counted)
     if pictures_checked:
         print("%d placed pictures looked at as the app looks at a signature (refused above %.0f%%); furthest off where placed: %s; "
               "looked for a pixel around: %s." % (

@@ -108,9 +108,16 @@ internal class Glyph(
     @JvmField val tick: Int,
     /** True when the glyph lies outside the bounding box of a form it is drawn in, i.e. is not shown. */
     @JvmField val clipped: Boolean,
-    /** True for text this app wrote when a paragraph was edited (see [GlyphExtractor.EDIT_TAG]). */
-    @JvmField val fromEdit: Boolean,
+    /**
+     * Which block of text this app wrote when a paragraph was edited the glyph belongs to (see
+     * [GlyphExtractor.EDIT_TAG]): counted from 1 in the order the page draws them, 0 for text
+     * that is no such text.
+     */
+    @JvmField val editBlock: Int,
 ) {
+    /** True for text this app wrote when a paragraph was edited. */
+    val fromEdit: Boolean get() = editBlock != 0
+
     /** Set by the layout pass for glyphs that merely repeat another glyph (fake bold, shadows). */
     @JvmField var duplicate: Boolean = false
 
@@ -145,6 +152,9 @@ internal class StreamContext(
 
     /** Inside text this app wrote when a paragraph was edited. */
     @JvmField var inEdit: Boolean = false
+
+    /** Which of those blocks of text it is inside, counted from 1; 0 outside them. */
+    @JvmField var editBlock: Int = 0
 
     /** Inside something this app added to the content: no part of what the stream was before. */
     @JvmField var inOwn: Boolean = false
@@ -239,7 +249,8 @@ internal class FlowBlock(
     /**
      * Where what it draws is from: 0 for content of this page, another number for content
      * that was brought in from another page (see [GlyphExtractor.flowOrigin]). Blocks of one
-     * origin draw parts of one and the same stream.
+     * origin draw parts of one and the same stream. The higher the number, the earlier it is
+     * read (see [GlyphExtractor.rank]).
      */
     @JvmField val origin: Int = 0,
 ) {
@@ -286,6 +297,7 @@ internal class GlyphExtractor(private val page: PDPage, private val geom: PageGe
 
     private val stack = ArrayList<StreamContext>()
     private var streamCounter = 0
+    private var editBlocks = 0
     private val u2d = geom.userToDisplay
 
     init {
@@ -349,18 +361,21 @@ internal class GlyphExtractor(private val page: PDPage, private val geom: PageGe
      * all operators that draw nothing, in their order (see [ticksOf]). So the number of those
      * operators that came before a glyph is the same in whichever copy the glyph is now
      * drawn, and says where it was before.
+     *
+     * Content that was brought in from the page before ([FlowBlock.origin]) stands at the
+     * head of the page, above the text the page had, and is read right before that: what was
+     * brought in last first, as it stands above what was brought in before it. Each time, the
+     * parts that come from different streams are numbered from the highest down in the order
+     * they are read in, so that the higher number is always read first. "Right before the
+     * text the page had" is found on the page itself: before the uppermost of the page's own
+     * letters below all that was brought in. What the page's content draws before that – a
+     * running head, often the page number too – is still read first.
      */
     private fun rank() {
         if (flows.isEmpty()) return
         val originOfLayer = HashMap<Int, Int>()
         for (b in flows) originOfLayer[b.ctx] = b.origin
         val originOf = IntArray(contexts.size) { originOfLayer[contexts[it].layer] ?: 0 }
-        // Content that was brought in from another page is read where the first of it is drawn.
-        val firstOf = HashMap<Int, Int>()
-        for (g in glyphs) {
-            val o = originOf[g.ctx]
-            if (o !in firstOf) firstOf[o] = g.streamIndex
-        }
         // For each stream: how far the streams around it had got when they drew it, from the
         // stream of its layer inwards.
         val paths = arrayOfNulls<IntArray>(contexts.size)
@@ -377,7 +392,7 @@ internal class GlyphExtractor(private val page: PDPage, private val geom: PageGe
                 val b = glyphs[j]
                 val oa = originOf[a.ctx]
                 val ob = originOf[b.ctx]
-                if (oa != ob) return@Comparator (firstOf[oa] ?: 0).compareTo(firstOf[ob] ?: 0)
+                if (oa != ob) return@Comparator ob.compareTo(oa)
                 val pa = pathOf(a.ctx)
                 val pb = pathOf(b.ctx)
                 val shared = min(pa.size, pb.size) + 1
@@ -390,7 +405,47 @@ internal class GlyphExtractor(private val page: PDPage, private val geom: PageGe
                 a.streamIndex.compareTo(b.streamIndex)
             },
         )
-        for ((position, index) in order.withIndex()) glyphs[index].rank = position
+        // What was brought in comes first in that order. It belongs right before the text
+        // that stands below it: so many of the page's own letters are read before it.
+        var incoming = 0
+        var top = Float.MAX_VALUE
+        var bottom = -Float.MAX_VALUE
+        for (g in glyphs) {
+            if (originOf[g.ctx] <= 0) continue
+            incoming++
+            if (g.text.isBlank()) continue
+            top = min(top, g.oy - g.asc)
+            bottom = max(bottom, g.oy)
+        }
+        var lead = 0
+        if (incoming > 0 && top < Float.MAX_VALUE) {
+            var anchor = -1
+            var anchorY = Float.MAX_VALUE
+            for (position in incoming until order.size) {
+                val g = glyphs[order[position]]
+                // (text written by an edit is at the end of the content, wherever it stands on
+                // the page: it is put in its place later, see LayoutAnalyzer)
+                if (g.fromEdit || g.text.isBlank() || g.oy <= bottom + 0.01f) continue
+                if (g.oy < anchorY - 0.01f) {
+                    anchorY = g.oy
+                    anchor = position
+                }
+            }
+            if (anchor >= 0) {
+                lead = anchor - incoming
+            } else {
+                // nothing of the page's own below it: then after what stands above it
+                while (incoming + lead < order.size && glyphs[order[incoming + lead]].oy <= top + 0.01f) lead++
+            }
+        }
+        for ((position, index) in order.withIndex()) {
+            glyphs[index].rank = when {
+                lead == 0 -> position
+                position < incoming -> position + lead
+                position < incoming + lead -> position - incoming
+                else -> position
+            }
+        }
     }
 
     // The interpreter restores its graphics stack when it finishes a stream, so what the page
@@ -478,6 +533,7 @@ internal class GlyphExtractor(private val page: PDPage, private val geom: PageGe
             if (m and MARK_EDIT != 0) edit = true
             if (m and MARK_OWN != 0) own = true
         }
+        if (!edit) ctx.editBlock = 0 else if (!ctx.inEdit) ctx.editBlock = ++editBlocks
         ctx.inEdit = edit
         ctx.inOwn = own
     }
@@ -497,6 +553,7 @@ internal class GlyphExtractor(private val page: PDPage, private val geom: PageGe
         val ctx = StreamContext(contexts.size, parent.id, parent.opIndex, form.cosObject, res)
         ctx.inherited = parent.inEdit
         ctx.inEdit = parent.inEdit
+        ctx.editBlock = parent.editBlock
         ctx.layer = parent.layer
         ctx.entryTick = parent.clock
         contexts.add(ctx)
@@ -1013,7 +1070,7 @@ internal class GlyphExtractor(private val page: PDPage, private val geom: PageGe
                 streamIndex = streamCounter++,
                 tick = ctx.clock,
                 clipped = clipped,
-                fromEdit = ctx.inEdit,
+                editBlock = if (ctx.inEdit) ctx.editBlock else 0,
             ),
         )
     }
