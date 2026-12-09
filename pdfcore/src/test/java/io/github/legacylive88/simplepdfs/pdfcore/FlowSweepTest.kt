@@ -38,7 +38,7 @@ class FlowSweepTest : FlowTestBase() {
     /** Every test document that opens without a password. */
     private val documents = listOf(
         "a4_turned.pdf", "annotated.pdf", "basic.pdf", "big.pdf", "boxes.pdf", "cairo.pdf", "chrome_article.pdf", "columns.pdf",
-        "encrypted_owner.pdf", "extras.pdf", "flow.pdf", "flow_odd.pdf", "flow_table.pdf", "form_boxes.pdf", "form_pages.pdf",
+        "encrypted_owner.pdf", "extras.pdf", "flow.pdf", "flow_book.pdf", "flow_foot.pdf", "flow_form.pdf", "flow_odd.pdf", "flow_table.pdf", "form_boxes.pdf", "form_pages.pdf",
         "form_shared.pdf", "form_stamp.pdf", "form_xfa.pdf", "fpdf_unicode.pdf", "incremental.pdf", "justified.pdf", "layers.pdf",
         "linearized.pdf", "lo_letter.pdf", "matplotlib_type3.pdf", "operators.pdf", "page_tree.pdf", "pool.pdf", "rotated.pdf",
         "scan.pdf", "signed.pdf", "tight.pdf", "xref_stream.pdf",

@@ -1488,6 +1488,193 @@ def make_flow():
     make_flow_table()
     make_flow_odd()
     make_flow_book()
+    make_flow_foot()
+    make_flow_form()
+
+
+def make_flow_form():
+    """
+    flow_form.pdf: four A4 pages that end with something drawn right under a short line of
+    text, for what belongs to that line and what belongs to the page.
+
+      page 1   a form, full to the last line: that line is the label "Notes:", and the three
+               lines to write on are below it, in the margin; across the very foot of the
+               page a coloured stripe - on this page only
+      page 2   begins lower, with a heading; ends with "Remarks:" and three lines to write
+               on, which reach down to where the content of a page ends
+      page 3   a letter that ends with "Yours faithfully," and room for a signature under it
+      page 4   ends with a table without lines down it: five rows with a rule under each,
+               the last row on the last line of the page and its rule in the margin
+
+    Body text is Helvetica 11 on 14, from x = 72 to 523; first baseline 770, last 70. No
+    running heads and no page numbers. Paragraphs begin with a word of their own (F1:, G1:,
+    H1:, T1:, ...).
+    """
+    try:
+        import reportlab  # noqa: F401  (widths for breaking lines)
+    except ImportError:
+        warn("reportlab not available: flow_form.pdf")
+        return
+    width = 451
+    first, last, lead = 770, 70, 14
+
+    def filled(c, y, marker, start, until):
+        """A long paragraph whose last line stands exactly on the baseline until."""
+        lines = flow_wrap(flow_text(marker, 60, start), width)
+        room = (y - until) // lead + 1
+        y = until + lead * (room - 1)
+        part, y = flow_lines(lines[:room], 72, y)
+        c.append(part)
+        assert y + lead == until, (y, until)
+
+    def paragraphs(c, y, specs):
+        for marker, n, start in specs:
+            part, y = flow_lines(flow_wrap(flow_text(marker, n, start), width), 72, y)
+            c.append(part)
+            y -= 8
+        return y
+
+    def rule(y):
+        return "0.5 w 72 %d m 523 %d l S\n" % (y, y)
+
+    # ---- page 1: a form that is full; lines to write on in the margin, a stripe at the foot ----
+    c = []
+    y = paragraphs(c, first, (("F1", 5, 0), ("F2", 6, 3), ("F3", 5, 6)))
+    filled(c, y, "F4", 1, last + lead + 8)
+    c.append("BT /F1 11 Tf 72 %d Td (Notes:) Tj ET\n" % last)
+    for k in (1, 2, 3):
+        c.append(rule(last - 18 * k))
+    c.append("0.20 0.33 0.55 rg 0 0 595 6 re f\n")
+    page1 = "".join(c)
+
+    # ---- page 2: begins lower; "Remarks:" and lines to write on down to the foot ----
+    c = ["BT /F2 14 Tf 72 700 Td (Application for a mooring) Tj ET\n"]
+    y = paragraphs(c, 672, (("G1", 4, 2), ("G2", 5, 5), ("G3", 4, 8)))
+    filled(c, y, "G4", 3, 142 + lead + 8)
+    c.append("BT /F1 11 Tf 72 142 Td (Remarks:) Tj ET\n")
+    for yy in (124, 100, 76):
+        c.append(rule(yy))
+    page2 = "".join(c)
+
+    # ---- page 3: a letter that ends with its closing ----
+    c = ["BT /F1 11 Tf 72 %d Td (9 December 2026) Tj ET\n" % first]
+    y = paragraphs(c, first - lead - 8, (("H1", 5, 1), ("H2", 6, 4), ("H3", 5, 7)))
+    filled(c, y, "H4", 2, 126 + lead + 8)
+    c.append("BT /F1 11 Tf 72 126 Td (Yours faithfully,) Tj ET\n")
+    page3 = "".join(c)
+
+    # ---- page 4: a table without lines down it, to the last line of the page ----
+    c = []
+    y = paragraphs(c, first, (("T1", 4, 0), ("T2", 5, 4)))
+    rows = [("Mooring A, north bank", "1 240.00"), ("Mooring B, north bank", "1 240.00"),
+            ("Mooring C, by the slipway", "1 480.00"), ("Mooring D, south bank", "980.00"),
+            ("Mooring E, south bank", "980.00")]
+    top = last + 36 * (len(rows) - 1)
+    filled(c, y, "T3", 6, top + 20 + 22)
+    c.append(rule(top + 20))
+    for k, (item, price) in enumerate(rows):
+        yy = top - 36 * k
+        c.append("BT /F1 11 Tf 72 %d Td (%s) Tj ET\n" % (yy, item))
+        c.append("BT /F1 11 Tf 440 %d Td (%s) Tj ET\n" % (yy, price))
+        c.append(rule(yy - 16))
+    page4 = "".join(c)
+
+    raw_document([
+        {"content": page1, "mediabox": A4},
+        {"content": page2, "mediabox": A4},
+        {"content": page3, "mediabox": A4},
+        {"content": page4, "mediabox": A4},
+    ], out("flow_form.pdf"))
+
+
+def make_flow_foot():
+    """
+    flow_foot.pdf: three A4 pages with something at the foot of each, for what stays there
+    when the text above it gets longer and what goes on with the text.
+
+      page 1   full to the last line; in the margin below the text a small picture in the
+               corner (initials) and a short rule - on this page only, so nothing says that
+               they are what every page has
+      page 2   carries on from page 1 and is full: its last line is a line to sign on - a
+               label, a rule, and a picture (a signature) that hangs below the rule, most of
+               it in the margin
+      page 3   a letter: it begins lower on the page, ends half way down and has "Signed"
+               and "Date" with their rules on the last line of the page
+
+    Body text is Helvetica 11 on 14, from x = 72 to 523; first baseline 770, last 70. No
+    running heads and no page numbers. Paragraphs begin with a word of their own (M1:, N1:,
+    L1:, ...).
+    """
+    try:
+        import reportlab  # noqa: F401  (widths for breaking lines)
+    except ImportError:
+        warn("reportlab not available: flow_foot.pdf")
+        return
+    width = 451
+    first, last, lead = 770, 70, 14
+    holder = {}
+
+    def resources(pdf, f1, f2, f3):
+        if "id" not in holder:
+            holder["id"] = flow_image(pdf)
+        return "<< /Font << /F1 %d 0 R /F2 %d 0 R /F3 %d 0 R >> /XObject << /Im1 %d 0 R >> >>" % (
+            f1, f2, f3, holder["id"])
+
+    def filled(c, y, marker, start, until):
+        """A long paragraph cut so that its last line stands exactly on the baseline until."""
+        lines = flow_wrap(flow_text(marker, 60, start), width)
+        room = (y - until) // lead + 1
+        y = until + lead * (room - 1)
+        part, y = flow_lines(lines[:room], 72, y)
+        c.append(part)
+        assert y + lead == until, (y, until)
+        return lines[room:]
+
+    # ---- page 1: full, with initials and a rule in the margin ----
+    c = []
+    y = first
+    for marker, n, start in (("M1", 5, 0), ("M2", 6, 3), ("M3", 5, 6)):
+        part, y = flow_lines(flow_wrap(flow_text(marker, n, start), width), 72, y)
+        c.append(part)
+        y -= 8
+    rest = filled(c, y, "M4", 1, last)
+    c.append("q 30 0 0 15 493 38 cm /Im1 Do Q\n")
+    c.append("0.5 w 72 44 m 200 44 l S\n")
+    page1 = "".join(c)
+
+    # ---- page 2: carries on; a line to sign on is its last line ----
+    c = []
+    y = first
+    part, y = flow_lines(rest[:4], 72, y)
+    c.append(part)
+    y -= 8
+    for marker, n, start in (("N1", 6, 2), ("N2", 7, 5), ("N3", 6, 8)):
+        part, y = flow_lines(flow_wrap(flow_text(marker, n, start), width), 72, y)
+        c.append(part)
+        y -= 8
+    filled(c, y, "N4", 4, last + 2 * lead)
+    c.append("BT /F1 11 Tf 72 %d Td (Signature:) Tj ET\n" % last)
+    c.append("0.5 w 130 %d m 330 %d l S\n" % (last - 2, last - 2))
+    c.append("q 80 0 0 32 150 %d cm /Im1 Do Q\n" % (last - 26))
+    page2 = "".join(c)
+
+    # ---- page 3: a letter, signed at the foot ----
+    c = ["BT /F2 14 Tf 72 700 Td (Riverside Rowing Club) Tj ET\n",
+         "BT /F1 11 Tf 72 672 Td (9 December 2026) Tj ET\n"]
+    y = 644
+    for marker, n, start in (("L1", 4, 0), ("L2", 3, 4), ("L3", 3, 7)):
+        part, y = flow_lines(flow_wrap(flow_text(marker, n, start), width), 72, y)
+        c.append(part)
+        y -= 8
+    c.append("BT /F1 11 Tf 72 %d Td (Signed:) Tj ET\n0.5 w 116 %d m 300 %d l S\n" % (last, last - 2, last - 2))
+    c.append("BT /F1 11 Tf 330 %d Td (Date:) Tj ET\n0.5 w 362 %d m 523 %d l S\n" % (last, last - 2, last - 2))
+    page3 = "".join(c)
+
+    raw_document([
+        {"content": page1, "mediabox": A4, "resources_fn": resources},
+        {"content": page2, "mediabox": A4, "resources_fn": resources},
+        {"content": page3, "mediabox": A4, "resources_fn": resources},
+    ], out("flow_foot.pdf"))
 
 
 def make_flow_book():

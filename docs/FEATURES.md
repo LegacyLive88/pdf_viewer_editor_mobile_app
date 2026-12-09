@@ -1987,17 +1987,29 @@ and what no longer fits *there* goes on to the page after it, and so on until a 
 room. Where it does not – the document ends, a chapter ends, the next page is a table on
 its side – a page is added for it. Text of more than a page gets as many pages as it takes.
 
+Three things are looked after at the foot of a page, where a reader would not think twice:
+- **White space is used up first.** What stands at the foot with white space above it – the
+  line to sign on under a letter, a signature put low on the page – stays where it is, and
+  the text above comes down towards it for as long as an empty line is left between them.
+  Only then does it go on to the next page.
+- **What stands in the margin belongs to the page.** Initials in a corner, a stamp, a stripe
+  across the foot stay where they are, whatever the text above them does.
+- **A label is not parted from what stands under it.** Lines to write on, a box for remarks,
+  a signature under the closing of a letter and the rule under the last row of a table go on
+  to the next page with the short line they stand under, and never without it.
+
 What moves: text, rules, shapes, pictures, the rows of a table, and what lies *on* them – the
 highlight on a line, the link on a word, the tick in a box, the field of a form beside its
 label. A frame around the text and the lines that run down a table are not moved but made
 longer or shorter. What does not move: what every page has (running heads and feet, page
 numbers and the rules beside them), what is as large as the page (a ground, a border), text
 that runs up the margin, a column beside the one that was edited, a picture the text runs
-beside.
+beside, what stands by itself in the margin at the foot.
 
 `PdfSession.replaceParagraph` reports what happened in `ParagraphEditResult.flow`:
 `MOVED` (with `movedBy`, in points, down when positive), `NOT_NEEDED` (as many lines as
-before, or nothing below the paragraph) or `LEFT_IN_PLACE` with the reason in
+before, nothing below the paragraph, or everything below it stayed because the paragraph
+grew into white space) or `LEFT_IN_PLACE` with the reason in
 `flowObstacle`. For an edit that went beyond its page the result also says how far:
 `lastPageChanged` (the last page that is not what it was), `pageAdded` and `pagesAdded`
 (the first page that was added, and how many; -1 and 0 when none was), and
@@ -2153,6 +2165,16 @@ own).
   request reads "potentially intelligently moving everything up": what is on the same page
   does move up; pulling text back across pages is the one part that was left out, for this
   reason.)
+- **Nothing that is drawn leaves without the words it belongs to.** Where no line of text
+  would leave the page – only a rule, a box or a picture that stands lowest and has no room
+  to go down, while the text above it has – two things are looked for above it. The *label*
+  it stands right under: a paragraph of one or two lines, no more than an empty line above
+  it (two sizes of the type from its baseline). It goes on as well: "Remarks:" with the box
+  for them, the closing of a letter with the signature under it, a caption with its figure.
+  And the *series* it carries on: rules or boxes of one length, one under the other and no
+  more than 12 mm apart, go together – lines to write on, and so on up to their label. A
+  line to write on alone on a new page says nothing. Running text is no label: a figure
+  under the last line of a long paragraph goes on by itself.
 - **The same means as within a page.** What goes to another page is not written anew: the
   page it comes from is drawn there once more, with everything else switched off and placed
   where it belongs (`FlowWriter`, a form XObject in an `/LSPFlow` block of the receiving
@@ -2160,9 +2182,51 @@ own).
   list of operators. Read by this app, what came in stands before the text the page had,
   after its running head.
 
+**Decisions: the foot of the page**
+- **White space is used up before anything leaves the page.** Where something would have to
+  leave, the page is looked over from there upwards for white space: a place where what
+  moves stands more than three empty lines below what is above it (edge to edge, in sizes
+  of the type). What stands there was put there – a line to sign on at the foot of a letter,
+  a note at the foot of a form, a signature – and not left there by the text. It stays, with
+  everything below it; what is above comes down towards it. The lowest such place is taken,
+  so that as little as possible stays behind, and one empty line is always left: with less
+  the two would read as one paragraph. A page that takes lines in from the page before it
+  uses up its white space in the same way before it passes anything on (not the white
+  above its first line: that is where the lines come in).
+- **… but only then.** While everything still fits, everything below the paragraph moves
+  together and keeps its distances, as in a word processor. And where the paragraph itself
+  has more lines than the page has room for, what is below goes on with it: white space
+  under a paragraph that has left the page is of no use to it. Columns are not held either.
+- **Once the white space is used up, what was held goes on like the rest.** From then on it
+  is text below the paragraph like any other, and comes up with it when the paragraph gets
+  shorter. Nothing is remembered about a page from one edit to the next; Undo is what puts
+  a page back exactly.
+- **What stands in the margin at the foot belongs to the page.** A picture more than half of
+  which is below the lowest line that text may stand on, or a rule or shape that begins more
+  than a line (1.2 sizes of the type) below it, is in the margin: initials in a corner, a
+  stamp, a rule or a stripe across the foot. It stays where it is when the text gets longer
+  and when it gets shorter, and it is in nobody's way: the last line of the text may stand
+  beside it as before. This is how it is told from what every page has (see above) where no
+  second page shows it – initials are on this page only.
+- **Unless it belongs to the text.** It lies on a line of text (by three quarters of the
+  line's height) or touches something that is part of the text: a signature on the rule to
+  sign on goes with that rule and its label. Or it is a rule or box, within the width of the
+  text, right under a label or the next of a series (as above): the lines to write on under
+  "Notes:" at the foot of a form, the rule under the last row of a table. Those go down, up
+  and on with their label.
+- **A picture in the margin is the page's, even right under the last line.** That is where
+  initials are put, on every page of a contract, and they must not follow a line of text to
+  the next page. A signature put in the margin under "Yours sincerely," on a full page
+  cannot be told from them and stays as well (see the known limits). A stripe or bar that
+  reaches across the page beyond the text is the page's too, however near the text it is.
+
 **Assumptions**
 - What is told from geometry alone can be wrong. The rules are chosen so that a wrong
   reading leaves things where they are rather than moving the wrong ones.
+- What stands more than three empty lines below the text above it was put where it is, not
+  left there by the text.
+- A picture in the bottom margin is initials or a stamp; a rule or box right under a short
+  line is that line's – a line to write on, not decoration.
 - A full page that is followed by a page of the same kind which begins at the top carries on
   on that page. (A page break that was put after a full page on purpose cannot be told from
   one that just happened.)
@@ -2209,6 +2273,21 @@ own).
   columns whose paragraphs happen to begin level are read as rows.
 - Text is never brought back from a later page when a paragraph gets shorter (see the
   decision above).
+- **Everything that moves on a page moves by the same distance.** What stands near the foot
+  does not go down part of the way: it either stays (white space) or goes with the text. So
+  where less than one empty line would be left above it, it goes on to the next page
+  although a little white is left on its own.
+- What was held at the foot while white space lasted is text like the rest afterwards: it
+  comes up when a paragraph above it gets shorter, and so may end a line or two higher than
+  it stood before the paragraph was made longer and shorter again. Undo puts it back exactly.
+- A signature put *in the margin* right under the last line of a full page ("Yours
+  sincerely,") is taken for the page's, like initials, and stays when that line goes on.
+  One that lies on the line or on the rule to sign on, or stands under the closing above
+  the margin, goes with it.
+- A thin rule within the width of the text right under a short last line is taken for that
+  line's; if it was decoration, it goes on with the line. (A rule further down, or a stripe
+  across the page, stays.) And a paragraph of three lines or more is no label: what stands
+  under it goes on without it, and a rule under it in the margin stays.
 
 **Should be tested**
 - The rules of the planner one by one, on made-up pages: growth, shrinking, deletion, rows
@@ -2243,22 +2322,32 @@ own).
   down.
 - That other PDF software shows what went to another page exactly as it showed it on the
   page it came from, shows an added page empty but for that, and counts the text once.
+- The foot of the page. White space: one place, several, none; as many lines as leave one
+  empty line, and one more; a frame that grows towards what is held; the paragraph itself
+  going on; a page that takes lines in; a line to sign on and a signature on real pages,
+  with undo of each step. The margin: a picture and a rule by themselves, a signature that
+  lies on its rule, initials put on a full page with this app, a stripe across the page.
+  A label and what stands under it: a box, lines to write on (with room for the label and
+  without), a signature under a closing, the rule under the last row of a table, running
+  text that is no label; the same lines coming up with their label when the text gets
+  shorter.
 
 **Tested today**
 
 | Test | Where | Covers |
 |---|---|---|
-| `FlowPlannerTest` (51) | engine | the rules, with boxes: `everythingBelowTheParagraphMovesByAsMuchAsItGrows`, `inATableTheRowsBelowMoveAndTheCellsOfTheSameRowStay`, `aRowGetsNoLowerThanItsTallestCell`, `inColumnsOnlyTheColumnOfTheParagraphMoves`, `twoLanguagesSideBySideAreRowsAlthoughBothSidesAreRunningText`, `whatLiesAcrossBothColumnsBelowThemMakesRoomOnlyWhenItHasTo`, `aThinRuleBelowBothColumnsIsNotPulledUpThroughTheOtherColumn`, `textBesideAPictureMovesAndThePictureStays`, `aFrameWithRoundedCornersGrowsBetweenItsCornersOnly`, `aHeadingThatFollowsADeletedParagraphKeepsTheDistanceItHad`, `whatIsSetWellApartFromADeletedParagraphComesUpByTheParagraphAndNoMore`, `whatStandsBesideALineAndReachesALittleBelowItKeepsTheRowAsItIs`, `aFullColumnIsRefused`, `otherTextAcrossTheLastLineOfTheParagraphIsRefused` and twenty-seven more. What no longer fits: `whatPassesTheLowestLineOfTextLeavesThePageFromThereDown`, `whatStandsBesideTheFirstThingThatLeavesLeavesWithIt`, `aLineThatBeginsAboveTheFirstThingThatLeavesStays`, `aParagraphThatGoesOnOnTheNextPageTakesAllThatIsBelowItAlong`, `aParagraphInAFrameOrAColumnDoesNotGoOnOnTheNextPage`, `theLowerEndsOfTwoColumnsDoNotLeaveThePage`, `theLastRowsOfATableLeaveThePageTogether`, `aTableWithLinesDownItIsNotPartedByTheEndOfThePage`, `whatIsDrawnAsOneLeavesAsOne`, `aPageThatTakesInLinesMovesItsTextDownAndPassesOnWhatNoLongerFits`, `aPageInColumnsThatIsFullTakesNothingIn` |
-| `FlowSurveyTest` (5) | engine | `runningHeadsAndPageNumbersAreKnownByStandingOnTheNextPageToo`, `aPageNumberAtTheFootIsKnownWithoutAnotherPageToCompare`, `aLongParagraphThatBeginsAlikeOnEveryPageIsText`, `aPageIsFullWhereThePagesOfTheDocumentEnd`, `textUpTheMarginAndAGroundBelongToThePage` |
+| `FlowPlannerTest` (63) | engine | the rules, with boxes: `everythingBelowTheParagraphMovesByAsMuchAsItGrows`, `inATableTheRowsBelowMoveAndTheCellsOfTheSameRowStay`, `aRowGetsNoLowerThanItsTallestCell`, `inColumnsOnlyTheColumnOfTheParagraphMoves`, `twoLanguagesSideBySideAreRowsAlthoughBothSidesAreRunningText`, `whatLiesAcrossBothColumnsBelowThemMakesRoomOnlyWhenItHasTo`, `aThinRuleBelowBothColumnsIsNotPulledUpThroughTheOtherColumn`, `textBesideAPictureMovesAndThePictureStays`, `aFrameWithRoundedCornersGrowsBetweenItsCornersOnly`, `aHeadingThatFollowsADeletedParagraphKeepsTheDistanceItHad`, `whatIsSetWellApartFromADeletedParagraphComesUpByTheParagraphAndNoMore`, `whatStandsBesideALineAndReachesALittleBelowItKeepsTheRowAsItIs`, `aFullColumnIsRefused`, `otherTextAcrossTheLastLineOfTheParagraphIsRefused` and twenty-six more. What no longer fits: `whatPassesTheLowestLineOfTextLeavesThePageFromThereDown`, `whatStandsBesideTheFirstThingThatLeavesLeavesWithIt`, `aLineThatBeginsAboveTheFirstThingThatLeavesStays`, `aParagraphThatGoesOnOnTheNextPageTakesAllThatIsBelowItAlong`, `aParagraphInAFrameOrAColumnDoesNotGoOnOnTheNextPage`, `theLowerEndsOfTwoColumnsDoNotLeaveThePage`, `theLastRowsOfATableLeaveThePageTogether`, `aTableWithLinesDownItIsNotPartedByTheEndOfThePage`, `whatIsDrawnAsOneLeavesAsOne`, `aPageThatTakesInLinesMovesItsTextDownAndPassesOnWhatNoLongerFits`, `aPageInColumnsThatIsFullTakesNothingIn`. The foot of the page: `whiteSpaceIsUsedUpBeforeAnythingLeavesThePage`, `theLowestWhiteSpaceIsTheOneThatIsUsed`, `theSpaceBetweenParagraphsIsNotWhiteSpaceToUseUp`, `aFrameThatGrowsComesDownTowardsWhatIsHeldLikeTheTextInIt`, `whenTheParagraphItselfGoesOnEverythingBelowItGoesWithIt`, `aPageThatTakesLinesInUsesUpItsWhiteSpaceToo`, `whatStandsInTheMarginAtTheFootStaysAndIsInNobodysWay`, `aBoxThatHasToLeaveTakesTheLabelItStandsUnderAlong`, `linesToWriteOnLeaveThePageTogetherAndTheirLabelWithThem`, `aSignatureUnderTheClosingOfALetterTakesTheClosingAlong`, `aPictureUnderRunningTextLeavesByItself`, `theRuleUnderTheLastRowLeavesWithItsRowAndTheRuleAboveItStays` |
+| `FlowSurveyTest` (7) | engine | `runningHeadsAndPageNumbersAreKnownByStandingOnTheNextPageToo`, `aPageNumberAtTheFootIsKnownWithoutAnotherPageToCompare`, `aLongParagraphThatBeginsAlikeOnEveryPageIsText`, `aPageIsFullWhereThePagesOfTheDocumentEnd`, `textUpTheMarginAndAGroundBelongToThePage`, `whatStandsByItselfInTheMarginAtTheFootBelongsToThePage`, `whatStandsRightUnderALabelBelongsToTheTextAndAStripeAcrossThePageDoesNot` |
 | `GraphicsTest` (9) | engine | lines, shapes, pictures, forms and shadings are read where they are drawn, on plain and turned pages; curves and slanted lines; what is clipped away; `textThatIsAlsoAClippingPathMakesAPageImmovable` |
 | `ParagraphFlowTest` (12) | engine | a report of four pages with heads and feet, within a page: `aShorterParagraphPullsUpWhatIsBelowIt`, `aLongerParagraphPushesDownWhatIsBelowItAndALinkGoesWithItsText`, `emptyingAParagraphLetsWhatFollowedItTakeItsPlace`, `theLastParagraphOfAPageGrowsIntoTheRoomBelowIt`, `whatEveryPageHasIsEditedWhereItIs`, `withMovingSwitchedOffEverythingStaysWhereItIs`, `aParagraphOfAsManyLinesAsBeforeMovesNothing`, `editsCanFollowEachOtherAndEachCanBeUndone`, `movedTextCanBeFoundSelectedHighlightedAndEdited`, `highlightsGoWithTheTextTheyAreOn`, `aSavedCopyHoldsNothingOfWhatWasRemoved`, `whenMovingGoesWrongTheParagraphIsEditedInPlace` |
 | `FlowLayoutsTest` (25) | engine | pages that are not one column of text. An invoice: `aRowOfATableGrowsAndTheRowsBelowMakeRoom`, `aRowOfATableShrinksAndTheRowsBelowCloseUp`, `aCellGrowsIntoTheRoomItsRowHasAndStaysBetweenTheLinesOfItsColumn`, `aCellThatOutgrowsItsRowMakesTheRowHigher`, `aPanelGrowsWithTheTextInIt`, `anAddressGrowsByTheLinesThatAreTyped`, `aHighlightAcrossRowsIsPulledApartWithThem`, `aTickGoesWithItsBoxAndCanBeTakenOffAgain`, `aTickThatWasAllThatMovedLeavesNothingBehindWhenItIsTakenOff`. Two columns: `inTwoColumnsOnlyTheColumnOfTheParagraphMovesAndWhatIsBelowBothMakesRoom`, `aShorterParagraphInAColumnPullsUpItsColumnOnly`, `theOtherColumnMovesJustTheSame`, `theLastParagraphOfAColumnGrowsIntoTheRoomBelowIt`, `aColumnThatWouldRunOffThePageStaysAsItIs`, `inAnArticleOfTwoColumnsTheOtherColumnIsNotTouched`. Beside a picture: `textBesideAPictureGoesDownAndThePictureStays`, `comingUpBesideAPictureTheTextBelowThePictureStaysWhereItIs`. Labels: `rowsOfLabelsAndTextMoveTogether`, `aRowOfLabelAndTextShrinksAndTheRowsBelowComeUp`, `aLabelGrowsWithoutMovingAnythingAndKeepsToItsSide`. Unusual pages: `formsDrawnTwicePicturesInTheContentAndShadingsMoveAndTextInTheMarginStays`, `onATurnedPageDownIsWhereTheReaderSeesIt`, `aPageThatCannotBeTakenApartIsEditedInPlace`, `aFormThatIsDrawnOnTwoPagesIsChangedOnTheEditedPageOnly`. Forms: `theFieldsOfAFormGoDownWithTheirLabels` |
-| `FlowOverflowTest` (18) | engine | what no longer fits, on the report and on other documents. Onto the page that carries on: `whatNoLongerFitsOnAFullPageGoesOnAtTheHeadOfTheNext`, `aParagraphAtTheFootOfAFullPageGoesOnOnTheNextPage`. A page is added: `atTheEndOfTheDocumentAPageIsAddedForWhatNoLongerFits`, `onAPageThatEndsEarlyAParagraphThatNoLongerFitsGetsAPageOfItsOwn`, `aParagraphThatThePageEndPartsGoesOnOnThePageThatIsAdded`, `theParagraphItselfGoesOnOnThePageThatIsAddedAndWhatFollowedItKeepsItsDistance`, `aParagraphThatGrowsByHalfAPageTakesAPictureAndARuleAlong`. More than a page: `textOfMoreThanAPageGetsAsManyPagesAsItTakes`, `anEditMayAddTwentyPagesAndNoMore`. What lies on the page: `highlightsGoWithTheirLinesToTheNextPage` (one of them parted between two pages; a link), `aSignatureGoesDownWithTheTextAndOnToTheNextPage`, `whatStandsLowestOnAPageIsTheFirstToGo`. One edit after another: `aPageThatTookTextInTakesInMoreAndCanBeEditedOn`, `aParagraphThatGetsShorterDoesNotBringBackWhatWentOn`, `aSavedCopyOfADocumentThatGrewIsTheDocumentAsItIsShown`. The page that is added: `aPageThatIsAddedIsAsLargeAsThePageBeforeItWhereverThatPageBegins`, `aPageThatIsAddedTakesItsPlaceAmongThePagesTheirNumbersAndTheirBookmarks`. And `whenTheSaveIsTurnedDownNoPageIsAddedAndEveryPageIsAsItWas`. After each edit every page of the document is compared with what it was: each word and each drawn thing stayed, moved by the distance, left for the next page or came from the one before, and nothing else is there; each edit is undone to the byte |
+| `FlowOverflowTest` (17) | engine | what no longer fits, on the report and on other documents. Onto the page that carries on: `whatNoLongerFitsOnAFullPageGoesOnAtTheHeadOfTheNext`, `aParagraphAtTheFootOfAFullPageGoesOnOnTheNextPage`. A page is added: `atTheEndOfTheDocumentAPageIsAddedForWhatNoLongerFits`, `onAPageThatEndsEarlyAParagraphThatNoLongerFitsGetsAPageOfItsOwn`, `aParagraphThatThePageEndPartsGoesOnOnThePageThatIsAdded`, `theParagraphItselfGoesOnOnThePageThatIsAddedAndWhatFollowedItKeepsItsDistance`, `aParagraphThatGrowsByHalfAPageTakesAPictureAndARuleAlong`. More than a page: `textOfMoreThanAPageGetsAsManyPagesAsItTakes`, `anEditMayAddTwentyPagesAndNoMore`. What lies on the page: `highlightsGoWithTheirLinesToTheNextPage` (one of them parted between two pages; a link), `aSignatureGoesDownWithTheTextAndOnToTheNextPage`. One edit after another: `aPageThatTookTextInTakesInMoreAndCanBeEditedOn`, `aParagraphThatGetsShorterDoesNotBringBackWhatWentOn`, `aSavedCopyOfADocumentThatGrewIsTheDocumentAsItIsShown`. The page that is added: `aPageThatIsAddedIsAsLargeAsThePageBeforeItWhereverThatPageBegins`, `aPageThatIsAddedTakesItsPlaceAmongThePagesTheirNumbersAndTheirBookmarks`. And `whenTheSaveIsTurnedDownNoPageIsAddedAndEveryPageIsAsItWas`. After each edit every page of the document is compared with what it was: each word and each drawn thing stayed, moved by the distance, left for the next page or came from the one before, and nothing else is there; each edit is undone to the byte |
 | `FlowBookTest` (7) | engine | a book of 25 pages with wider inner margins, chapters that end early and begin lower, a table on a page on its side, a plate with a white caption, and a page in two columns: `whatNoLongerFitsGoesFromPageToPageUntilAPageHasRoom`, `aParagraphThatEndedWithItsPageKeepsItsDistanceAndAChapterThatDidGetsAPage`, `aPageOfAnotherShapeOrKindIsNotWrittenOn`, `aChangeGoesThroughTheFullPagesThatFollowToTheEndOfTheBook`, `whereMoreThanEightPagesWouldChangeAPageIsAddedRightBehindTheParagraph`, `lightTextOnAPictureStaysOnIt`, `columnsOfAFullPageStayAsTheyAre` |
-| `FlowSweepTest` (1) | engine | `everyParagraphOfEveryDocumentCanBeMadeLongerShorterAndEmptyAndThePageStaysInOrder`: in each of 33 test documents, up to five paragraphs on each of four pages are made longer, shorter and (two of them) empty, and two of them much longer – some thirty lines, which no page has room for; about 700 edits. After each one every other word and every drawn thing of the page is where it was or lower by exactly `movedBy`, in the order it was read in, or has left the page; the page before is untouched; no moved block is drawn inside another; undo gives back the document as it was, page for page; no edit ends as `FAILED`. What each edit came to is written to `pdfcore/build/flow-sweep-edits.txt` |
+| `FlowFootTest` (8) | engine | the foot of the page, on real pages. A document made for it (a full page with initials and a rule in the margin; the page it carries on to, which ends with a line to sign on and a signature on it; a letter signed on the last line of its page): `whatStandsInTheMarginStaysAndASignatureGoesWithItsLine`, `whiteSpaceAboveALineToSignOnIsUsedUpBeforeTheLineLeavesThePage` (as many lines as leave an empty line, then one more; each step undone). Put on a page with this app: `aSignatureAtTheFootOfAPageStaysThereWhileThereIsWhiteSpaceAboveIt`, `initialsPutInTheMarginOfAFullPageStayThereWhenItsTextGoesOn`. A form, a letter and a table that end with something under a short line: `linesToWriteOnInTheMarginGoWithTheirLabelAndAStripeAcrossTheFootStays` (and come up with it when the text gets shorter), `linesToWriteOnThatHaveNoRoomLeaveTogetherAndTakeTheirLabelAlong`, `aSignatureUnderTheClosingOfALetterGoesOnWithTheClosing`, `theRuleUnderTheLastRowOfATableGoesOnWithThatRow`. Switched off for a trial, the rules for labels make nine of these and of the planner's and the survey's tests fail |
+| `FlowSweepTest` (1) | engine | `everyParagraphOfEveryDocumentCanBeMadeLongerShorterAndEmptyAndThePageStaysInOrder`: in each of 36 test documents (all that open without a password), up to five paragraphs on each of four pages are made longer, shorter and (two of them) empty, and two of them much longer – some thirty lines, which no page has room for; about 860 edits. After each one every other word and every drawn thing of the page is where it was or lower by exactly `movedBy`, in the order it was read in, or has left the page; the page before is untouched; no moved block is drawn inside another; undo gives back the document as it was, page for page; no edit ends as `FAILED`. What each edit came to is written to `pdfcore/build/flow-sweep-edits.txt` |
 | `ParagraphEditTest` | engine | the edits in place of feature 6, unchanged; `embeddedUnicodeAndType3FontsCanBeEdited` now also sees a line in a font of the document's own come up |
 | `ImagePlacementTest` | engine | `textOnASignedPageCanStillBeEditedHighlightedAndSignedAgain` edits in place (`reflow = false`): it counts what the page's own content draws, and a picture that was moved is drawn from a block |
-| cross-check | script | for 42 parts of pages that the tests say were moved, and for 22 parts that went on to another page, PDFium, MuPDF and Poppler each draw the part at its new place pixel for pixel as they drew it at the old one in the document before the edit. Outside the edited paragraph, the moved parts and what came in, the pages are pixel-identical to what they were; a page that was added is empty paper but for what went on to it; pages that were not changed are identical altogether, also when they are one place further on. Words that left a page or came to one are counted on both pages, before and after, in the text PDFium, MuPDF and Poppler read (12 counts) |
+| cross-check | script | for 50 parts of pages that the tests say were moved, and for 28 parts that went on to another page, PDFium, MuPDF and Poppler each draw the part at its new place pixel for pixel as they drew it at the old one in the document before the edit. Outside the edited paragraph, the moved parts and what came in, the pages are pixel-identical to what they were; a page that was added is empty paper but for what went on to it; pages that were not changed are identical altogether, also when they are one place further on. Words that left a page or came to one are counted on both pages, before and after, in the text PDFium, MuPDF and Poppler read (12 counts) |
 
 Not tested yet, because not built yet: the app (messages, the page comparison after a save)
 and devices.

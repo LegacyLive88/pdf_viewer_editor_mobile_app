@@ -735,43 +735,6 @@ class FlowOverflowTest : FlowTestBase() {
         assertSame(original, s.currentFile)
     }
 
-    @Test
-    fun whatStandsLowestOnAPageIsTheFirstToGo() {
-        // A signature at the foot of a page, below everything: nothing on the page stands
-        // lower, so there is nowhere for it to go when the text above it gets longer – but on.
-        val image = StampImage(240, 90, IntArray(240 * 90) { if ((it / 240 + it % 240) % 9 < 3) 0xFF1A237E.toInt() else 0 })
-        val original = fixture("basic.pdf")
-        val s = open(original)
-        val box = s.placeImage(0, PdfPoint(420f, 700f), 150f, 70f, image)
-        val signed = s.currentFile.readBytes()
-        val title = paragraphWith(s, 0, "Quarterly")
-        val e = editAcross(s, title, "This heading was made so much longer that it takes up two lines of the page.", "title")
-        assertEquals(TextFlow.MOVED, e.result.flow)
-        assertEquals(2, e.result.lineCount)
-        assertTrue(e.result.movedBy > 0f)
-        assertEquals("a page for the picture", 1, e.result.pageAdded)
-        assertEquals(3, s.pageCount)
-        val (own, added) = e.pages
-        assertEquals("all the text of the page is still on it", 0, own.left)
-        assertEquals(1, own.drawnLeft)
-        assertEquals(1, added.drawnIn)
-        assertEquals(emptyList<String>(), e.after[1].paragraphs)
-        val there = e.after[1].drawn.single()
-        assertEquals(box.left, there.left, 0.05f)
-        assertEquals(box.bottom - box.top, there.bottom - there.top, 0.05f)
-        assertTrue("at the head of the page", there.top < 100f)
-        assertEquals(EditKind.PARAGRAPH_EDITED, s.undo()!!.kind)
-        assertTrue(s.currentFile.readBytes().contentEquals(signed))
-        assertEquals(2, s.pageCount)
-
-        // with nothing to push – the paragraph changed in the room it has – it stays where it was put
-        val again = paragraphWith(s, 0, "Quarterly")
-        val inPlace = s.replaceParagraph(again, "This heading was made so much longer that it takes up two lines of the page.", reflow = false)
-        assertEquals(FlowObstacle.SWITCHED_OFF, inPlace.flowObstacle)
-        assertEquals(2, s.pageCount)
-        assertEquals(1, record(s, 0).drawn.count { abs(it.top - box.top) < 0.5f })
-    }
-
     // ---- one edit after another --------------------------------------------------------------------
 
     @Test
@@ -898,7 +861,10 @@ class FlowOverflowTest : FlowTestBase() {
         var s = open(original)
         var p = paragraphWith(s, 0, "second")
         var marker = paragraphWith(s, 0, "Bottom")
-        var e = editAcross(s, p, p.text + more, "a4")
+        // While there is white space above the marker at the foot, that is used (see
+        // FlowFootTest): forty-two lines more, at 14.4 points each, leave none.
+        var e = editAcross(s, p, p.text + "\nand one line more".repeat(42), "a4")
+        assertEquals(43, e.result.lineCount)
         assertEquals(TextFlow.MOVED, e.result.flow)
         assertEquals(1, e.result.pageAdded)
         assertEquals(1, e.result.pagesAdded)
@@ -912,9 +878,11 @@ class FlowOverflowTest : FlowTestBase() {
         assertEquals("as far in as it was", marker.left, there.left, 0.01f)
         assertEquals("where the text of the page begins", e.before[0].words[0].second.top, there.top, 0.1f)
         assertEquals(there.top - marker.top, e.pages[0].dy, 0.01f)
-        var now = paragraphWith(s, 0, "second")
+        // where the paragraph is now: its 43 lines, 14.4 points apart
+        fun lines(page: Int, from: ParagraphInfo, count: Int, pitch: Float) =
+            String.format(java.util.Locale.US, "%d:%.2f,%.2f,%.2f,%.2f", page, from.left, from.top, from.left + 160f, from.top + count * pitch + 4f)
         publish("a-page-of-a4", s.currentFile, pages = 7, mustContain = mapOf(1 to listOf("Bottom marker")), mustNotContain = mapOf(0 to listOf("Bottom marker")),
-            untouchedPrefixOf = original, changedAreas = areasOf(p, now),
+            untouchedPrefixOf = original, changedAreas = areasOf(p) + lines(0, p, 43, 14.4f),
             carriedAreas = listOf(carriedArea(0, 60f, marker.top - 3f, 200f, marker.bottom + 3f, 1, 0f, e.pages[0].dy)), newPages = listOf(1),
             samePages = (2..6).associateWith { it - 1 },
             pageSizes = listOf("595x842", "595x842", "842x595", "595x842", "842x595", "781x550", "420x596"))
@@ -924,7 +892,8 @@ class FlowOverflowTest : FlowTestBase() {
         s = open(original)
         p = paragraphWith(s, 5, "Offset")
         marker = paragraphWith(s, 5, "Bottom")
-        e = editAcross(s, p, p.text + more, "offset")
+        e = editAcross(s, p, p.text + "\nand one line more".repeat(31), "offset")
+        assertEquals("the two lines it had and 31 more", 33, e.result.lineCount)
         assertEquals(TextFlow.MOVED, e.result.flow)
         assertEquals(6, e.result.pageAdded)
         assertEquals(7, s.pageCount)
@@ -934,9 +903,8 @@ class FlowOverflowTest : FlowTestBase() {
         there = paragraphWith(s, 6, "Bottom")
         assertEquals(marker.left, there.left, 0.01f)
         assertEquals(e.before[5].words[0].second.top, there.top, 2.5f)
-        now = paragraphWith(s, 5, "Offset")
         publish("a-page-that-begins-elsewhere", s.currentFile, pages = 7, mustContain = mapOf(6 to listOf("Bottom marker")),
-            untouchedPrefixOf = original, changedAreas = areasOf(p, now),
+            untouchedPrefixOf = original, changedAreas = areasOf(p) + lines(5, p, 33, 15f),
             carriedAreas = listOf(carriedArea(5, 40f, marker.top - 3f, 200f, marker.bottom + 3f, 6, 0f, e.pages[0].dy)), newPages = listOf(6),
             unchangedPages = listOf(0, 1, 2, 3, 4),
             pageSizes = listOf("595x842", "842x595", "595x842", "842x595", "781x550", "420x596", "420x596"))

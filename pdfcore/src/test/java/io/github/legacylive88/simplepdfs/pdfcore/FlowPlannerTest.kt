@@ -35,6 +35,10 @@ class FlowPlannerTest {
     private fun paragraph(name: String, id: Int, first: Float, count: Int, left: Float = 72f, right: Float = 523f): List<FlowItem> =
         (0 until count).map { line("$name${it + 1}", id, first + 14f * it, left, right) }
 
+    /** Running text from the baseline [from] down to [until], a line every 14 points: it leaves no white space. */
+    private fun fill(name: String, id: Int, from: Float, until: Float): List<FlowItem> =
+        paragraph(name, id, from, ((until - from) / 14f).toInt() + 1)
+
     private fun box(name: String, left: Float, top: Float, right: Float, bottom: Float, path: Boolean = true, slanted: FloatArray? = null): FlowItem {
         val item = FlowItem(bottom, left, top, right, bottom, 0f, -1, path, slanted)
         items.add(item)
@@ -87,6 +91,7 @@ class FlowPlannerTest {
     private fun moved(plan: FlowPlan): Set<String> = plan.moved.map { names[it]!! }.toSet()
     private fun stretched(plan: FlowPlan): Set<String> = plan.stretched.map { names[it]!! }.toSet()
     private fun overflow(plan: FlowPlan): Set<String> = plan.overflow.map { names[it]!! }.toSet()
+    private fun held(plan: FlowPlan): Set<String> = plan.held.map { names[it]!! }.toSet()
 
     // ---------------------------------------------------------------------------------------------
     // One column
@@ -225,10 +230,12 @@ class FlowPlannerTest {
     @Test
     fun whatPassesTheLowestLineOfTextLeavesThePageFromThereDown() {
         letter()
+        fill("e", 6, 284f, 702f)
         paragraph("d", 4, 730f, 4) // 730, 744, 758, 772: the page is full
         val plan = plan(1, 4)
         assertEquals(14f, plan.shift, 0.001f)
         assertEquals("only the last line no longer fits", setOf("d4"), overflow(plan))
+        assertTrue(plan.held.isEmpty())
         val two = plan(1, 5)
         assertEquals(setOf("d3", "d4"), overflow(two))
         assertTrue(two.moved.containsAll(two.overflow))
@@ -237,6 +244,7 @@ class FlowPlannerTest {
     @Test
     fun whatStandsBesideTheFirstThingThatLeavesLeavesWithIt() {
         letter()
+        fill("e", 6, 284f, 716f)
         paragraph("d", 4, 744f, 3, 72f, 300f)
         line("price", 5, 772f, 400f, 523f)
         box("picture", 320f, 735f, 380f, 778f)
@@ -249,6 +257,7 @@ class FlowPlannerTest {
     @Test
     fun aLineThatBeginsAboveTheFirstThingThatLeavesStays() {
         letter()
+        fill("e", 6, 284f, 716f)
         paragraph("d", 4, 744f, 3, 72f, 300f)
         // the picture begins a little below the top of the line beside it
         box("picture", 320f, 740f, 380f, 778f)
@@ -723,6 +732,7 @@ class FlowPlannerTest {
     @Test
     fun theLastRowsOfATableLeaveThePageTogether() {
         paragraph("a", 1, 110f, 3)
+        fill("e", 2, 166f, 674f)
         // a list of prices without any lines: a label and a figure in every row
         for (i in 0 until 6) {
             line("item$i", 10 + i, 702f + 14f * i, 72f, 300f)
@@ -763,6 +773,7 @@ class FlowPlannerTest {
             names[moved] = names.remove(item)!!
             items[items.indexOf(item)] = moved
         }
+        fill("e", 2, 88f, 665f)
         val plan = plan(1, 2)
         assertEquals(14f, plan.shift, 0.001f)
         assertTrue("nothing of it is made longer", plan.stretched.isEmpty())
@@ -772,7 +783,7 @@ class FlowPlannerTest {
         assertEquals(setOf("total"), overflow(plan(1, 3)))
         val two = plan(1, 4)
         assertTrue(overflow(two).containsAll(setOf("down0", "down1", "down2", "down3", "r1c1", "r2c3", "r3c1", "rule1", "rule3", "total")))
-        assertEquals("all but the paragraph itself", items.size - 1, two.overflow.size)
+        assertEquals("all of the table", items.count { names[it] != "intro1" && !names[it]!!.startsWith("e") }, two.overflow.size)
     }
 
     @Test
@@ -817,11 +828,243 @@ class FlowPlannerTest {
     fun aPageThatTakesInLinesMovesItsTextDownAndPassesOnWhatNoLongerFits() {
         line("head", 9, 36f, 72f, 250f, 9f).furniture = true
         paragraph("a", 1, 72f, 3)
+        fill("c", 3, 128f, 702f)
         paragraph("b", 2, 730f, 4)
         line("page number", 8, 806f, 280f, 315f, 9f).furniture = true
         val plan = FlowPlanner.planIncoming(page(), 28f)
         assertEquals(28f, plan.shift, 0.001f)
-        assertEquals(setOf("a1", "a2", "a3", "b1", "b2", "b3", "b4"), moved(plan))
+        assertEquals("all the text of the page", items.size - 2, plan.moved.size)
+        assertTrue(moved(plan).containsAll(setOf("a1", "a2", "a3", "c1", "c42", "b1", "b2", "b3", "b4")))
         assertEquals(setOf("b3", "b4"), overflow(plan))
+    }
+
+    @Test
+    fun aPageThatTakesLinesInUsesUpItsWhiteSpaceToo() {
+        paragraph("a", 1, 72f, 3)
+        fill("b", 2, 128f, 400f)
+        line("signed", 7, 772f, 72f, 110f)
+        val plan = FlowPlanner.planIncoming(page(), 28f)
+        assertEquals(28f, plan.shift, 0.001f)
+        assertTrue("nothing has to go on", plan.overflow.isEmpty())
+        assertEquals(setOf("signed"), held(plan))
+        assertFalse("signed" in moved(plan))
+        assertTrue(moved(plan).containsAll(setOf("a1", "b1")))
+
+        // White space above everything the page has is where what comes in goes: that is
+        // not room to spare.
+        items.clear()
+        paragraph("late", 1, 300f, 3)
+        fill("b", 2, 352f, 772f) // … 744, 758, 772
+        val low = FlowPlanner.planIncoming(page(), 28f)
+        assertTrue(low.held.isEmpty())
+        assertEquals(setOf("b30", "b31"), overflow(low))
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // What stands at the foot of a page
+    // ---------------------------------------------------------------------------------------------
+
+    /** The letter, which ends at 256, and on the last line of the page a line to sign on. */
+    private fun signedLetter() {
+        letter()
+        line("signed", 7, 772f, 72f, 110f)
+        box("line", 116f, 773.75f, 300f, 774.25f)
+    }
+
+    @Test
+    fun whiteSpaceIsUsedUpBeforeAnythingLeavesThePage() {
+        signedLetter()
+        val plan = plan(1, 5)
+        assertEquals(28f, plan.shift, 0.001f)
+        assertEquals("the text comes down", setOf("b1", "b2", "rule", "c1", "c2", "c3", "c4"), moved(plan))
+        assertTrue("nothing leaves the page", plan.overflow.isEmpty())
+        assertEquals("what stands at the foot stays there", setOf("signed", "line"), held(plan))
+
+        // … as long as an empty line is left above it. The text ends at 256 (its lower edge at
+        // 258.31), the label begins at 764.08: 505.77 of white, of which 11 are to stay.
+        val far = plan(1, 3 + 35)
+        assertEquals(490f, far.shift, 0.001f)
+        assertEquals(setOf("signed", "line"), held(far))
+        assertTrue(far.overflow.isEmpty())
+        // One line more, and it has to go.
+        val over = plan(1, 3 + 36)
+        assertTrue(over.held.isEmpty())
+        assertEquals(setOf("signed", "line"), overflow(over))
+        assertTrue(moved(over).containsAll(setOf("c4", "signed", "line")))
+    }
+
+    @Test
+    fun theLowestWhiteSpaceIsTheOneThatIsUsed() {
+        // text, white space, a block of text, white space, and the line to sign on
+        paragraph("a", 1, 110f, 3)
+        paragraph("b", 2, 300f, 4)
+        line("signed", 7, 772f, 72f, 110f)
+        val plan = plan(1, 5)
+        assertEquals("the block between comes down with the text", setOf("b1", "b2", "b3", "b4"), moved(plan))
+        assertEquals(setOf("signed"), held(plan))
+        assertTrue(plan.overflow.isEmpty())
+    }
+
+    @Test
+    fun theSpaceBetweenParagraphsIsNotWhiteSpaceToUseUp() {
+        // A page that is full. Before its last paragraph there are two empty lines: that is
+        // how the text is set, not room that is to spare.
+        paragraph("a", 1, 72f, 3)
+        fill("b", 2, 128f, 688f)
+        paragraph("c", 3, 730f, 4) // 730 … 772
+        val plan = plan(1, 4)
+        assertTrue(plan.held.isEmpty())
+        assertEquals(setOf("c4"), overflow(plan))
+
+        // Three empty lines are white space – as long as one of them is left.
+        items.clear()
+        paragraph("a", 1, 72f, 3)
+        fill("b", 2, 128f, 674f)
+        paragraph("c", 3, 730f, 4)
+        val one = plan(1, 4)
+        assertEquals(setOf("c1", "c2", "c3", "c4"), held(one))
+        assertTrue(one.overflow.isEmpty())
+        assertFalse("c1" in moved(one))
+        val three = plan(1, 6)
+        assertTrue("three lines more would leave none", three.held.isEmpty())
+        assertEquals(setOf("c2", "c3", "c4"), overflow(three))
+    }
+
+    @Test
+    fun aFrameThatGrowsComesDownTowardsWhatIsHeldLikeTheTextInIt() {
+        // the paragraph stands in a panel that reaches a good way below its last line
+        box("panel", 66f, 586f, 529f, 650f)
+        paragraph("a", 1, 600f, 3) // 600 … 628
+        line("signed", 7, 772f, 72f, 110f)
+        val plan = plan(1, 10)
+        assertEquals(98f, plan.shift, 0.001f)
+        assertEquals(setOf("panel"), stretched(plan))
+        assertEquals("the panel ends at 748, the label begins at 764.08", setOf("signed"), held(plan))
+        // One line more: the text would still be two lines above the label, the panel no more than two points.
+        val more = plan(1, 11)
+        assertTrue(more.held.isEmpty())
+        assertEquals(setOf("signed"), overflow(more))
+    }
+
+    @Test
+    fun whenTheParagraphItselfGoesOnEverythingBelowItGoesWithIt() {
+        signedLetter()
+        // the last paragraph of the letter gets more lines than the page has room for: 40 of them stand on it
+        val plan = FlowPlanner.plan(page(), goesOn(3, 40))
+        assertTrue(plan.held.isEmpty())
+        assertEquals(setOf("signed", "line"), overflow(plan))
+    }
+
+    @Test
+    fun whatStandsInTheMarginAtTheFootStaysAndIsInNobodysWay() {
+        paragraph("a", 1, 72f, 3)
+        fill("b", 2, 128f, 758f) // 46 lines, and room for one more
+        // initials beside the last line of the page and below it
+        val initials = picture("initials", 480f, 768f, 540f, 796f)
+        initials.furniture = true
+        // Something that stays where the text is to go stops it …
+        assertEquals(FlowRefusal.ENTANGLED, refusal(2, 47))
+        // … but not what stands in the margin: the last line of a page may stand beside it.
+        initials.margin = true
+        val grown = plan(2, 47)
+        assertTrue(grown.nothingMoves)
+        assertEquals(14f, grown.shift, 0.001f)
+        // It neither moves nor leaves the page when the text above it does.
+        val one = plan(1, 4)
+        assertFalse("initials" in moved(one))
+        assertTrue(one.overflow.isEmpty())
+        val two = plan(1, 5)
+        assertEquals(setOf("b46"), overflow(two))
+        assertTrue(two.held.isEmpty())
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // A label and what stands under it
+    // ---------------------------------------------------------------------------------------------
+
+    @Test
+    fun aBoxThatHasToLeaveTakesTheLabelItStandsUnderAlong() {
+        paragraph("a", 1, 72f, 3)
+        fill("b", 2, 128f, 646f)
+        line("remarks", 3, 668f, 72f, 130f)
+        // the box for them reaches down to where the content of the page ends (780)
+        box("box", 72f, 680f, 523f, 778f)
+        // One line more: the label would still have room (682), the box has none.
+        val plan = plan(1, 4)
+        assertEquals(14f, plan.shift, 0.001f)
+        assertEquals("the label goes with its box", setOf("remarks", "box"), overflow(plan))
+        assertTrue(plan.held.isEmpty())
+        assertTrue("the text above stays on the page", "b38" in moved(plan) && "b38" !in overflow(plan))
+    }
+
+    @Test
+    fun linesToWriteOnLeaveThePageTogetherAndTheirLabelWithThem() {
+        paragraph("a", 1, 72f, 3)
+        fill("b", 2, 128f, 674f)
+        line("notes", 3, 696f, 72f, 110f)
+        // three lines to write on, 30 apart; the lowest has no room to go down
+        box("line1", 72f, 715.75f, 523f, 716.25f)
+        box("line2", 72f, 745.75f, 523f, 746.25f)
+        box("line3", 72f, 775.75f, 523f, 776.25f)
+        val plan = plan(1, 4)
+        assertEquals("not the lowest line alone", setOf("notes", "line1", "line2", "line3"), overflow(plan))
+        assertFalse("b40" in overflow(plan))
+
+        // Under running text there is no label: the lines still leave together.
+        items.clear()
+        names.clear()
+        paragraph("a", 1, 72f, 3)
+        fill("b", 2, 128f, 696f)
+        box("line1", 72f, 715.75f, 523f, 716.25f)
+        box("line2", 72f, 745.75f, 523f, 746.25f)
+        box("line3", 72f, 775.75f, 523f, 776.25f)
+        assertEquals(setOf("line1", "line2", "line3"), overflow(plan(1, 4)))
+    }
+
+    @Test
+    fun aSignatureUnderTheClosingOfALetterTakesTheClosingAlong() {
+        paragraph("a", 1, 72f, 3)
+        fill("b", 2, 128f, 674f)
+        // "Yours faithfully," and "for the committee", and the signature right under them
+        paragraph("closing", 3, 696f, 2, 72f, 200f)
+        picture("signature", 80f, 720f, 200f, 776f)
+        val plan = plan(1, 4)
+        assertEquals(setOf("closing1", "closing2", "signature"), overflow(plan))
+        assertFalse("b40" in overflow(plan))
+    }
+
+    @Test
+    fun aPictureUnderRunningTextLeavesByItself() {
+        paragraph("a", 1, 72f, 3)
+        fill("b", 2, 128f, 716f)
+        // right under the last line of a long paragraph: that line is no label
+        picture("figure", 80f, 726f, 300f, 776f)
+        val plan = plan(1, 4)
+        assertEquals(setOf("figure"), overflow(plan))
+        // nor is a label taken along that stands further up than an empty line
+        items.clear()
+        names.clear()
+        paragraph("a", 1, 72f, 3)
+        fill("b", 2, 128f, 660f)
+        line("caption", 3, 682f, 72f, 200f)
+        picture("figure", 80f, 712f, 300f, 776f)
+        assertEquals(setOf("figure"), overflow(plan(1, 4)))
+    }
+
+    @Test
+    fun theRuleUnderTheLastRowLeavesWithItsRowAndTheRuleAboveItStays() {
+        paragraph("a", 1, 72f, 3)
+        fill("b", 2, 128f, 646f)
+        // three rows of two cells with a rule under each and no lines down the table
+        for (k in 0..2) {
+            val y = 674f + 36f * k
+            line("item$k", 10 + 2 * k, y, 72f, 300f)
+            line("price$k", 11 + 2 * k, y, 420f, 523f)
+            box("rule$k", 72f, y + 20f, 523f, y + 20.5f)
+        }
+        // One line more: the last row would have room (760), the rule under it (780.5) has not.
+        val plan = plan(1, 4)
+        assertEquals(setOf("item2", "price2", "rule2"), overflow(plan))
+        assertTrue("rule1" in moved(plan))
     }
 }

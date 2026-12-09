@@ -96,6 +96,20 @@ internal class Survey(
  * bottom of the page, set well apart from the text above, in small type or reading like a
  * page number, is taken for a footer all the same.
  *
+ * ## What stands in the margin at the foot
+ * A picture more than half of which is below the lowest line text may stand on, or a rule
+ * or shape that begins a line below it, is in the margin: initials in the corner of a page,
+ * a stamp, a line across the foot of a letter's first page. It has its place on the page,
+ * not in the text, and stays there ([FlowItem.margin]) – unless it belongs to the text:
+ *  - it lies on a line of it or touches something that is part of it: a signature on the
+ *    line to sign on goes with that line;
+ *  - it is a rule or box within the width of the text that stands right under a label – a
+ *    paragraph of one or two lines, no more than an empty line above it – or carries on a
+ *    series of rules of one length: the lines to write on under "Notes:", the rule under
+ *    the last row of a table. (A picture does not: initials are put right under the last
+ *    line of a full page, and belong to the page. Nor does a stripe across the whole
+ *    page.)
+ *
  * ## How far down the text goes
  * The lowest baseline of text on the pages compared: where two of them end on the same line,
  * that is how far the text of this document goes. Where they do not – a short letter, a
@@ -109,6 +123,12 @@ internal object FlowSurvey {
 
     /** Pages that all end on the same line are full there only if that line is this far down the page, in parts of its height. */
     private const val FULL_FROM = 0.7f
+
+    /** A rule or shape is in the margin at the foot when it begins this far below the lowest line of text, in sizes of the type: a line lower. */
+    private const val MARGIN_LINE = 1.2f
+
+    /** Things that are no further apart than this, in points, are drawn as one. */
+    private const val TOUCH = 1f
 
     /**
      * A line of text that reads straight across the page. Text that leans by a fraction of a
@@ -354,6 +374,61 @@ internal object FlowSurvey {
         last = min(last, footerTop - 0.5f * bodySize)
         // what is there may be there
         last = max(last, ownLast)
+
+        // --- what stands in the margin at the foot --------------------------------------------
+        val marginal = ArrayList<FlowItem>()
+        for (item in items) {
+            val g = item.source as? Graphic ?: continue
+            if (item.furniture || item.pageLevel) continue
+            val below = if (g.kind == Graphic.PATH) {
+                item.top >= last + MARGIN_LINE * bodySize
+            } else {
+                (item.top + item.bottom) / 2f >= last + 0.25f * bodySize
+            }
+            if (below) marginal.add(item)
+        }
+        // … by itself: not what lies on the text, is drawn as one with something that is part
+        // of it, stands right under a label or carries on a series (see the class description)
+        val lineCount = HashMap<Int, Int>()
+        for (item in items) if (item.isText && !item.furniture) lineCount[item.paragraph] = (lineCount[item.paragraph] ?: 0) + 1
+        fun underALabel(m: FlowItem): Boolean {
+            if (m.left < bodyLeft - 2f || m.right > bodyRight + 2f) return false
+            var line: FlowItem? = null
+            for (o in items) {
+                if (!o.isText || o.furniture || min(m.right, o.right) - max(m.left, o.left) <= 1f) continue
+                if (line == null || o.baseline > line.baseline) line = o
+            }
+            return line != null && m.top - line.baseline <= FlowPlanner.FOLLOW * line.size &&
+                (lineCount[line.paragraph] ?: 0) <= FlowPlanner.LABEL
+        }
+        var again = marginal.isNotEmpty()
+        while (again) {
+            again = false
+            val each = marginal.iterator()
+            while (each.hasNext()) {
+                val m = each.next()
+                val rule = (m.source as Graphic).kind == Graphic.PATH
+                val bound = (rule && underALabel(m)) || items.any { o ->
+                    o !== m && !o.furniture && !o.pageLevel && o !in marginal && min(m.right, o.right) - max(m.left, o.left) > -TOUCH &&
+                        if (o.isText) {
+                            min(m.right, o.right) - max(m.left, o.left) > 1f && min(m.bottom, o.bottom) - max(m.top, o.top) >= 0.75f * o.size
+                        } else {
+                            min(m.bottom, o.bottom) - max(m.top, o.top) > -TOUCH ||
+                                // the next of a series: as long as the one above it, and close under it
+                                (rule && o.source is Graphic && abs(o.left - m.left) <= TOUCH && abs(o.right - m.right) <= TOUCH &&
+                                    m.top - o.bottom >= -TOUCH && m.top - o.bottom <= FlowPlanner.SERIES)
+                        }
+                }
+                if (bound) {
+                    each.remove()
+                    again = true
+                }
+            }
+        }
+        for (m in marginal) {
+            m.furniture = true
+            m.margin = true
+        }
 
         // --- what lies on the page and on nothing in it ---------------------------------------
         val standing = ArrayList<FlowItem>()

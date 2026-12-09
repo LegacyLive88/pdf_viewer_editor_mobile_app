@@ -105,4 +105,58 @@ class FlowSurveyTest : PdfTestBase() {
         assertTrue("it is no part of the text that moves", sideways[0].pageLevel)
         assertFalse(lines(s).any { it.isText && (it.pageLevel || it.furniture) })
     }
+
+    @Test
+    fun whatStandsByItselfInTheMarginAtTheFootBelongsToThePage() {
+        // Page 1 is full to the last line. Below the text, on this page only: a small picture
+        // in the corner (initials) and a short rule.
+        val s = survey("flow_foot.pdf", 0, 1, 2)
+        assertEquals("text may go as far down as it does", 772f, s.page.lastBaseline, 0.5f)
+        val margin = s.page.items.filter { it.margin }
+        assertEquals("the picture and the rule: ${margin.map { it.top }}", 2, margin.size)
+        assertTrue(margin.all { it.furniture && it.top > 780f })
+        assertEquals(1, margin.count { (it.source as Graphic).kind == Graphic.IMAGE })
+        assertEquals(1, margin.count { (it.source as Graphic).kind == Graphic.PATH })
+        // nothing of the text is taken for it
+        assertTrue(lines(s).none { it.furniture })
+
+        // Page 2 ends with a line to sign on. The signature hangs below the rule, most of it
+        // in the margin – but it lies on that rule, and the rule is part of the line.
+        val t = survey("flow_foot.pdf", 1, 0, 2)
+        assertTrue(t.page.items.none { it.margin })
+        val picture = t.page.items.single { (it.source as? Graphic)?.kind == Graphic.IMAGE }
+        assertTrue("more than half of it is below the last line", (picture.top + picture.bottom) / 2f > t.page.lastBaseline + 3f)
+        assertFalse(picture.furniture)
+
+        // Page 3, a letter: the rules beside "Signed" and "Date" are part of their line.
+        val u = survey("flow_foot.pdf", 2, 1, 0)
+        assertTrue(u.page.items.none { it.margin })
+        assertTrue(lines(u).none { it.furniture })
+    }
+
+    @Test
+    fun whatStandsRightUnderALabelBelongsToTheTextAndAStripeAcrossThePageDoesNot() {
+        // Page 1 of a form is full to its last line, the label "Notes:". The three lines to
+        // write on are below it, in the margin, and across the very foot of the page is a stripe.
+        val s = survey("flow_form.pdf", 0, 1, 2, 3)
+        assertEquals(772f, s.page.lastBaseline, 0.5f)
+        val below = s.page.items.filter { it.source is Graphic && it.top > s.page.lastBaseline + 1.2f * s.bodySize }
+        assertEquals("three lines to write on and the stripe: ${below.map { it.top }}", 4, below.size)
+        val margin = s.page.items.filter { it.margin }
+        assertEquals("the stripe and nothing else: ${margin.map { it.top }}", 1, margin.size)
+        assertTrue(margin[0].left < 1f && margin[0].right > 594f && margin[0].top > 830f)
+        assertTrue("the lines to write on belong to their label", below.filter { it !== margin[0] }.none { it.furniture })
+        assertTrue(lines(s).none { it.furniture })
+
+        // Page 4 ends with a table without lines down it: the last row stands on the last
+        // line of the page and the rule under it in the margin – it is the row's all the same.
+        val t = survey("flow_form.pdf", 3, 2, 1, 0)
+        assertEquals(772f, t.page.lastBaseline, 0.5f)
+        val rule = t.page.items.filter { it.source is Graphic }.maxBy { it.top }
+        assertTrue("in the margin: ${rule.top}", rule.top > t.page.lastBaseline + 1.2f * t.bodySize)
+        assertFalse(rule.margin)
+        assertFalse(rule.furniture)
+        assertTrue(t.page.items.none { it.margin })
+        assertTrue(lines(t).none { it.furniture })
+    }
 }

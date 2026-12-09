@@ -256,7 +256,7 @@ internal class ParagraphFlow(
             }
         }
         attempt(survey)
-        if (flow == null || flow!!.overflow.isNotEmpty() || kept < lines.size) {
+        if (flow == null || flow!!.overflow.isNotEmpty() || flow!!.held.isNotEmpty() || kept < lines.size) {
             // How far down the pages of this document go decides it: look at more of them.
             val known = summaries.size
             if (pageCount > 1) for (i in 0 until SPREAD) take((i.toLong() * (pageCount - 1) / (SPREAD - 1)).toInt())

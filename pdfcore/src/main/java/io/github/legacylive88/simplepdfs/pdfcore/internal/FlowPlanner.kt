@@ -31,6 +31,14 @@ internal class FlowItem(
     /** As large as the page or reaching out of the part that text is in: a frame, a ground, a stripe down the side. It stays. */
     @JvmField var pageLevel: Boolean = false
 
+    /**
+     * Stands by itself in the margin at the foot of the page, below where text goes: initials
+     * in a corner, a stamp, a line at the foot of the first page. It stays ([furniture] is
+     * set as well), and nothing waits for it: the last line of the text may stand beside it
+     * or reach into it, as it could before.
+     */
+    @JvmField var margin: Boolean = false
+
     /** For a path: the lowest it could reach and still be seen (see [Graphic.room]). */
     @JvmField var room: Float = Float.MAX_VALUE
 
@@ -117,6 +125,12 @@ internal class FlowPlan(
     @JvmField val stretched: List<FlowItem>,
     /** Those of [moved] that no longer fit on the page, from the top down. Empty when all fits. */
     @JvmField val overflow: List<FlowItem>,
+    /**
+     * What is below the paragraph and stays all the same, because it would otherwise have had
+     * to leave the page and there was white space to use up instead (see
+     * [FlowPlanner.heldBack]). It is not among [moved].
+     */
+    @JvmField val held: List<FlowItem> = emptyList(),
 ) {
     val nothingMoves: Boolean get() = moved.isEmpty() && stretched.isEmpty()
 
@@ -166,12 +180,22 @@ internal class FlowPlan(
  * lines – the lines down a table, the frame around a paragraph – is made longer by as much
  * as the text below it moves.
  *
+ * **White space is used up before anything leaves the page.** Where what would have to leave
+ * is set well apart from what is above it, it stays and the text above comes down towards
+ * it: see [heldBack].
+ *
  * **What no longer fits leaves the page**, from the first thing that would pass the lowest
  * line of text down: see [FlowPlan.overflow]. A paragraph may be parted between two of its
  * lines there, as a page break parts it in any book. A table that is held together by
  * lines down the page is not parted: it leaves as a whole, or the page is left as it is.
  * Neither are columns of text that stand side by side: what does not fit at the foot of one
  * belongs at the head of the next, not on the next page.
+ *
+ * **A label is not parted from what stands under it.** Where nothing but rules, boxes or
+ * pictures would leave – the lines to write on at the foot of a form, the box for a remark,
+ * a signature under the closing of a letter – the short paragraph they stand right under
+ * leaves with them, and lines of one length that stand one under the other leave together:
+ * see [overflowOf].
  */
 internal object FlowPlanner {
 
@@ -201,6 +225,29 @@ internal object FlowPlanner {
 
     /** The same between text and a rule or picture, edge to edge. */
     private const val SPACE_TO_GRAPHIC = 3f
+
+    /**
+     * How much white space, edge to edge and in sizes of the type, is left between what
+     * comes down and what is held back for it (see [heldBack]): an empty line.
+     */
+    private const val SPACE_LEFT = 1f
+
+    /**
+     * A paragraph of no more lines than this is a label, a caption or the closing of a letter
+     * rather than running text: what stands right under it belongs to it (see [overflowOf]).
+     */
+    const val LABEL = 2
+
+    /** How far below the baseline of such a paragraph, in sizes of its type, what stands right under it begins at most: an empty line between them. */
+    const val FOLLOW = 2f
+
+    /**
+     * Rules or boxes of one length that stand one under the other, no further apart than
+     * this in points, are a series: lines to write on, the rows of a table without lines
+     * down it. (Points and not sizes of the type: what is written on by hand is spaced for
+     * the hand – 12 mm at most.)
+     */
+    const val SERIES = 34f
 
     /**
      * A move of less than this, in sizes of the type, is not made: nobody would see it, and a
@@ -499,6 +546,7 @@ internal object FlowPlanner {
                     for (s in page.items) {
                         if (s.pageLevel || s in going || (s.isText && s.paragraph == r.paragraph)) continue
                         if (!sideways(m, s) || !wasAbove(m, s)) continue
+                        if (s.margin) continue
                         if (m.bottom + shift > s.top + 0.5f) {
                             if (s.furniture) throw FlowRefused(FlowRefusal.COLUMN_FULL, "the column would run into what stands at the foot of every page")
                             throw FlowRefused(FlowRefusal.ENTANGLED, "something that cannot move is where the text below would go")
@@ -514,7 +562,7 @@ internal object FlowPlanner {
             val from = r.lastBaseline + GRAPHIC_BELOW * r.size
             val to = newLast + GRAPHIC_BELOW * r.size
             for (item in page.items) {
-                if (item.pageLevel || (item.isText && item.paragraph == r.paragraph) || item in moved) continue
+                if (item.pageLevel || item.margin || (item.isText && item.paragraph == r.paragraph) || item in moved) continue
                 if (min(item.right, r.right) - max(item.left, r.left) <= OVERLAP) continue
                 // what reaches up into the paragraph's old lines was under or behind it before
                 if (item.top < from) continue
@@ -586,11 +634,21 @@ internal object FlowPlanner {
             }
         }
 
-        // 10. What no longer fits.
-        val overflow: List<FlowItem> = when {
+        // 10. What no longer fits – once the white space the page has is used up.
+        var overflow: List<FlowItem> = when {
             r.splits -> ArrayList(moved)
             shift > 0f -> overflowOf(page, moved, shift)
             else -> emptyList()
+        }
+        var held: List<FlowItem> = emptyList()
+        if (overflow.isNotEmpty() && !r.splits && !columns) {
+            var ceiling = cut
+            for (s in stretched) ceiling = max(ceiling, s.bottom)
+            held = heldBack(moved, overflow, shift, ceiling, cutSize)
+            if (held.isNotEmpty()) {
+                moved.removeAll(HashSet(held))
+                overflow = emptyList()
+            }
         }
         if (overflow.isNotEmpty()) {
             if (columns) throw FlowRefused(FlowRefusal.COLUMN_FULL, "the column has no room for the longer paragraph")
@@ -603,7 +661,45 @@ internal object FlowPlanner {
                 throw FlowRefused(FlowRefusal.FRAME_FULL, "a table with lines down it cannot go on on the next page")
             }
         }
-        return FlowPlan(columns, cut, shift, moved, stretched, overflow)
+        return FlowPlan(columns, cut, shift, moved, stretched, overflow, held)
+    }
+
+    /**
+     * Before anything leaves a page, the white space on it is used up.
+     *
+     * Where what would have to leave stands well apart from what is above it – by more than
+     * three empty lines: the line to sign on at the foot of a letter, a note at the foot of a
+     * form, a signature put low on the page – it has its place for a reason of its own. What
+     * is above it comes down towards it and it stays where it is, as long as an empty line is
+     * left between the two. The lowest such place is taken, so that as little as can be
+     * stays behind.
+     *
+     * @param moved what moves down by [shift]
+     * @param overflow those of it that would no longer fit on the page
+     * @param ceiling how far down that reaches which stands above everything in [moved] and
+     *   comes down with it: the paragraph or its row, a frame that grows
+     * @param size the size of the type there
+     * @return those of [moved] that stay after all – everything below the white space that
+     *   is used –, from the top down; empty where no white space will do
+     */
+    fun heldBack(moved: List<FlowItem>, overflow: List<FlowItem>, shift: Float, ceiling: Float, size: Float): List<FlowItem> {
+        if (overflow.isEmpty() || shift <= 0f) return emptyList()
+        val first = overflow.minOf { it.top }
+        val sorted = moved.sortedWith(compareBy({ it.top }, { it.left }))
+        var reach = ceiling
+        var above = size
+        var best = -1
+        for ((k, item) in sorted.withIndex()) {
+            if (item.top > first + 0.05f) break
+            val s = max(above, item.size)
+            val space = item.top - reach
+            if (space > SPACE_TO_GRAPHIC * s && space - shift >= SPACE_LEFT * s) best = k
+            if (item.bottom > reach) {
+                reach = item.bottom
+                if (item.isText) above = item.size
+            }
+        }
+        return if (best < 0) emptyList() else ArrayList(sorted.subList(best, sorted.size))
     }
 
     /**
@@ -613,6 +709,18 @@ internal object FlowPlanner {
      * What is drawn as one goes as one. Lines and boxes that touch – the grid of a table –
      * are not parted: when one of them leaves, those it touches leave, and with them
      * everything from the highest of them down.
+     *
+     * And nothing that is drawn leaves without the words it belongs to. Where no line of
+     * text would leave – only a rule, a box, a picture that stands lowest on the page and has
+     * no room to go down, while the text above it has – two things are looked for above
+     * what leaves, in this order:
+     *  - the *label* it stands right under: a paragraph of one or two lines ([LABEL]) no
+     *    more than an empty line above it ([FOLLOW]). It leaves as well – "Remarks:" with
+     *    the box for them, the closing of a letter with the signature under it, a caption
+     *    with its figure. Running text is no label: a picture under the last line of a long
+     *    paragraph leaves by itself.
+     *  - a *series* it carries on: a rule or box of the same length right above it
+     *    ([SERIES]). Lines to write on leave together, and so on up to their label.
      */
     fun overflowOf(page: FlowPage, moved: List<FlowItem>, shift: Float): List<FlowItem> {
         var first = Float.MAX_VALUE
@@ -622,24 +730,76 @@ internal object FlowPlanner {
         }
         if (first == Float.MAX_VALUE) return emptyList()
         val out = HashSet<FlowItem>()
-        for (m in moved) if (m.top >= first - 0.05f) out.add(m)
+
+        /** Everything from [first] down, and what is drawn as one with any of it. */
+        fun gather() {
+            for (m in moved) if (m.top >= first - 0.05f) out.add(m)
+            var round = 0
+            while (round++ < 50) {
+                var higher = false
+                for (m in moved) {
+                    if (m.isText || m in out) continue
+                    val touches = out.any { o ->
+                        !o.isText && m.left <= o.right + TOUCH && m.right >= o.left - TOUCH && m.top <= o.bottom + TOUCH && m.bottom >= o.top - TOUCH
+                    }
+                    if (!touches) continue
+                    out.add(m)
+                    if (m.top < first) first = m.top
+                    higher = true
+                }
+                if (!higher) break
+                for (m in moved) if (m.top >= first - 0.05f) out.add(m)
+            }
+        }
+        gather()
+
         var round = 0
-        while (round++ < 50) {
-            var higher = false
+        while (round++ < 50 && out.none { it.isText }) {
+            val label = labelAbove(moved, out)
+            if (label != null) {
+                first = min(first, label)
+                gather()
+                break
+            }
+            var series = Float.MAX_VALUE
             for (m in moved) {
                 if (m.isText || m in out) continue
-                val touches = out.any { o ->
-                    !o.isText && m.left <= o.right + TOUCH && m.right >= o.left - TOUCH && m.top <= o.bottom + TOUCH && m.bottom >= o.top - TOUCH
+                val carriedOn = out.any { o ->
+                    kotlin.math.abs(o.left - m.left) <= TOUCH && kotlin.math.abs(o.right - m.right) <= TOUCH &&
+                        o.top - m.bottom >= -TOUCH && o.top - m.bottom <= SERIES
                 }
-                if (!touches) continue
-                out.add(m)
-                if (m.top < first) first = m.top
-                higher = true
+                if (carriedOn) series = min(series, m.top)
             }
-            if (!higher) break
-            for (m in moved) if (m.top >= first - 0.05f) out.add(m)
+            if (series >= first) break
+            first = series
+            gather()
         }
         return moved.filter { it in out }
+    }
+
+    /**
+     * The label that [out] – things that are drawn, no text – stands right under: the lowest
+     * line of text above it that it lies under, if that is no further up than [FOLLOW] and
+     * belongs to a paragraph of no more than [LABEL] lines.
+     *
+     * @return the height at which that paragraph begins; null when there is none
+     */
+    private fun labelAbove(moved: List<FlowItem>, out: Set<FlowItem>): Float? {
+        var line: FlowItem? = null
+        for (m in moved) {
+            if (!m.isText || m in out) continue
+            val under = out.any { o -> min(o.right, m.right) - max(o.left, m.left) > OVERLAP && o.top - m.baseline <= FOLLOW * m.size }
+            if (under && (line == null || m.baseline > line.baseline)) line = m
+        }
+        if (line == null) return null
+        var top = line.top
+        var lines = 0
+        for (m in moved) {
+            if (!m.isText || m.paragraph != line.paragraph) continue
+            lines++
+            top = min(top, m.top)
+        }
+        return if (lines <= LABEL) top else null
     }
 
     /**
@@ -793,10 +953,21 @@ internal object FlowPlanner {
         }
         moved.sortWith(compareBy({ it.top }, { it.left }))
         if (height <= 0f || moved.isEmpty()) return FlowPlan(false, -Float.MAX_VALUE, 0f, emptyList(), emptyList(), emptyList())
-        val overflow = overflowOf(page, moved, height)
+        var overflow = overflowOf(page, moved, height)
+        var held: List<FlowItem> = emptyList()
+        if (overflow.isNotEmpty()) {
+            // white space between two things the page has; none above the first of them,
+            // which is where what comes in goes
+            val size = moved.firstOrNull { it.isText }?.size ?: 0f
+            held = heldBack(moved, overflow, height, moved[0].top, size)
+            if (held.isNotEmpty()) {
+                moved.removeAll(HashSet(held))
+                overflow = emptyList()
+            }
+        }
         if (overflow.isNotEmpty() && partsColumns(overflow, page.items)) {
             throw FlowRefused(FlowRefusal.COLUMN_FULL, "columns of text stand side by side where the next page is full")
         }
-        return FlowPlan(false, -Float.MAX_VALUE, height, moved, emptyList(), overflow)
+        return FlowPlan(false, -Float.MAX_VALUE, height, moved, emptyList(), overflow, held)
     }
 }
