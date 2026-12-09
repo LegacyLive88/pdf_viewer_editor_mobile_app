@@ -9,6 +9,8 @@ import com.tom_roush.pdfbox.cos.COSName
 import com.tom_roush.pdfbox.cos.COSNumber
 import com.tom_roush.pdfbox.cos.COSStream
 import com.tom_roush.pdfbox.cos.COSString
+import com.tom_roush.pdfbox.contentstream.operator.Operator
+import com.tom_roush.pdfbox.pdfparser.PDFStreamParser
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.pdmodel.PDPage
 import io.github.legacylive88.simplepdfs.pdfcore.AnnotationKind
@@ -63,26 +65,131 @@ internal object Markup {
         val array = annotations(page) ?: return
         for (i in 0 until array.size()) {
             val dict = array.getObject(i) as? COSDictionary ?: continue
-            if (kindOf(dict) != null) continue
-            val kind = when (dict.getNameAsString(COSName.SUBTYPE)) {
-                null, "Link", "Popup" -> continue
-                "Widget" -> AnnotationKind.FORM_FIELD
-                "Text", "FreeText" -> AnnotationKind.NOTE
-                "Stamp" -> AnnotationKind.STAMP
-                "Ink", "Line", "Square", "Circle", "Polygon", "PolyLine" -> AnnotationKind.DRAWING
-                else -> AnnotationKind.OTHER
-            }
-            if (kind in into) continue
-            val flags = dict.getInt(COSName.F, 0)
-            if (flags and 2 != 0 || flags and 32 != 0) continue // Hidden / NoView
-            val rect = dict.getDictionaryObject(COSName.RECT) as? COSArray
-            if (rect != null && rect.size() >= 4) {
-                val v = FloatArray(4) { k -> (rect.getObject(k) as? COSNumber)?.floatValue() ?: 0f }
-                if (v[0] == v[2] || v[1] == v[3]) continue // no area, e.g. an invisible signature field
-            }
+            val kind = otherKind(dict) ?: continue
+            if (kind in into || !canBeSeen(dict)) continue
             into.add(kind)
         }
     }
+
+    /**
+     * Adds to [into] the kinds of annotation that draw something over [box] (display space).
+     *
+     * Viewers draw annotations after the page's own content, so whatever these draw lies on
+     * top of anything that is put on the page there. A form field that is only a place to type
+     * in – no value, no background, no frame, an appearance that paints nothing – does not
+     * count: there is nothing of it to lie on top.
+     */
+    fun kindsDrawnOver(page: PDPage, geom: PageGeometry, box: Quad, into: MutableSet<AnnotationKind>) {
+        val array = annotations(page) ?: return
+        val left = min(min(box.x1, box.x2), min(box.x3, box.x4))
+        val right = max(max(box.x1, box.x2), max(box.x3, box.x4))
+        val top = min(min(box.y1, box.y2), min(box.y3, box.y4))
+        val bottom = max(max(box.y1, box.y2), max(box.y3, box.y4))
+        val u2d = geom.userToDisplay
+        for (i in 0 until array.size()) {
+            val dict = array.getObject(i) as? COSDictionary ?: continue
+            val kind = otherKind(dict) ?: continue
+            if (kind in into || !canBeSeen(dict)) continue
+            val r = rectOf(dict) ?: continue
+            val xs = DoubleArray(4) { u2d.x(r[if (it == 0 || it == 3) 0 else 2].toDouble(), r[if (it < 2) 3 else 1].toDouble()) }
+            val ys = DoubleArray(4) { u2d.y(r[if (it == 0 || it == 3) 0 else 2].toDouble(), r[if (it < 2) 3 else 1].toDouble()) }
+            val wide = min(right.toDouble(), xs.max()) - max(left.toDouble(), xs.min())
+            val high = min(bottom.toDouble(), ys.max()) - max(top.toDouble(), ys.min())
+            if (wide < TOUCHING || high < TOUCHING) continue
+            if (kind == AnnotationKind.FORM_FIELD && !fieldDrawsSomething(dict)) continue
+            into.add(kind)
+        }
+    }
+
+    /** What an annotation that is neither text markup nor without any picture of its own is. */
+    private fun otherKind(dict: COSDictionary): AnnotationKind? {
+        if (kindOf(dict) != null) return null
+        return when (dict.getNameAsString(COSName.SUBTYPE)) {
+            null, "Link", "Popup" -> null
+            "Widget" -> AnnotationKind.FORM_FIELD
+            "Text", "FreeText" -> AnnotationKind.NOTE
+            "Stamp" -> AnnotationKind.STAMP
+            "Ink", "Line", "Square", "Circle", "Polygon", "PolyLine" -> AnnotationKind.DRAWING
+            else -> AnnotationKind.OTHER
+        }
+    }
+
+    private fun rectOf(dict: COSDictionary): FloatArray? {
+        val rect = dict.getDictionaryObject(COSName.RECT) as? COSArray ?: return null
+        if (rect.size() < 4) return null
+        return FloatArray(4) { k -> (rect.getObject(k) as? COSNumber)?.floatValue() ?: 0f }
+    }
+
+    private fun canBeSeen(dict: COSDictionary): Boolean {
+        val flags = dict.getInt(COSName.F, 0)
+        if (flags and 2 != 0 || flags and 32 != 0) return false // Hidden / NoView
+        val v = rectOf(dict) ?: return true
+        return v[0] != v[2] && v[1] != v[3] // no area: for example an invisible signature field
+    }
+
+    /**
+     * Whether a form field puts anything on the page: now, with the appearance it has, or as
+     * soon as a viewer makes a new one from what the field says about itself. When that cannot
+     * be told, the answer is yes.
+     */
+    private fun fieldDrawsSomething(widget: COSDictionary): Boolean {
+        try {
+            val look = widget.getDictionaryObject(COSName.MK) as? COSDictionary
+            if (look != null) {
+                if (((look.getDictionaryObject(COSName.BG) as? COSArray)?.size() ?: 0) > 0) return true
+                if (((look.getDictionaryObject(COSName.BC) as? COSArray)?.size() ?: 0) > 0) return true
+            }
+            if (hasValue(widget)) return true
+            val appearance = widget.getDictionaryObject(COSName.AP) ?: return false
+            val normal = (appearance as? COSDictionary)?.getDictionaryObject(COSName.N) ?: return false
+            return when (normal) {
+                is COSStream -> paints(normal)
+                is COSDictionary -> {
+                    val state = widget.getCOSName(COSName.AS)
+                    val current = if (state != null) normal.getDictionaryObject(state) else null
+                    if (current != null) {
+                        current !is COSStream || paints(current)
+                    } else {
+                        normal.keySet().any { key ->
+                            val one = normal.getDictionaryObject(key)
+                            one != null && (one !is COSStream || paints(one))
+                        }
+                    }
+                }
+                else -> true
+            }
+        } catch (_: Exception) {
+            return true
+        }
+    }
+
+    /** A field's value is kept on the field itself, which may be the widget or one of its parents. */
+    private fun hasValue(widget: COSDictionary): Boolean {
+        var node: COSDictionary? = widget
+        var guard = 0
+        while (node != null && guard++ < 32) {
+            when (val value = node.getDictionaryObject(COSName.V)) {
+                null -> Unit
+                is COSString -> return value.bytes.isNotEmpty()
+                is COSName -> return value != COSName.OFF
+                is COSArray -> return value.size() > 0
+                else -> return true
+            }
+            node = node.getDictionaryObject(COSName.PARENT) as? COSDictionary
+        }
+        return false
+    }
+
+    private fun paints(stream: COSStream): Boolean {
+        val parser = PDFStreamParser(stream.createInputStream().use { it.readBytes() })
+        while (true) {
+            val token = parser.parseNextToken() ?: return false
+            if (token is Operator && token.name in ContentEnd.PAINTING) return true
+        }
+    }
+
+    /** Annotations that share less than this with a box, in points, only touch it. */
+    private const val TOUCHING = 1.0
 
     // --- reading ------------------------------------------------------------------------------
 

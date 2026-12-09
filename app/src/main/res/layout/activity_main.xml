@@ -201,18 +201,19 @@
                 app:icon="@drawable/ic_select" />
 
             <com.google.android.material.button.MaterialButton
-                android:id="@+id/toolZoomOut"
+                android:id="@+id/toolSign"
                 style="@style/Widget.SimplePdfs.ToolButton"
-                android:contentDescription="@string/action_zoom_out"
-                android:text="@string/label_zoom_out"
-                app:icon="@drawable/ic_zoom_out" />
+                android:contentDescription="@string/action_sign"
+                android:text="@string/label_sign"
+                app:icon="@drawable/ic_sign" />
 
             <com.google.android.material.button.MaterialButton
-                android:id="@+id/toolZoomIn"
+                android:id="@+id/toolUndo"
                 style="@style/Widget.SimplePdfs.ToolButton"
-                android:contentDescription="@string/action_zoom_in"
-                android:text="@string/label_zoom_in"
-                app:icon="@drawable/ic_zoom_in" />
+                android:contentDescription="@string/action_undo"
+                android:enabled="false"
+                android:text="@string/label_undo"
+                app:icon="@drawable/ic_undo" />
 
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/toolSaveCopy"
@@ -270,6 +271,56 @@
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/selDone"
                 style="@style/Widget.SimplePdfs.ToolButton"
+                android:text="@string/action_done"
+                app:icon="@drawable/ic_close" />
+        </LinearLayout>
+
+        <!-- Replaces the tools while signatures are being placed. -->
+        <LinearLayout
+            android:id="@+id/signBar"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:background="?attr/colorSurfaceContainer"
+            android:baselineAligned="false"
+            android:elevation="3dp"
+            android:orientation="horizontal"
+            android:paddingLeft="4dp"
+            android:paddingRight="4dp"
+            android:visibility="gone">
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/signSmaller"
+                style="@style/Widget.SimplePdfs.ToolButton"
+                android:contentDescription="@string/action_sign_smaller"
+                android:text="@string/label_sign_smaller"
+                app:icon="@drawable/ic_smaller" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/signLarger"
+                style="@style/Widget.SimplePdfs.ToolButton"
+                android:contentDescription="@string/action_sign_larger"
+                android:text="@string/label_sign_larger"
+                app:icon="@drawable/ic_larger" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/signUndo"
+                style="@style/Widget.SimplePdfs.ToolButton"
+                android:contentDescription="@string/action_undo"
+                android:enabled="false"
+                android:text="@string/label_undo"
+                app:icon="@drawable/ic_undo" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/signPicture"
+                style="@style/Widget.SimplePdfs.ToolButton"
+                android:contentDescription="@string/action_sign_picture"
+                android:text="@string/label_sign_picture"
+                app:icon="@drawable/ic_picture" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/signDone"
+                style="@style/Widget.SimplePdfs.ToolButton"
+                android:contentDescription="@string/action_sign_done"
                 android:text="@string/action_done"
                 app:icon="@drawable/ic_close" />
         </LinearLayout>

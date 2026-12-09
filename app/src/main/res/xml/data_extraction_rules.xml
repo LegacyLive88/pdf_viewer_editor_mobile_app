@@ -1,8 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
     Android 12 and newer. Nothing the app stores leaves the device, neither to a cloud backup
-    nor when the user moves to a new phone: working copies of documents are private, and the
-    list of recent documents points at places that only exist on this device.
+    nor when the user moves to a new phone: working copies of documents are private, the list
+    of recent documents points at places that only exist on this device, and the picture of
+    the user's signature is theirs to hand on, not the backup's.
 -->
 <data-extraction-rules>
     <cloud-backup>

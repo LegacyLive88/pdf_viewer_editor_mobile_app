@@ -236,39 +236,6 @@ internal class ParagraphEditor(
     // Applying
     // ---------------------------------------------------------------------------------------------
 
-    private class ResourceEditor(base: COSDictionary?) {
-        val dict: COSDictionary = if (base != null) COSDictionary(base) else COSDictionary()
-        private val cloned = HashMap<COSName, COSDictionary>()
-        var modified = false
-            private set
-
-        init {
-            dict.isDirect = true
-        }
-
-        fun sub(kind: COSName): COSDictionary = cloned.getOrPut(kind) {
-            val existing = dict.getDictionaryObject(kind) as? COSDictionary
-            val copy = if (existing != null) COSDictionary(existing) else COSDictionary()
-            copy.isDirect = true
-            dict.setItem(kind, copy)
-            modified = true
-            copy
-        }
-
-        fun add(kind: COSName, prefix: String, value: COSBase): COSName {
-            val target = sub(kind)
-            var i = 1
-            var name: COSName
-            do {
-                name = COSName.getPDFName(prefix + i)
-                i++
-            } while (target.containsKey(name))
-            target.setItem(name, value)
-            modified = true
-            return name
-        }
-    }
-
     private val removals = HashMap<Int, HashMap<Int, HashMap<Int, Float>>>()
     private val needsRewrite = HashSet<Int>()
     private val childByParentOp = HashMap<Long, Int>()

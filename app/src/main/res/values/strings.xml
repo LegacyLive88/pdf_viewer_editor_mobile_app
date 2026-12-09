@@ -13,15 +13,13 @@
     <string name="action_close_document">Close document</string>
     <string name="action_about">About</string>
     <string name="action_select">Select</string>
-    <string name="action_zoom_in">Zoom in</string>
-    <string name="action_zoom_out">Zoom out</string>
+    <string name="action_undo">Undo the last change</string>
     <string name="action_save_copy">Save copy</string>
     <string name="action_share">Share</string>
     <string name="action_hide_tools">Hide tools</string>
     <string name="action_show_tools">Show tools</string>
     <string name="label_select">Select</string>
-    <string name="label_zoom_in">Zoom in</string>
-    <string name="label_zoom_out">Zoom out</string>
+    <string name="label_undo">Undo</string>
     <string name="label_save_copy">Save copy</string>
     <string name="label_share">Share</string>
     <string name="label_hide_tools">Hide</string>
@@ -54,6 +52,87 @@
     <string name="reason_unreadable">This PDF does not say which characters these are, so the paragraph cannot be edited</string>
     <string name="reason_direction">Right-to-left and vertical text cannot be edited yet</string>
 
+    <!-- Sign -->
+    <string name="action_sign">Sign: place your signature on the page</string>
+    <string name="label_sign">Sign</string>
+    <!-- %1$d is the size chosen, %2$d the number of sizes there are -->
+    <string name="hint_sign">Tap where your signature should go (size %1$d of %2$d)</string>
+    <string name="label_sign_smaller">Smaller</string>
+    <string name="label_sign_larger">Larger</string>
+    <string name="label_sign_picture">Signature</string>
+    <string name="action_sign_smaller">Make the signature smaller</string>
+    <string name="action_sign_larger">Make the signature larger</string>
+    <string name="action_sign_picture">Change your signature</string>
+    <string name="action_sign_done">Stop signing</string>
+    <string name="dialog_signature_title">Your signature</string>
+    <string name="dialog_signature_body">Choose a picture of your signature: a photo of it on white paper, a scan, or an image file. Wherever you then tap a page, it is placed as a picture.</string>
+    <string name="dialog_signature_note">Your signature is kept only on this device, inside this app. A picture of a signature is not a digital signature with a certificate.</string>
+    <string name="signature_none">No signature yet</string>
+    <string name="signature_preview">Your signature as it will be placed</string>
+    <string name="signature_remove_paper">Remove the paper around it</string>
+    <string name="action_choose_picture">Choose picture…</string>
+    <string name="action_use_signature">Use</string>
+    <string name="action_remove_signature">Remove from this device</string>
+    <string name="err_picture_unreadable">That file could not be read as a picture</string>
+    <string name="err_signature_empty">No signature was found in that picture. Use a dark pen on white paper, in good light.</string>
+    <string name="msg_signature_removed">Your signature was removed from this device</string>
+    <string name="msg_signature_not_kept">The signature can be used now, but could not be kept for next time</string>
+    <string name="msg_sign_page_unreadable">A signature cannot be added to this page: the way the page is written does not allow adding to it safely. The document was not changed.</string>
+    <!-- %1$s is what lies at the spot, such as "a form field" or "a stamp and a note" -->
+    <string name="msg_sign_under">Careful: at this spot the PDF has %1$s, which this app cannot display. Other PDF apps may show that on top of your signature.</string>
+    <string name="msg_sign_hidden">Your signature would not show here: the PDF has %1$s at this spot. Nothing was placed.</string>
+    <string name="msg_sign_lost">The signature could not be put back. Tap the page to place it again.</string>
+    <string name="msg_sign_size_failed">The signature could not be placed in that size, so it has the size it had</string>
+    <string name="spot_form_field">a form field</string>
+    <string name="spot_note">a note</string>
+    <string name="spot_stamp">a stamp</string>
+    <string name="spot_drawing">a drawing</string>
+    <string name="spot_other">an annotation</string>
+
+    <!-- Undo -->
+    <string name="msg_nothing_to_undo">There is nothing to undo</string>
+    <string name="msg_undone_highlight">Undone: the highlight is gone again</string>
+    <string name="msg_undone_highlight_removed">Undone: the highlight is back</string>
+    <string name="msg_undone_paragraph">Undone: the paragraph has its earlier text again</string>
+    <string name="msg_undone_signature">Undone: the signature is gone again</string>
+    <!-- %1$s is a page number -->
+    <string name="msg_undone_page_deleted">Undone: page %1$s is back</string>
+    <string name="msg_undone_pages_added">Undone: the added pages are gone again</string>
+    <string name="action_undo_short">Undo</string>
+
+    <!-- Pages -->
+    <string name="action_delete_page">Delete this page</string>
+    <!-- %1$s is a page number, %2$s the number of pages -->
+    <string name="dialog_delete_page_title">Delete page %1$s?</string>
+    <string name="dialog_delete_page_body">Page %1$s of %2$s will be removed from this document. Until you close the document, Undo brings it back.</string>
+    <string name="action_delete">Delete</string>
+    <!-- %1$s is a page number -->
+    <string name="msg_page_deleted">Page %1$s deleted</string>
+    <string name="msg_last_page">A document needs at least one page, so its only page cannot be deleted</string>
+    <string name="msg_reopen_needed">The change was saved, but the document has to be opened again to show it.</string>
+    <string name="action_add_pdf">Add a PDF after this page…</string>
+    <!-- %1$d is the number of pages added, %2$s the number of the page they were put after -->
+    <plurals name="msg_pages_added">
+        <item quantity="one">Added %1$d page after page %2$s</item>
+        <item quantity="other">Added %1$d pages after page %2$s</item>
+    </plurals>
+    <string name="msg_add_pdf_unreadable">That file could not be read as a PDF. Nothing was added.</string>
+    <string name="msg_add_pdf_protected">That PDF is protected, so its pages cannot be added to another document. Nothing was added.</string>
+
+    <!-- Which pages to save or share -->
+    <string name="dialog_pages_title_save">Save a copy</string>
+    <string name="dialog_pages_title_share">Share</string>
+    <!-- %1$d is the number of pages of the document -->
+    <string name="pages_all">All pages (%1$d)</string>
+    <string name="pages_some">Only these pages</string>
+    <string name="pages_from">From page</string>
+    <string name="pages_to">To page</string>
+    <!-- %1$d is the number of pages of the document -->
+    <string name="pages_invalid">Enter two page numbers from 1 to %1$d, the first no larger than the second</string>
+    <string name="pages_note">The copy holds only what these pages show now. Text you replaced, highlights you removed, pages you deleted and the pages you leave out are not in it.</string>
+    <string name="msg_range_protected">This PDF is protected, so only the whole document can be saved or shared</string>
+    <string name="msg_range_unavailable">Single pages cannot be taken out of this document. It can still be saved or shared whole.</string>
+
     <!-- General -->
     <string name="msg_preparing_text">Getting the text ready…</string>
     <string name="msg_text_unavailable">Text tools are not available for this document. It can still be viewed, shared and copied.</string>
@@ -82,7 +161,7 @@
 
     <!-- About -->
     <string name="about_title">About</string>
-    <string name="about_body">%1$s %2$s\n\nA simple, free PDF viewer with a few tricks: select, copy, highlight, and edit paragraphs. Changes are saved straight into the PDF.\n\nBuilt with PdfBox-Android (Apache License 2.0). Edited text is written with Liberation Fonts (SIL Open Font License 1.1) and DejaVu Fonts.</string>
+    <string name="about_body">%1$s %2$s\n\nA simple, free PDF viewer with a few tricks: select, copy and highlight text, edit paragraphs, sign, delete pages and add the pages of another PDF. Changes are saved straight into the PDF, and Undo takes them back.\n\nBuilt with PdfBox-Android (Apache License 2.0). Edited text is written with Liberation Fonts (SIL Open Font License 1.1) and DejaVu Fonts.</string>
     <string name="action_ok">OK</string>
     <string name="action_licences">Open-source licences</string>
     <string name="licences_title">Open-source licences</string>

@@ -1,14 +1,19 @@
 package io.github.legacylive88.simplepdfs
 
 import android.app.Application
+import android.content.Context
 import android.graphics.Bitmap
 import android.net.Uri
+import androidx.annotation.PluralsRes
 import androidx.annotation.StringRes
+import androidx.core.content.edit
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import io.github.legacylive88.simplepdfs.doc.DocumentSource
+import io.github.legacylive88.simplepdfs.doc.PageRange
 import io.github.legacylive88.simplepdfs.doc.RecentDocuments
 import io.github.legacylive88.simplepdfs.pdfcore.AnnotationKind
+import io.github.legacylive88.simplepdfs.pdfcore.EditKind
 import io.github.legacylive88.simplepdfs.pdfcore.MarkupInfo
 import io.github.legacylive88.simplepdfs.pdfcore.NotEditableReason
 import io.github.legacylive88.simplepdfs.pdfcore.ParagraphInfo
@@ -17,10 +22,14 @@ import io.github.legacylive88.simplepdfs.pdfcore.PdfPoint
 import io.github.legacylive88.simplepdfs.pdfcore.PdfSession
 import io.github.legacylive88.simplepdfs.pdfcore.Quad
 import io.github.legacylive88.simplepdfs.pdfcore.SaveVerifier
+import io.github.legacylive88.simplepdfs.pdfcore.StampImage
 import io.github.legacylive88.simplepdfs.pdfcore.TextSelection
 import io.github.legacylive88.simplepdfs.render.PageRasterizer
 import io.github.legacylive88.simplepdfs.render.PasswordProtectedException
 import io.github.legacylive88.simplepdfs.render.PlatformRasterizer
+import io.github.legacylive88.simplepdfs.sign.PictureReader
+import io.github.legacylive88.simplepdfs.sign.SignaturePicture
+import io.github.legacylive88.simplepdfs.sign.SignatureStore
 import io.github.legacylive88.simplepdfs.view.PdfPagesView
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
@@ -44,6 +53,7 @@ import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import kotlin.math.abs
+import kotlin.math.min
 
 private const val TAG = "SimplePdfs"
 
@@ -77,15 +87,62 @@ data class UiState(
     val layoutVersion: Int = 0,
     /** Bumped when highlights changed. */
     val markupVersion: Int = 0,
+    /** There is an edit that Undo can take back. */
+    val canUndo: Boolean = false,
+    /** Bumped when pages were added or removed; [showPage] is the page to bring into view then. */
+    val structureVersion: Int = 0,
+    val showPage: Int = 0,
+    /** Sign is switched on: a tap on a page puts the signature there. */
+    val signMode: Boolean = false,
+    /** Which of [DocumentViewModel.SIGNATURE_SIZES] a signature is placed in. */
+    val signSize: Int = DocumentViewModel.DEFAULT_SIGNATURE_SIZE,
+)
+
+/**
+ * What the "Your signature" dialog shows.
+ *
+ * @property image the signature as it would be placed; null when there is none
+ * @property isNew [image] was made from a picture chosen just now and is not kept yet
+ * @property canRemovePaper the chosen picture is at hand, so its paper can be taken away or left
+ * @property removePaper whether the paper was taken away to make [image]
+ * @property busy a picture is being read or worked on
+ * @property error what went wrong with the picture that was chosen, or 0
+ * @property kept a signature is kept on this device
+ */
+data class SignatureDraft(
+    val image: StampImage? = null,
+    val isNew: Boolean = false,
+    val canRemovePaper: Boolean = false,
+    val removePaper: Boolean = true,
+    val busy: Boolean = false,
+    @param:StringRes val error: Int = 0,
+    val kept: Boolean = false,
 )
 
 /** One-off things for the screen to do. */
 sealed interface UiEvent {
-    data class Message(@param:StringRes val text: Int, val argument: String? = null, val long: Boolean = false) : UiEvent
+    /** @property undoable offer "Undo" together with the message */
+    data class Message(
+        @param:StringRes val text: Int,
+        val argument: String? = null,
+        val long: Boolean = false,
+        val undoable: Boolean = false,
+    ) : UiEvent
+
+    /** A message that depends on a number ("Added 3 pages after page 2"). */
+    data class Counted(
+        @param:PluralsRes val text: Int,
+        val quantity: Int,
+        val argument: String,
+        val undoable: Boolean = false,
+    ) : UiEvent
     data class EditParagraph(val paragraph: ParagraphInfo) : UiEvent
     data class CopyToClipboard(val text: String) : UiEvent
     data class Share(val file: File) : UiEvent
-    data class PageChanged(val pageIndex: Int) : UiEvent
+    /** The picture of a page is out of date. @property reveal scroll to the page if it is not in view */
+    data class PageChanged(val pageIndex: Int, val reveal: Boolean = false) : UiEvent
+    /** Scroll to a page if it is not in view (something on it has just changed). */
+    data class RevealPage(val pageIndex: Int) : UiEvent
     /** Result of saving a paragraph, for the editor dialog: null means success. */
     data class ParagraphResult(@param:StringRes val error: Int, val argument: String? = null) : UiEvent
 }
@@ -104,6 +161,7 @@ class DocumentViewModel(
     private val rasterizers: PageRasterizer.Factory,
     private val verifier: SaveVerifier?,
     private val ioDispatcher: CoroutineDispatcher,
+    private val pictures: PictureReader = PictureReader.platform(app),
 ) : AndroidViewModel(app), PdfPagesView.PageSource {
 
     /** Used by the framework: the real renderer and verifier. */
@@ -123,13 +181,25 @@ class DocumentViewModel(
 
     val recents = RecentDocuments(app)
 
+    /**
+     * The size of a page as the renderer displays it, in points. Until the renderer has been
+     * asked ([measured]) it is another page's size: the first page's, or a neighbour's for a
+     * page that was added. That is good enough to lay the pages out for a moment, and for
+     * nothing else.
+     */
+    private class ShownSize(val size: FloatArray, val measured: Boolean) {
+        val width: Float get() = size[0]
+        val height: Float get() = size[1]
+    }
+
     /** The open document; only assigned on the main thread. */
     private class OpenDocument(
         var source: DocumentSource,
         val workDir: File,
         val baseFile: File,
         @Volatile var rasterizer: PageRasterizer,
-        val sizes: Array<FloatArray>,
+        /** Page sizes as displayed. Replaced as a whole when pages are added or removed. */
+        @Volatile var sizes: Array<ShownSize>,
     ) {
         val session = CompletableDeferred<PdfSession?>()
 
@@ -137,15 +207,62 @@ class DocumentViewModel(
         @Volatile var loaded: PdfSession? = null
         val markups = ConcurrentHashMap<Int, List<MarkupInfo>>()
         val markupsRequested = HashSet<Int>()
-        val overlayScales = ConcurrentHashMap<Int, Float>()
+
+        /** How wide the engine says each page is that it has been asked about (see [ratio]). */
+        val engineWidths = ConcurrentHashMap<Int, Float>()
         var writable = false
         var remoteLength = 0L
         val syncLock = Mutex()
         @Volatile var closed = false
+
+        /** Counts changes to the list of pages; work based on an older list must stop. */
+        @Volatile var structure = 0
+
+        /**
+         * Number of leading bytes the engine's file is known to share with the user's file.
+         * Every state of the document is the same bytes cut off somewhere (see [PdfSession]),
+         * so this is the shortest the engine's file has been since it was last written back.
+         * Engine thread only.
+         */
+        var shared = 0L
+
+        /** Nothing has been written to the user's file since the document was opened. */
+        @Volatile var remoteUntouched = true
+
+        /** Kinds of content the reader has been told are not displayed. */
+        val warnedKinds: MutableSet<AnnotationKind> = java.util.Collections.synchronizedSet(HashSet())
+
+        /** The signature that was placed last, for as long as it is the last edit. Engine thread only. */
+        var lastSignature: Signed? = null
     }
+
+    /**
+     * A signature on a page.
+     *
+     * @property centre where it was asked for, in the engine's page coordinates
+     * @property step which of [SIGNATURE_SIZES] it has
+     * @property depth [PdfSession.undoDepth] right after it was placed
+     * @property warned what the reader was told lies over it
+     */
+    private class Signed(
+        val page: Int,
+        val centre: PdfPoint,
+        val step: Int,
+        val image: StampImage,
+        val depth: Int,
+        val warned: Set<AnnotationKind>,
+    )
 
     private var doc: OpenDocument? = null
     private var openJob: Job? = null
+
+    /** The state for another document, or none: what belongs to the device rather than to a document stays. */
+    private fun UiState.fresh(
+        phase: Phase = Phase.EMPTY,
+        title: String = "",
+        @StringRes error: Int = 0,
+        toolsVisible: Boolean = this.toolsVisible,
+    ) = UiState(phase = phase, title = title, error = error, toolsVisible = toolsVisible, signSize = signSize)
 
     /** URI of the open document, for restoring after the process was killed. */
     val currentUri: Uri? get() = doc?.source?.uri
@@ -156,8 +273,8 @@ class DocumentViewModel(
         _events.trySend(event)
     }
 
-    private fun message(@StringRes text: Int, argument: String? = null, long: Boolean = false) =
-        send(UiEvent.Message(text, argument, long))
+    private fun message(@StringRes text: Int, argument: String? = null, long: Boolean = false, undoable: Boolean = false) =
+        send(UiEvent.Message(text, argument, long, undoable))
 
     // ---------------------------------------------------------------------------------------------
     // Opening and closing
@@ -172,7 +289,7 @@ class DocumentViewModel(
         openJob?.cancel()
         closeDocument()
         val source = DocumentSource(getApplication(), uri)
-        _state.value = UiState(phase = Phase.OPENING, title = source.displayName, toolsVisible = _state.value.toolsVisible)
+        _state.update { it.fresh(phase = Phase.OPENING, title = source.displayName) }
 
         openJob = viewModelScope.launch {
             val workDir = File(File(getApplication<Application>().cacheDir, "documents"), "doc-" + System.nanoTime())
@@ -197,12 +314,13 @@ class DocumentViewModel(
                 }
                 rasterizer = opened.first
                 val first = opened.second
-                val sizes = Array(rasterizer.pageCount) { floatArrayOf(first[0], first[1]) }
+                val sizes = Array(rasterizer.pageCount) { ShownSize(floatArrayOf(first[0], first[1]), measured = it == 0) }
                 val writable = withContext(ioDispatcher) { source.isWritable() }
 
                 val d = OpenDocument(source, workDir, baseFile, rasterizer, sizes)
                 d.writable = writable
                 d.remoteLength = length
+                d.shared = length
                 doc = d
                 rasterizer = null // owned by the document from here on
                 recents.add(uri, source.displayName)
@@ -228,7 +346,7 @@ class DocumentViewModel(
     private suspend fun fail(workDir: File, rasterizer: PageRasterizer?, @StringRes error: Int, title: String) {
         rasterizer?.let { r -> withContext(renderThread) { r.close() } }
         withContext(ioDispatcher) { workDir.deleteRecursively() }
-        _state.update { UiState(phase = Phase.FAILED, title = title, error = error, toolsVisible = true) }
+        _state.update { it.fresh(phase = Phase.FAILED, title = title, error = error, toolsVisible = true) }
     }
 
     /** Working copies of documents from earlier runs are of no further use. */
@@ -238,31 +356,49 @@ class DocumentViewModel(
     }
 
     /** Page sizes are only known once a page has been opened; measure them in the background. */
-    private suspend fun measurePages(d: OpenDocument) {
-        val n = d.sizes.size
-        var index = 1
-        while (index < n && !d.closed) {
+    private suspend fun measurePages(d: OpenDocument, first: Int = 1) {
+        val generation = d.structure
+        val sizes = d.sizes
+        val n = sizes.size
+        var index = first
+        measuringHeld?.await()
+        while (index < n && !d.closed && d.structure == generation) {
             val from = index
             val to = minOf(n, from + 24)
-            val changed = withContext(renderThread) {
-                var any = false
-                if (!d.closed) {
+            var moved = false
+            var redraw = false
+            withContext(renderThread) {
+                // The list of pages is only ever replaced on this thread, together with the renderer.
+                if (!d.closed && d.structure == generation) {
                     for (i in from until to) {
                         val s = try {
                             d.rasterizer.pageSize(i)
                         } catch (_: Exception) {
                             continue
                         }
-                        if (abs(s[0] - d.sizes[i][0]) > 0.01f || abs(s[1] - d.sizes[i][1]) > 0.01f) {
-                            d.sizes[i] = s
-                            any = true
+                        val was = sizes[i]
+                        val other = abs(s[0] - was.width) > 0.01f || abs(s[1] - was.height) > 0.01f
+                        if (!other && was.measured) continue
+                        val now = ShownSize(s, measured = true)
+                        sizes[i] = now
+                        if (other) {
+                            moved = true
+                        } else if (ratio(now, d.engineWidths[i]) != 1f) {
+                            // The page is where it was taken to be, but what the app draws on
+                            // it is now known to be measured in other units than the page.
+                            redraw = true
                         }
                     }
                 }
-                any
             }
             index = to
-            if (changed && doc === d) _state.update { it.copy(layoutVersion = it.layoutVersion + 1) }
+            if (doc === d && d.structure == generation) {
+                if (moved) {
+                    _state.update { it.copy(layoutVersion = it.layoutVersion + 1) }
+                } else if (redraw) {
+                    _state.update { it.copy(markupVersion = it.markupVersion + 1) }
+                }
+            }
         }
     }
 
@@ -294,7 +430,7 @@ class DocumentViewModel(
     /**
      * A filled-in form that looks empty, or a page whose "Approved" stamp is missing, would
      * mislead its reader. When a document contains things the renderer leaves out, name them
-     * once as the document is opened.
+     * once: as the document is opened, and again for what pages added later bring with them.
      */
     private suspend fun warnAboutContentThatIsNotShown(d: OpenDocument, session: PdfSession) {
         val present = withContext(engineThread) {
@@ -304,8 +440,9 @@ class DocumentViewModel(
                 emptySet() // closed in the meantime
             }
         }
-        val missing = present - d.rasterizer.drawnAnnotationKinds
+        val missing = present - d.rasterizer.drawnAnnotationKinds - d.warnedKinds
         if (doc !== d || missing.isEmpty()) return
+        d.warnedKinds.addAll(missing)
         val names = AnnotationKind.entries.filter { it in missing }.map { kind ->
             getApplication<Application>().getString(
                 when (kind) {
@@ -328,12 +465,12 @@ class DocumentViewModel(
     /** Closes the document and returns to the start screen. */
     fun closeDocument() {
         val d = doc ?: run {
-            if (_state.value.phase != Phase.EMPTY) _state.value = UiState(toolsVisible = _state.value.toolsVisible)
+            if (_state.value.phase != Phase.EMPTY) _state.update { it.fresh() }
             return
         }
         doc = null
         d.closed = true
-        _state.value = UiState(toolsVisible = _state.value.toolsVisible)
+        _state.update { it.fresh() }
         release(d)
     }
 
@@ -381,7 +518,7 @@ class DocumentViewModel(
 
     override val pageCount: Int get() = doc?.sizes?.size ?: 0
 
-    override fun pageSize(pageIndex: Int): FloatArray = doc?.sizes?.getOrNull(pageIndex) ?: floatArrayOf(612f, 792f)
+    override fun pageSize(pageIndex: Int): FloatArray = doc?.sizes?.getOrNull(pageIndex)?.size ?: floatArrayOf(612f, 792f)
 
     override fun render(
         pageIndex: Int, bitmap: Bitmap, scale: Float, offsetX: Float, offsetY: Float,
@@ -433,20 +570,31 @@ class DocumentViewModel(
         return emptyList()
     }
 
-    override fun overlayScale(pageIndex: Int): Float = doc?.overlayScales?.get(pageIndex) ?: 1f
+    override fun overlayScale(pageIndex: Int): Float {
+        val d = doc ?: return 1f
+        return ratio(d.sizes.getOrNull(pageIndex), d.engineWidths[pageIndex])
+    }
 
     /**
      * Ratio between the renderer's page coordinates and the engine's for a page: 1 unless the
      * two disagree about the page size (a PDF `UserUnit`, for instance). Engine thread only.
      */
     private fun coordinateScale(d: OpenDocument, session: PdfSession, pageIndex: Int): Float {
-        d.overlayScales[pageIndex]?.let { return it }
-        val engine = session.pageSize(pageIndex)
-        val shown = d.sizes[pageIndex]
-        val k = if (engine.width > 0f && abs(shown[0] - engine.width) > 1.5f) shown[0] / engine.width else 1f
-        d.overlayScales[pageIndex] = k
-        return k
+        val engine = d.engineWidths[pageIndex] ?: session.pageSize(pageIndex).width.also { d.engineWidths[pageIndex] = it }
+        return ratio(d.sizes.getOrNull(pageIndex), engine)
     }
+
+    /**
+     * The ratio is worked out afresh every time it is needed, from what is known then, and
+     * only from a size the renderer has reported: the size a page is taken to have before
+     * that is another page's, and says nothing about this one. (Worked out from such a size
+     * and kept, the ratio put taps, highlights and signatures on a page of another size than
+     * the first in the wrong place for as long as the document stayed open.)
+     */
+    private fun ratio(shown: ShownSize?, engineWidth: Float?): Float =
+        if (shown != null && shown.measured && engineWidth != null && engineWidth > 0f &&
+            abs(shown.width - engineWidth) > 1.5f
+        ) shown.width / engineWidth else 1f
 
     // ---------------------------------------------------------------------------------------------
     // Feature 3: show / hide tools
@@ -466,7 +614,10 @@ class DocumentViewModel(
             _state.update { it.copy(selectMode = SelectMode.OFF, anchorPage = -1, anchorQuads = emptyList()) }
         } else {
             _state.update {
-                it.copy(selectMode = SelectMode.FIRST_POINT, selection = null, anchorPage = -1, anchorQuads = emptyList())
+                it.copy(
+                    selectMode = SelectMode.FIRST_POINT, selection = null, anchorPage = -1, anchorQuads = emptyList(),
+                    signMode = false,
+                )
             }
         }
     }
@@ -488,6 +639,10 @@ class DocumentViewModel(
      */
     fun onTap(pageIndex: Int, x: Float, y: Float) {
         val s = _state.value
+        if (s.signMode) {
+            placeSignature(pageIndex, x, y)
+            return
+        }
         if (s.selectMode == SelectMode.OFF) {
             if (s.selection != null) clearSelection()
             return
@@ -535,21 +690,22 @@ class DocumentViewModel(
 
     fun highlightSelection() {
         val sel = _state.value.selection ?: return
-        edit(sel.pageIndex, contentChanged = false) { session ->
+        edit { session ->
             session.addHighlight(sel)
             update { it.copy(selection = null) }
+            Refresh.Highlights(sel.pageIndex)
         }
     }
 
     fun removeHighlightFromSelection() {
         val sel = _state.value.selection ?: return
-        edit(sel.pageIndex, contentChanged = false) { session ->
+        edit { session ->
             if (session.removeHighlights(sel)) {
                 update { it.copy(selection = null) }
-                true
+                Refresh.Highlights(sel.pageIndex)
             } else {
                 message(R.string.msg_no_highlight_here)
-                false
+                null
             }
         }
     }
@@ -561,6 +717,8 @@ class DocumentViewModel(
     /** A double tap on a page. While selecting, it simply counts as a tap. */
     fun onDoubleTap(pageIndex: Int, x: Float, y: Float) {
         val s = _state.value
+        // while signing, the second of two quick taps is a slip, not another signature
+        if (s.signMode) return
         if (s.selectMode != SelectMode.OFF) {
             onTap(pageIndex, x, y)
             return
@@ -590,7 +748,7 @@ class DocumentViewModel(
 
     /** Saves new text for a paragraph. The outcome is reported as [UiEvent.ParagraphResult]. */
     fun saveParagraph(paragraph: ParagraphInfo, text: String) {
-        edit(paragraph.pageIndex, contentChanged = true, reportTo = { error, arg -> send(UiEvent.ParagraphResult(error, arg)) }) { session ->
+        edit(reportTo = { error, arg -> send(UiEvent.ParagraphResult(error, arg)) }) { session ->
             val missing = session.unsupportedCharacters(paragraph, text)
             if (missing.isNotEmpty()) {
                 throw PdfEditException(PdfEditException.Reason.UNSUPPORTED_CHARACTERS, missing)
@@ -602,7 +760,439 @@ class DocumentViewModel(
                 result.fontScale < 0.999f -> message(R.string.msg_paragraph_saved_smaller, long = true)
                 else -> message(R.string.msg_paragraph_saved)
             }
-            result.changed
+            if (result.changed) Refresh.Content(paragraph.pageIndex) else null
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Sign: a picture of a signature, placed where the page is tapped
+    // ---------------------------------------------------------------------------------------------
+
+    private val signatureStore = SignatureStore(app)
+    private val settings = app.getSharedPreferences("settings", Context.MODE_PRIVATE)
+
+    /** The signature that is placed. Written on the main thread only. */
+    @Volatile
+    private var signature: StampImage? = null
+
+    /** The picture chosen in the dialog, as it was read, while the dialog is open. */
+    private var chosenPicture: StampImage? = null
+    private var draftJob: Job? = null
+
+    private val _signatureDraft = MutableStateFlow<SignatureDraft?>(null)
+
+    /** What the "Your signature" dialog shows; null while it is closed. */
+    val signatureDraft: StateFlow<SignatureDraft?> = _signatureDraft
+
+    /** What is kept on the device is fetched once, in the background. */
+    private val signatureLoaded: Job = viewModelScope.launch {
+        val (kept, size) = withContext(ioDispatcher) {
+            Pair(signatureStore.load(), settings.getInt(KEY_SIGNATURE_SIZE, DEFAULT_SIGNATURE_SIZE))
+        }
+        signature = kept
+        _state.update { it.copy(signSize = size.coerceIn(0, SIGNATURE_SIZES.lastIndex)) }
+    }
+
+    /** The Sign button: starts placing signatures, or stops. Without a signature yet, asks for one first. */
+    fun toggleSignMode() {
+        val s = _state.value
+        if (s.phase != Phase.READY) return
+        if (s.signMode) {
+            stopSigning()
+            return
+        }
+        viewModelScope.launch {
+            signatureLoaded.join()
+            if (signature == null) editSignature() else startSigning()
+        }
+    }
+
+    private fun startSigning() = _state.update {
+        if (it.phase != Phase.READY || signature == null) {
+            it
+        } else {
+            it.copy(signMode = true, selectMode = SelectMode.OFF, anchorPage = -1, anchorQuads = emptyList(), selection = null)
+        }
+    }
+
+    fun stopSigning() = _state.update { it.copy(signMode = false) }
+
+    /** Opens the "Your signature" dialog. */
+    fun editSignature() {
+        viewModelScope.launch {
+            signatureLoaded.join()
+            if (_signatureDraft.value == null) {
+                chosenPicture = null
+                _signatureDraft.value = SignatureDraft(image = signature, kept = signature != null)
+            }
+        }
+    }
+
+    /**
+     * A picture was chosen to make the signature from. It is read and worked on in the
+     * background; the dialog shows the result, and nothing is kept until it is accepted.
+     */
+    fun choosePicture(uri: Uri) {
+        draftJob?.cancel()
+        chosenPicture = null
+        // Also reached without the dialog: when Android had to restart the app while the
+        // file screen was showing, the chosen picture is all that comes back.
+        val before = _signatureDraft.value ?: SignatureDraft(image = signature, kept = signature != null)
+        _signatureDraft.value = before.copy(busy = true, error = 0)
+        draftJob = viewModelScope.launch {
+            signatureLoaded.join()
+            var picture: StampImage? = null
+            var made: StampImage? = null
+            var removePaper = true
+            try {
+                withContext(ioDispatcher) {
+                    val read = pictures.read(uri)
+                    picture = read
+                    // a picture that is see-through already has no paper to take away
+                    removePaper = !SignaturePicture.hasTransparency(read)
+                    made = SignaturePicture.make(read, removePaper)
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                logFailure("signature picture", e)
+            } catch (e: OutOfMemoryError) {
+                logFailure("signature picture", e)
+                picture = null
+            }
+            chosenPicture = picture
+            _signatureDraft.update { draft ->
+                when {
+                    draft == null -> null
+                    // nothing could be read: what was there before stays
+                    picture == null -> SignatureDraft(
+                        image = signature, kept = signature != null, error = R.string.err_picture_unreadable,
+                    )
+                    else -> SignatureDraft(
+                        image = made, isNew = made != null, canRemovePaper = true, removePaper = removePaper,
+                        error = if (made == null) R.string.err_signature_empty else 0, kept = signature != null,
+                    )
+                }
+            }
+            if (_signatureDraft.value == null) chosenPicture = null
+        }
+    }
+
+    /** The switch "Remove the paper" in the dialog: makes the signature again from the chosen picture. */
+    fun setRemovePaper(remove: Boolean) {
+        val picture = chosenPicture ?: return
+        val draft = _signatureDraft.value ?: return
+        if (draft.busy || draft.removePaper == remove) return
+        _signatureDraft.value = draft.copy(busy = true, removePaper = remove, error = 0)
+        draftJob = viewModelScope.launch {
+            val made = try {
+                withContext(ioDispatcher) { SignaturePicture.make(picture, remove) }
+            } catch (e: OutOfMemoryError) {
+                logFailure("signature picture", e)
+                null
+            }
+            _signatureDraft.update {
+                it?.copy(
+                    image = made, isNew = made != null, busy = false,
+                    error = if (made == null) R.string.err_signature_empty else 0,
+                )
+            }
+        }
+    }
+
+    /** "Use": the signature in the dialog is the one that is placed from now on, and placing starts. */
+    fun useSignature() {
+        val draft = _signatureDraft.value ?: return
+        val image = draft.image ?: return
+        if (draft.busy) return
+        if (!draft.isNew) {
+            closeSignatureDraft()
+            startSigning()
+            return
+        }
+        _signatureDraft.value = draft.copy(busy = true)
+        draftJob = viewModelScope.launch {
+            val kept = try {
+                withContext(ioDispatcher + NonCancellable) { signatureStore.save(image) }
+                true
+            } catch (e: Exception) {
+                logFailure("keep signature", e)
+                false
+            }
+            // It can be used now even if it could not be kept for next time.
+            signature = image
+            closeSignatureDraft()
+            if (!kept) message(R.string.msg_signature_not_kept, long = true)
+            startSigning()
+        }
+    }
+
+    /** The dialog was closed without accepting what it showed. */
+    fun cancelSignature() {
+        draftJob?.cancel()
+        closeSignatureDraft()
+    }
+
+    private fun closeSignatureDraft() {
+        chosenPicture = null
+        _signatureDraft.value = null
+    }
+
+    /** "Remove from this device": the kept signature is forgotten. What was placed in documents stays there. */
+    fun removeSignature() {
+        draftJob?.cancel()
+        chosenPicture = null
+        signature = null
+        _state.update { it.copy(signMode = false) }
+        _signatureDraft.update { if (it == null) null else SignatureDraft() }
+        viewModelScope.launch {
+            signatureLoaded.join()
+            withContext(ioDispatcher + NonCancellable) { signatureStore.clear() }
+        }
+        message(R.string.msg_signature_removed)
+    }
+
+    /**
+     * Puts the signature on a page, its middle where the page was tapped ([x], [y] in the
+     * page view's page coordinates) – or as near to it as the page's edges allow.
+     */
+    fun placeSignature(pageIndex: Int, x: Float, y: Float) {
+        val image = signature ?: return
+        val d = doc ?: return
+        val s = _state.value
+        if (!s.signMode) return
+        val step = s.signSize
+        edit { session ->
+            val k = coordinateScale(d, session, pageIndex)
+            val placed = place(d, session, image, pageIndex, PdfPoint(x / k, y / k), step, emptySet()) ?: return@edit null
+            d.lastSignature = placed
+            Refresh.Content(pageIndex)
+        }
+    }
+
+    /**
+     * Places [image] and tells the reader what they need to know about the spot. Engine thread.
+     *
+     * A signature becomes part of the page, and PDF viewers draw form fields, stamps and
+     * notes on top of the page. Where one of those lies, the signature is under it. If this
+     * device draws it, the reader sees that for themselves – and when it hides the signature
+     * altogether, the check of the result refuses the edit. If this device does not draw it,
+     * the signature looks fine here and may be covered elsewhere: that has to be said.
+     *
+     * @param told kinds the reader has been warned about at this spot already
+     * @return null when nothing was placed and the reader has been told why
+     */
+    private fun place(
+        d: OpenDocument, session: PdfSession, image: StampImage, page: Int, centre: PdfPoint, step: Int,
+        told: Set<AnnotationKind>,
+    ): Signed? {
+        val size = session.pageSize(page)
+        val width = SIGNATURE_SIZES[step] * min(size.width, size.height)
+        val height = width * SIGNATURE_HEIGHT
+        val box = session.imageBox(page, centre, width, height, image)
+        val over = session.annotationKindsOver(page, box)
+        val drawn = d.rasterizer.drawnAnnotationKinds
+        try {
+            session.placeImage(page, centre, width, height, image)
+        } catch (e: PdfEditException) {
+            val hiding = over.filter { it in drawn }
+            if (e.reason == PdfEditException.Reason.VERIFICATION_FAILED && hiding.isNotEmpty()) {
+                logFailure("sign (${e.reason})", e)
+                message(R.string.msg_sign_hidden, spotNames(hiding), long = true)
+                return null
+            }
+            throw e
+        }
+        val unseen = over.filter { it !in drawn }
+        if (unseen.any { it !in told }) message(R.string.msg_sign_under, spotNames(unseen), long = true, undoable = true)
+        return Signed(page, centre, step, image, session.undoDepth, told + unseen)
+    }
+
+    /** "a form field and a stamp": what lies at a spot, for a sentence. */
+    private fun spotNames(kinds: Collection<AnnotationKind>): String {
+        val names = AnnotationKind.entries.filter { it in kinds }.map { kind ->
+            getApplication<Application>().getString(
+                when (kind) {
+                    AnnotationKind.FORM_FIELD -> R.string.spot_form_field
+                    AnnotationKind.NOTE -> R.string.spot_note
+                    AnnotationKind.STAMP -> R.string.spot_stamp
+                    AnnotationKind.DRAWING -> R.string.spot_drawing
+                    AnnotationKind.OTHER -> R.string.spot_other
+                },
+            )
+        }
+        return if (names.size == 1) {
+            names[0]
+        } else {
+            getApplication<Application>().getString(R.string.list_and, names.dropLast(1).joinToString(", "), names.last())
+        }
+    }
+
+    /**
+     * Smaller or Larger: changes the size signatures are placed in. The signature placed
+     * last, if nothing has been done since, is placed again in the new size: this is how its
+     * size is adjusted after seeing it on the page.
+     */
+    fun resizeSignature(larger: Boolean) {
+        val s = _state.value
+        val step = (s.signSize + if (larger) 1 else -1).coerceIn(0, SIGNATURE_SIZES.lastIndex)
+        if (step == s.signSize || s.working) return
+        setSignatureSize(step)
+        val d = doc ?: return
+        edit { session ->
+            val last = d.lastSignature
+            if (last == null || last.step == step || session.undoDepth != last.depth || session.lastEditKind != EditKind.IMAGE_PLACED) {
+                return@edit null
+            }
+            session.undo()
+            cutBack(session)
+            // From here on the document has changed, whatever happens next: nothing may leave
+            // this block except by its end, where the screen is told to look again.
+            var now: Signed? = null
+            var failed = false
+            try {
+                now = place(d, session, last.image, last.page, last.centre, step, last.warned)
+            } catch (e: Exception) {
+                logFailure("resize signature", e)
+                failed = true
+            }
+            if (now == null) {
+                // not in the new size, then: back to the size it had
+                now = try {
+                    place(d, session, last.image, last.page, last.centre, last.step, last.warned)
+                } catch (e: Exception) {
+                    logFailure("restore signature", e)
+                    null
+                }
+                setSignatureSize(last.step)
+                when {
+                    now == null -> message(R.string.msg_sign_lost, long = true)
+                    failed -> message(R.string.msg_sign_size_failed, long = true)
+                }
+            }
+            d.lastSignature = now
+            Refresh.Content(last.page, reveal = true)
+        }
+    }
+
+    private fun setSignatureSize(step: Int) {
+        _state.update { it.copy(signSize = step) }
+        settings.edit { putInt(KEY_SIGNATURE_SIZE, step) }
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Undo
+    // ---------------------------------------------------------------------------------------------
+
+    /** Takes back the last edit made since the document was opened. */
+    fun undo() {
+        edit { session ->
+            val undone = session.undo()
+            if (undone == null) {
+                message(R.string.msg_nothing_to_undo)
+                return@edit null
+            }
+            update { it.copy(selection = null, selectMode = SelectMode.OFF, anchorPage = -1, anchorQuads = emptyList()) }
+            val page = undone.pageIndex
+            when (undone.kind) {
+                EditKind.HIGHLIGHT_ADDED -> {
+                    message(R.string.msg_undone_highlight)
+                    Refresh.Highlights(page, reveal = true)
+                }
+                EditKind.HIGHLIGHT_REMOVED -> {
+                    message(R.string.msg_undone_highlight_removed)
+                    Refresh.Highlights(page, reveal = true)
+                }
+                EditKind.PARAGRAPH_EDITED -> {
+                    message(R.string.msg_undone_paragraph)
+                    Refresh.Content(page, reveal = true)
+                }
+                EditKind.IMAGE_PLACED -> {
+                    message(R.string.msg_undone_signature)
+                    Refresh.Content(page, reveal = true)
+                }
+                EditKind.PAGE_DELETED -> {
+                    message(R.string.msg_undone_page_deleted, (page + 1).toString())
+                    Refresh.Structure(at = page, showPage = page)
+                }
+                EditKind.PAGES_ADDED -> {
+                    message(R.string.msg_undone_pages_added)
+                    // the page to show is the one the pages had been put behind
+                    Refresh.Structure(at = page + 1, showPage = page)
+                }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Pages
+    // ---------------------------------------------------------------------------------------------
+
+    /** Removes a page from the document. [pageIndex] is the page as the screen numbers it. */
+    fun deletePage(pageIndex: Int) {
+        edit { session ->
+            requireSamePages(session)
+            session.deletePage(pageIndex)
+            update { it.copy(selection = null, selectMode = SelectMode.OFF, anchorPage = -1, anchorQuads = emptyList()) }
+            message(R.string.msg_page_deleted, (pageIndex + 1).toString(), undoable = true)
+            Refresh.Structure(at = pageIndex, showPage = pageIndex)
+        }
+    }
+
+    /**
+     * Adds all pages of the PDF at [uri] behind page [afterPage] (as the screen numbers pages).
+     *
+     * The other PDF is first copied into the app's working directory, so that the engine and
+     * the verifier read the same bytes however the file's provider behaves.
+     */
+    fun addPdfAfter(afterPage: Int, uri: Uri) = withDocument { d ->
+        val incoming = File(d.workDir, "incoming.pdf")
+        edit(
+            prepare = {
+                val length = try {
+                    withContext(ioDispatcher) { DocumentSource(getApplication(), uri).copyTo(incoming) }
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    throw PdfEditException(PdfEditException.Reason.SOURCE_UNREADABLE, "The PDF to add could not be fetched", e)
+                }
+                if (length <= 0L) throw PdfEditException(PdfEditException.Reason.SOURCE_UNREADABLE, "The PDF to add is empty")
+            },
+            cleanup = { withContext(ioDispatcher) { incoming.delete() } },
+        ) { session ->
+            requireSamePages(session)
+            val added = session.insertPages(afterPage, incoming)
+            update { it.copy(selection = null, selectMode = SelectMode.OFF, anchorPage = -1, anchorQuads = emptyList()) }
+            send(UiEvent.Counted(R.plurals.msg_pages_added, added, (afterPage + 1).toString(), undoable = true))
+            Refresh.Structure(at = afterPage + 1, showPage = afterPage + 1, newContent = true)
+        }
+    }
+
+    /**
+     * Operations on whole pages go by page number, so the engine and the renderer must agree
+     * on what the pages are. In a file with a damaged page list they may not.
+     */
+    private fun requireSamePages(session: PdfSession) {
+        if (session.pageCount != doc?.sizes?.size) {
+            throw PdfEditException(PdfEditException.Reason.NOT_EDITABLE, "The page list of this document is damaged")
+        }
+    }
+
+    /**
+     * Runs [block] with the open document. If a document is still being opened, waits for that
+     * first: this is how a file chosen in a system screen is dealt with when Android had to
+     * restart the app while that screen was showing, and the document is only just coming back.
+     */
+    private fun withDocument(block: (OpenDocument) -> Unit) {
+        doc?.let {
+            block(it)
+            return
+        }
+        val opening = openJob ?: return
+        viewModelScope.launch {
+            opening.join()
+            // unless yet another document was asked for in the meantime
+            if (openJob === opening) doc?.let(block)
         }
     }
 
@@ -650,17 +1240,47 @@ class DocumentViewModel(
         fun update(change: (UiState) -> UiState) {
             if (doc === d) _state.update(change)
         }
+
+        /**
+         * To be called when an edit made the document's file shorter and goes on to add to it:
+         * what the user's file has in common with it ends where it was cut (see
+         * [OpenDocument.shared]).
+         */
+        fun cutBack(session: PdfSession) {
+            d.shared = minOf(d.shared, session.currentFile.length())
+        }
+    }
+
+    /** What the screen has to do after an edit. */
+    private sealed interface Refresh {
+        /** Highlights on a page changed; the picture of the page is still right. */
+        class Highlights(val page: Int, val reveal: Boolean = false) : Refresh
+
+        /** What is drawn on a page changed. */
+        class Content(val page: Int, val reveal: Boolean = false) : Refresh
+
+        /**
+         * Pages were added or removed.
+         *
+         * @property at number of the first page that was added or removed
+         * @property showPage the page to bring into view
+         * @property newContent the pages came from elsewhere and may hold things that are not displayed
+         */
+        class Structure(val at: Int, val showPage: Int, val newContent: Boolean = false) : Refresh
     }
 
     /**
      * Runs an edit, then refreshes what the screen shows and mirrors the document back to where
-     * it came from. [block] returns Unit or a Boolean saying whether anything was written.
+     * it came from. [block] returns what has to be refreshed, or null when nothing was written.
+     *
+     * @param prepare what has to be fetched before the engine can start; may take a while
+     * @param cleanup runs when the edit is over, however it ended, if [prepare] was started
      */
     private fun edit(
-        pageIndex: Int,
-        contentChanged: Boolean,
         reportTo: ((Int, String?) -> Unit)? = null,
-        block: Scope.(PdfSession) -> Any,
+        prepare: (suspend () -> Unit)? = null,
+        cleanup: (suspend () -> Unit)? = null,
+        block: Scope.(PdfSession) -> Refresh?,
     ) {
         val d = doc
         if (d == null || _state.value.working) {
@@ -672,29 +1292,53 @@ class DocumentViewModel(
         viewModelScope.launch {
             var error = 0
             var argument: String? = null
-            var wrote = false
+            var reopenNeeded = false
+            var prepared = false
             try {
                 val session = d.session.await()
                 if (session == null) {
                     error = R.string.msg_text_unavailable
                 } else if (doc === d) {
-                    wrote = withContext(engineThread) {
-                        val result = Scope(d).block(session)
-                        val changed = result != false
-                        if (changed) {
-                            coordinateScale(d, session, pageIndex)
-                            d.markups[pageIndex] = session.markups(pageIndex)
-                        }
-                        changed
+                    if (prepare != null) {
+                        prepared = true
+                        prepare()
                     }
-                    if (wrote) {
-                        if (contentChanged) reopenRasterizer(d, session)
-                        if (doc === d) {
+                    val (refresh, canUndo) = withContext(engineThread) {
+                        val refresh = Scope(d).block(session)
+                        if (refresh != null) {
+                            d.shared = minOf(d.shared, session.currentFile.length())
+                            val page = when (refresh) {
+                                is Refresh.Highlights -> refresh.page
+                                is Refresh.Content -> refresh.page
+                                is Refresh.Structure -> -1
+                            }
+                            if (page >= 0) {
+                                coordinateScale(d, session, page)
+                                d.markups[page] = session.markups(page)
+                            }
+                        }
+                        Pair(refresh, session.canUndo)
+                    }
+                    if (doc === d) _state.update { it.copy(canUndo = canUndo) }
+                    when (refresh) {
+                        null -> {}
+                        is Refresh.Highlights -> if (doc === d) {
                             _state.update { it.copy(markupVersion = it.markupVersion + 1) }
-                            if (contentChanged) send(UiEvent.PageChanged(pageIndex))
+                            if (refresh.reveal) send(UiEvent.RevealPage(refresh.page))
                         }
-                        mirrorToSource(d, session)
+                        is Refresh.Content -> {
+                            reopenRasterizer(d, session)
+                            if (doc === d) {
+                                _state.update { it.copy(markupVersion = it.markupVersion + 1) }
+                                send(UiEvent.PageChanged(refresh.page, refresh.reveal))
+                            }
+                        }
+                        is Refresh.Structure -> {
+                            reopenNeeded = !restructure(d, session, refresh)
+                            if (!reopenNeeded && refresh.newContent && doc === d) warnAboutContentThatIsNotShown(d, session)
+                        }
                     }
+                    if (refresh != null) mirrorToSource(d, session)
                 }
             } catch (e: PdfEditException) {
                 if (e.reason != PdfEditException.Reason.UNSUPPORTED_CHARACTERS) logFailure("edit (${e.reason})", e)
@@ -706,6 +1350,10 @@ class DocumentViewModel(
                     PdfEditException.Reason.NOT_ALLOWED -> error = R.string.msg_protected
                     PdfEditException.Reason.NOT_EDITABLE -> error = R.string.msg_edit_failed
                     PdfEditException.Reason.STALE -> error = R.string.msg_stale
+                    PdfEditException.Reason.LAST_PAGE -> error = R.string.msg_last_page
+                    PdfEditException.Reason.SOURCE_UNREADABLE -> error = R.string.msg_add_pdf_unreadable
+                    PdfEditException.Reason.SOURCE_PROTECTED -> error = R.string.msg_add_pdf_protected
+                    PdfEditException.Reason.PAGE_CONTENT_UNREADABLE -> error = R.string.msg_sign_page_unreadable
                     else -> error = R.string.msg_edit_failed
                 }
                 // A failed edit rolled the engine back; what the screen shows is still correct,
@@ -719,7 +1367,20 @@ class DocumentViewModel(
                 logFailure("edit", e)
                 error = R.string.msg_edit_failed
             } finally {
+                if (prepared && cleanup != null) {
+                    withContext(NonCancellable) {
+                        try {
+                            cleanup()
+                        } catch (_: Exception) {
+                        }
+                    }
+                }
                 _state.update { it.copy(working = false) }
+            }
+            if (reopenNeeded && doc === d) {
+                // The change is saved, but the screen could not be brought up to date with it.
+                closeDocument()
+                error = R.string.msg_reopen_needed
             }
             if (reportTo != null) reportTo(error, argument) else if (error != 0) message(error, argument, long = true)
         }
@@ -741,30 +1402,122 @@ class DocumentViewModel(
         }
     }
 
+    /**
+     * After pages were added or removed: the renderer reads the new file, the list of page
+     * sizes is rearranged to match, and everything remembered per page number is forgotten.
+     *
+     * @return false if the new file could not be opened for display
+     */
+    private suspend fun restructure(d: OpenDocument, session: PdfSession, change: Refresh.Structure): Boolean {
+        val file = withContext(engineThread) { session.currentFile }
+        val done = withContext(renderThread) {
+            if (d.closed) return@withContext true
+            val fresh = try {
+                rasterizers.open(file)
+            } catch (_: Exception) {
+                null
+            } ?: return@withContext false
+            val old = d.sizes
+            val count = fresh.pageCount
+            val sizes = splice(old, count, change.at)
+            // Pages that are new are measured right away (up to a point), so that they appear
+            // in their real shape; the rest follows in the background.
+            val added = count - old.size
+            for (i in change.at until minOf(count, change.at + added, change.at + MEASURE_AT_ONCE)) {
+                try {
+                    sizes[i] = ShownSize(fresh.pageSize(i), measured = true)
+                } catch (_: Exception) {
+                }
+            }
+            val previous = d.rasterizer
+            d.rasterizer = fresh
+            d.sizes = sizes
+            d.structure++
+            previous.close()
+            true
+        }
+        if (!done) return false
+        if (doc !== d) return true
+        d.markups.clear()
+        d.markupsRequested.clear()
+        d.engineWidths.clear()
+        val count = d.sizes.size
+        _state.update {
+            it.copy(
+                pageCount = count,
+                structureVersion = it.structureVersion + 1,
+                showPage = change.showPage.coerceIn(0, maxOf(0, count - 1)),
+                markupVersion = it.markupVersion + 1,
+                selection = null,
+                selectMode = SelectMode.OFF,
+                anchorPage = -1,
+                anchorQuads = emptyList(),
+            )
+        }
+        viewModelScope.launch { measurePages(d, first = 0) }
+        return true
+    }
+
+    /**
+     * The list of page sizes after pages were added or removed at [at]: entries are taken out
+     * there, or put in as copies of their neighbour until the new pages have been measured.
+     */
+    private fun splice(old: Array<ShownSize>, count: Int, at: Int): Array<ShownSize> {
+        val position = at.coerceIn(0, old.size)
+        val list = ArrayList<ShownSize>(count)
+        // a page that is new is taken to be as large as its neighbour, and is not measured
+        fun like(other: ShownSize?) = ShownSize(other?.size?.clone() ?: floatArrayOf(612f, 792f), measured = false)
+        if (count <= old.size) {
+            val removed = old.size - count
+            for (i in old.indices) if (i < position || i >= position + removed) list.add(old[i])
+        } else {
+            val guess = old.getOrNull(position) ?: old.lastOrNull()
+            for (i in 0 until position) list.add(old[i])
+            repeat(count - old.size) { list.add(like(guess)) }
+            for (i in position until old.size) list.add(old[i])
+        }
+        // a list that does not fit (it cannot, but the screen must never be handed one) is rebuilt
+        while (list.size > count) list.removeAt(list.size - 1)
+        while (list.size < count) list.add(like(list.lastOrNull()))
+        return list.toTypedArray()
+    }
+
     // ---------------------------------------------------------------------------------------------
     // "These edits are saved instantly over the same file"
     // ---------------------------------------------------------------------------------------------
 
     private suspend fun mirrorToSource(d: OpenDocument, session: PdfSession) {
         if (!d.writable) {
-            if (doc === d) _state.update { it.copy(editsNotInOriginal = true) }
+            // Nothing can be written to the user's file. It is still the same as the app's
+            // copy if it was never written to and every edit has been undone again.
+            val same = d.remoteUntouched && !withContext(engineThread) { session.canUndo }
+            if (doc === d) _state.update { it.copy(editsNotInOriginal = !same) }
             return
         }
         val ok = withContext(ioDispatcher + NonCancellable) {
             d.syncLock.withLock {
+                var prefix = 0L
                 try {
                     // A private snapshot, so a later edit cannot swap the file while it is read.
-                    val (snapshot, prefix) = withContext(engineThread) {
+                    val snapshot = withContext(engineThread) {
                         val copy = File(d.workDir, "outgoing.pdf")
                         session.copyTo(copy)
-                        Pair(copy, session.unchangedPrefixLength)
+                        prefix = d.shared
+                        d.shared = copy.length()
+                        copy
                     }
+                    d.remoteUntouched = false
+                    // Only what follows the shared bytes is written: an edit appends to the
+                    // user's file, an undo cuts its end off again.
                     d.source.push(snapshot, prefix, d.remoteLength)
                     d.remoteLength = snapshot.length()
                     snapshot.delete()
                     true
                 } catch (e: Exception) {
                     logFailure("write back", e)
+                    // What the user's file holds behind the bytes that were left alone is unknown now.
+                    withContext(engineThread) { d.shared = minOf(d.shared, prefix) }
+                    d.remoteLength = -1L
                     false
                 }
             }
@@ -783,41 +1536,52 @@ class DocumentViewModel(
     // Feature 1: save copy   ·   Feature 2: share
     // ---------------------------------------------------------------------------------------------
 
-    /** Name to suggest for a copy. */
-    fun suggestedCopyName(): String {
-        val name = displayName.ifBlank { "document.pdf" }
-        val stem = name.removeSuffix(".pdf").removeSuffix(".PDF")
-        return "$stem (copy).pdf"
-    }
+    /**
+     * Name to suggest for a copy.
+     *
+     * @param pages the pages the copy will hold (counted from 0), or null for all of them
+     */
+    fun suggestedCopyName(pages: IntRange? = null): String = PageRange.copyName(displayName, pages)
 
     /**
-     * Writes the document, with all edits, to [target].
+     * Writes the document to [target].
+     *
+     * A copy to hand on holds what the document shows now and nothing that was taken out of
+     * it (see [PdfSession.exportTo]). With [adopt], [target] becomes the document's own file
+     * instead and gets its bytes exactly as they are, so that later edits can be appended to
+     * it and undone.
      *
      * @param adopt continue working on [target] from now on (used when the original location
      *   is read-only: edits are then saved over the newly created file)
+     * @param pages the pages to write (counted from 0), or null for all of them; not with [adopt]
      */
-    fun saveCopyTo(target: Uri, adopt: Boolean) {
-        val d = doc ?: return
+    fun saveCopyTo(target: Uri, adopt: Boolean, pages: IntRange? = null) = withDocument { d ->
         _state.update { it.copy(working = true) }
         viewModelScope.launch {
             val destination = DocumentSource(getApplication(), target)
+            var failure = 0
             val length = try {
-                val snapshot = snapshot(d, "copy.pdf")
+                val copy = if (adopt) snapshot(d, "copy.pdf") else export(d, "copy.pdf", pages)
                 withContext(ioDispatcher) {
                     try {
-                        destination.push(snapshot, 0L, -1L)
-                        snapshot.length()
+                        destination.push(copy, 0L, -1L)
+                        copy.length()
                     } finally {
-                        snapshot.delete()
+                        copy.delete()
                     }
                 }
-            } catch (_: Exception) {
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                logFailure("save copy", e)
+                failure = copyFailure(e, R.string.msg_save_copy_failed)
                 -1L
+            } finally {
+                _state.update { it.copy(working = false) }
             }
-            _state.update { it.copy(working = false) }
             if (doc !== d) return@launch
             if (length < 0) {
-                message(R.string.msg_save_copy_failed, long = true)
+                message(failure, long = true)
                 return@launch
             }
             if (adopt) {
@@ -826,6 +1590,10 @@ class DocumentViewModel(
                     d.source = destination
                     d.remoteLength = length
                     d.writable = true
+                    d.remoteUntouched = false
+                    // The new file holds the document as it was when the copy was taken; all
+                    // that is certain to be shared with later states is the document as opened.
+                    withContext(engineThread) { d.shared = d.baseFile.length() }
                 }
                 recents.add(target, destination.displayName)
                 _state.update { it.copy(title = destination.displayName, editsNotInOriginal = false) }
@@ -834,32 +1602,45 @@ class DocumentViewModel(
         }
     }
 
-    fun share() {
+    /**
+     * Prepares the document for sharing and hands the file to the screen.
+     *
+     * @param pages the pages to share (counted from 0), or null for all of them
+     */
+    fun share(pages: IntRange? = null) {
         val d = doc ?: return
         _state.update { it.copy(working = true) }
         viewModelScope.launch {
+            var failure = 0
             val file = try {
-                val snapshot = snapshot(d, "share.pdf")
+                val copy = export(d, "share.pdf", pages)
                 withContext(ioDispatcher) {
                     val dir = File(getApplication<Application>().cacheDir, "shared")
                     dir.deleteRecursively()
                     dir.mkdirs()
-                    val out = File(dir, safeFileName(d.source.displayName))
-                    if (!snapshot.renameTo(out)) {
-                        snapshot.copyTo(out, overwrite = true)
-                        snapshot.delete()
+                    // the name tells whoever receives it that these are some pages of the document
+                    val name = if (pages == null) d.source.displayName else PageRange.copyName(d.source.displayName, pages)
+                    val out = File(dir, safeFileName(name))
+                    if (!copy.renameTo(out)) {
+                        copy.copyTo(out, overwrite = true)
+                        copy.delete()
                     }
                     out
                 }
-            } catch (_: Exception) {
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                logFailure("share", e)
+                failure = copyFailure(e, R.string.msg_share_failed)
                 null
+            } finally {
+                _state.update { it.copy(working = false) }
             }
-            _state.update { it.copy(working = false) }
-            if (file == null) message(R.string.msg_share_failed) else send(UiEvent.Share(file))
+            if (file == null) message(failure, long = true) else send(UiEvent.Share(file))
         }
     }
 
-    /** A stable copy of the document as it is now, including every edit. */
+    /** The document's own file as it is now: every edit, and everything the edits replaced. */
     private suspend fun snapshot(d: OpenDocument, name: String): File {
         val target = File(d.workDir, name)
         val session = d.loaded
@@ -870,6 +1651,42 @@ class DocumentViewModel(
             withContext(ioDispatcher) { d.baseFile.copyTo(target, overwrite = true) }
         }
         return target
+    }
+
+    /**
+     * The document, or some of its pages, as a file to hand on: what it shows now, without
+     * what was taken out of it. See [PdfSession.exportTo].
+     */
+    private suspend fun export(d: OpenDocument, name: String, pages: IntRange?): File {
+        val target = File(d.workDir, name)
+        // Taking pages out needs the engine. The whole document only needs it once it has
+        // loaded: before that, nothing can have been edited, and the file is what was opened.
+        val session = if (pages != null) d.session.await() else d.loaded
+        when {
+            session != null -> withContext(engineThread) {
+                if (pages != null) {
+                    if (session.pageCount != d.sizes.size) {
+                        throw PdfEditException(PdfEditException.Reason.NOT_EDITABLE, "The page list of this document is damaged")
+                    }
+                    if (pages.first < 0 || pages.last < pages.first || pages.last >= session.pageCount) {
+                        throw PdfEditException(PdfEditException.Reason.STALE, "The document no longer has these pages")
+                    }
+                }
+                session.exportTo(target, pages)
+            }
+            pages == null -> withContext(ioDispatcher) { d.baseFile.copyTo(target, overwrite = true) }
+            else -> throw PdfEditException(PdfEditException.Reason.NOT_EDITABLE, "The text of this document could not be read")
+        }
+        return target
+    }
+
+    /** What to tell the reader when a copy could not be made. */
+    @StringRes
+    private fun copyFailure(e: Exception, @StringRes otherwise: Int): Int = when ((e as? PdfEditException)?.reason) {
+        PdfEditException.Reason.NOT_ALLOWED -> R.string.msg_range_protected
+        PdfEditException.Reason.NOT_EDITABLE -> R.string.msg_range_unavailable
+        PdfEditException.Reason.STALE -> R.string.msg_stale
+        else -> otherwise
     }
 
     /**
@@ -887,6 +1704,45 @@ class DocumentViewModel(
             cause = cause.cause
         }
         android.util.Log.w(TAG, "$what failed: $chain")
+    }
+
+    companion object {
+        /**
+         * For tests only: while this is set, no page is measured. Pages are drawn as soon as
+         * a document is open and measured in the background, and which of the two comes first
+         * for a page is a matter of which thread is quicker. A test sets this to have it the
+         * one way that went wrong (see PdfPagesView.onPageSizesChanged, and [ratio]).
+         */
+        internal var holdMeasuring: Boolean
+            get() = measuringHeld != null
+            set(hold) {
+                if (hold) {
+                    if (measuringHeld == null) measuringHeld = CompletableDeferred()
+                } else {
+                    measuringHeld?.complete(Unit)
+                    measuringHeld = null
+                }
+            }
+
+        @Volatile
+        private var measuringHeld: CompletableDeferred<Unit>? = null
+
+        /** How many newly added pages are measured before the screen is updated. */
+        private const val MEASURE_AT_ONCE = 40
+
+        /**
+         * The widths a signature can be placed in, as shares of the page's shorter side: on a
+         * sheet of A4 or Letter from about 2 cm to about 10 cm, each step a quarter more.
+         */
+        val SIGNATURE_SIZES: FloatArray = floatArrayOf(0.10f, 0.125f, 0.155f, 0.195f, 0.24f, 0.30f, 0.375f, 0.47f)
+
+        /** About 5 cm wide on A4 or Letter: the size of a signature written with a pen. */
+        const val DEFAULT_SIGNATURE_SIZE = 4
+
+        /** How high a signature may be for its width; a picture that is higher is placed narrower. */
+        private const val SIGNATURE_HEIGHT = 0.45f
+
+        private const val KEY_SIGNATURE_SIZE = "signature_size"
     }
 
     private fun safeFileName(name: String): String {

@@ -114,21 +114,24 @@ class HighlightTest : PdfTestBase() {
         val s = open(original)
         val sel = selectWords(s, 0, "Sales", "trend")
         s.addHighlight(sel)
-        val withHighlight = s.currentFile.length()
+        val withHighlight = s.currentFile.readBytes()
         assertTrue(s.removeHighlights(sel))
         assertTrue(highlights(s, 0).isEmpty())
 
-        // Because all changes of a session go into ONE update, removing the highlight again
-        // makes the update smaller rather than piling up revisions.
-        assertTrue(s.currentFile.length() < withHighlight)
+        // Every edit is one more update at the end of the file: what was there is not rewritten.
+        assertTrue(s.currentFile.length() > withHighlight.size)
+        assertTrue(s.currentFile.readBytes().copyOf(withHighlight.size).contentEquals(withHighlight))
         assertTrue(sameBytesPrefix(original, s.currentFile))
 
-        // The update only rewrites existing objects here. The trailer /Size must still cover
-        // every object of the document (readers ignore objects numbered beyond it).
-        val tail = s.currentFile.readBytes().let { String(it, it.size - 600, 600, Charsets.ISO_8859_1) }
-        val size = Regex("/Size\\s+(\\d+)").findAll(tail).last().groupValues[1].toInt()
-        val originalSize = Regex("/Size\\s+(\\d+)").findAll(original.readText(Charsets.ISO_8859_1)).last().groupValues[1].toInt()
-        assertTrue("trailer /Size $size must not be below $originalSize", size >= originalSize)
+        // This second update only rewrites an existing object. The trailer /Size must still
+        // cover every object of the document, including those the first update added (readers
+        // ignore objects numbered beyond it).
+        fun lastSize(bytes: ByteArray): Int =
+            Regex("/Size\\s+(\\d+)").findAll(String(bytes, Charsets.ISO_8859_1)).last().groupValues[1].toInt()
+        val sizeWithHighlight = lastSize(withHighlight)
+        val size = lastSize(s.currentFile.readBytes())
+        assertTrue(sizeWithHighlight > lastSize(original.readBytes()))
+        assertTrue("trailer /Size $size must not be below $sizeWithHighlight", size >= sizeWithHighlight)
 
         val again = reopen(s.currentFile)
         assertTrue(highlights(again, 0).isEmpty())
@@ -242,9 +245,9 @@ class HighlightTest : PdfTestBase() {
     fun aFailedVerificationRollsTheEditBack() {
         val original = fixture("basic.pdf")
         var reject = false
-        val verifier = SaveVerifier { candidate, previous, pages, changes ->
+        val verifier = SaveVerifier { candidate, previous, check ->
             if (reject) throw IllegalStateException("simulated: another PDF reader cannot open this")
-            reloadVerifier.verify(candidate, previous, pages, changes)
+            reloadVerifier.verify(candidate, previous, check)
         }
         val s = open(original, verifier)
         s.addHighlight(selectWords(s, 0, "Sales", "grew"))

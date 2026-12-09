@@ -1,6 +1,5 @@
 package io.github.legacylive88.simplepdfs.view
 
-import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Bitmap
@@ -18,7 +17,6 @@ import android.view.GestureDetector
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.View
-import android.view.animation.DecelerateInterpolator
 import android.widget.OverScroller
 import androidx.core.graphics.createBitmap
 import androidx.core.graphics.withTranslation
@@ -81,7 +79,8 @@ class PdfPagesView @JvmOverloads constructor(
     interface Listener {
         fun onTap(pageIndex: Int, x: Float, y: Float) {}
         fun onDoubleTap(pageIndex: Int, x: Float, y: Float) {}
-        fun onViewportChanged(firstVisiblePage: Int, zoom: Float) {}
+        /** @param currentPage see [PdfPagesView.currentPage] */
+        fun onViewportChanged(currentPage: Int, zoom: Float) {}
     }
 
     var listener: Listener? = null
@@ -91,6 +90,12 @@ class PdfPagesView @JvmOverloads constructor(
      * while the user is picking the two ends of a selection.
      */
     var immediateTaps: Boolean = false
+
+    /**
+     * With [immediateTaps]: the second of two quick taps is not reported at all. Used while
+     * a tap puts something on the page, where a slip of the finger must not put it there twice.
+     */
+    var secondTapIgnored: Boolean = false
 
     // --- document ---------------------------------------------------------------------------------
 
@@ -127,6 +132,9 @@ class PdfPagesView @JvmOverloads constructor(
     private val pendingBase = HashMap<Int, Request>()
     private val pendingDetail = HashMap<Int, Request>()
     private var pageVersion = IntArray(0)
+
+    /** Goes up whenever pages come to lie elsewhere: a patch asked for before then is misplaced. */
+    private var layoutGeneration = 0
     private var baseBytes = 0L
     private val maxBaseBytes: Long = min(Runtime.getRuntime().maxMemory() / 5, 96L * 1024 * 1024)
 
@@ -175,7 +183,6 @@ class PdfPagesView @JvmOverloads constructor(
     private val scroller = OverScroller(context)
     private val handler = Handler(Looper.getMainLooper())
     private val detailRunnable = Runnable { requestDetail() }
-    private var zoomAnimator: ValueAnimator? = null
     private var lastReportedPage = -1
     private var lastReportedZoom = 0f
     private var tapAlreadyReported = false
@@ -183,7 +190,6 @@ class PdfPagesView @JvmOverloads constructor(
     private val gestures = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
         override fun onDown(e: MotionEvent): Boolean {
             scroller.forceFinished(true)
-            zoomAnimator?.cancel()
             tapAlreadyReported = false
             return true
         }
@@ -225,7 +231,7 @@ class PdfPagesView @JvmOverloads constructor(
 
         override fun onDoubleTapEvent(e: MotionEvent): Boolean {
             // Reported at the position of the second tap, when the finger lifts.
-            if (e.actionMasked == MotionEvent.ACTION_UP) dispatchTap(e, !immediateTaps)
+            if (e.actionMasked == MotionEvent.ACTION_UP && !(immediateTaps && secondTapIgnored)) dispatchTap(e, !immediateTaps)
             return true
         }
     })
@@ -233,7 +239,6 @@ class PdfPagesView @JvmOverloads constructor(
     private val scaleGestures = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
         override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
             scroller.forceFinished(true)
-            zoomAnimator?.cancel()
             return true
         }
 
@@ -276,13 +281,59 @@ class PdfPagesView @JvmOverloads constructor(
         reportViewport()
     }
 
-    /** Call when page sizes reported by the source have changed (they are measured lazily). */
+    /**
+     * Call when page sizes reported by the source have changed (they are measured lazily;
+     * until then a page is taken to be as large as the first).
+     *
+     * A picture that was made – or is being made – for the size a page was taken to have is
+     * not a picture of that page: stretched into the page's real shape it shows the page
+     * squeezed and cut off, while highlights and the selection, which follow the real size,
+     * lie beside the words. Such pictures are thrown away and asked for again. Pages that
+     * only moved keep theirs; sharp patches, which are remembered by where they lie, do not.
+     */
     fun onPageSizesChanged() {
         if (source == null) return
         val place = currentPlace()
+        val tops = pageTop.copyOf()
+        val heights = pageHeight.copyOf()
+        val scales = pageScale.copyOf()
         layoutPages()
+        var moved = false
+        for (i in 0 until pageCount) {
+            if (i >= heights.size || heights[i] != pageHeight[i] || scales[i] != pageScale[i]) {
+                forgetPictures(i)
+                moved = true
+            } else if (tops[i] != pageTop[i]) {
+                moved = true
+            }
+        }
+        if (moved) {
+            layoutGeneration++
+            forgetPatches()
+        }
         restorePlace(place)
         invalidate()
+        if (moved) scheduleDetail(0)
+    }
+
+    /** The page's picture, and the one on its way, are no longer of the page as it is laid out. */
+    private fun forgetPictures(page: Int) {
+        pageVersion[page]++
+        pendingBase.remove(page)?.handle?.cancel()
+        base.remove(page)?.let {
+            baseBytes -= it.bitmap.byteCount
+            it.bitmap.recycle()
+        }
+    }
+
+    /** The sharp patches, and the ones on their way, lie where their pages were. */
+    private fun forgetPatches() {
+        // Cancelling makes the source report back, which edits the map: iterate over a copy.
+        val running = ArrayList(pendingDetail.values)
+        pendingDetail.clear()
+        for (r in running) r.handle?.cancel()
+        for (t in detail.values) t.bitmap.recycle()
+        detail.clear()
     }
 
     /** Call when the pixels of a page have changed (the paragraph on it was edited). */
@@ -335,12 +386,43 @@ class PdfPagesView @JvmOverloads constructor(
         invalidate()
     }
 
-    fun zoomIn() = animateZoom(zoom * ZOOM_STEP)
+    /**
+     * Call when pages were added to or removed from the document. Every picture is thrown
+     * away, because page numbers have shifted; the zoom is kept and [showPage] is brought to
+     * the top of the visible area.
+     */
+    fun onDocumentChanged(showPage: Int) {
+        val src = source ?: return
+        cancelAll()
+        recycleAll()
+        // A render that is already under way must not be taken for a page of the new
+        // arrangement: no page keeps a version number that was in use before.
+        val fresh = (pageVersion.maxOrNull() ?: 0) + 1
+        pageCount = src.pageCount
+        pageVersion = IntArray(pageCount) { fresh }
+        selectionPage = -1
+        anchorPage = -1
+        scroller.forceFinished(true)
+        layoutPages()
+        if (pageCount > 0 && pageTop.isNotEmpty()) {
+            scrollYf = (pageTop[showPage.coerceIn(0, pageCount - 1)] - gap) * zoom - insetTop
+        }
+        clampScroll()
+        lastReportedPage = -1
+        shownPlaceValid = false
+        placeBeforeResize = null
+        invalidate()
+        scheduleDetail(0)
+        reportViewport()
+    }
 
-    fun zoomOut() = animateZoom(zoom / ZOOM_STEP)
-
-    val canZoomIn: Boolean get() = zoom < MAX_ZOOM - 0.001f
-    val canZoomOut: Boolean get() = zoom > MIN_ZOOM + 0.001f
+    /** True when at least part of the page is in the visible area. */
+    fun isPageVisible(pageIndex: Int): Boolean {
+        if (pageIndex !in 0 until pageCount || pageTop.isEmpty()) return false
+        val top = (scrollYf + insetTop) / zoom
+        val bottom = (scrollYf + height - insetBottom) / zoom
+        return pageTop[pageIndex] < bottom && pageTop[pageIndex] + pageHeight[pageIndex] > top
+    }
 
     /** Index of the page at the top of the visible area, or -1 without a document. */
     fun firstVisiblePage(): Int {
@@ -349,6 +431,29 @@ class PdfPagesView @JvmOverloads constructor(
         val y = (scrollYf + insetTop + 1f) / zoom
         for (i in 0 until pageCount) if (pageTop[i] + pageHeight[i] > y) return i
         return pageCount - 1
+    }
+
+    /**
+     * The page the reader is looking at: the one that takes up most of the visible area, the
+     * earlier one if two take up the same. This is the page the title bar names and the page
+     * "delete this page" and similar commands apply to. -1 without a document.
+     */
+    fun currentPage(): Int {
+        val first = firstVisiblePage()
+        if (first < 0 || pageTop.isEmpty()) return first
+        val top = (scrollYf + insetTop) / zoom
+        val bottom = (scrollYf + height - insetBottom) / zoom
+        var best = first
+        var bestVisible = 0f
+        for (i in first until pageCount) {
+            if (pageTop[i] >= bottom) break
+            val visible = min(pageTop[i] + pageHeight[i], bottom) - max(pageTop[i], top)
+            if (visible > bestVisible + 0.5f) {
+                best = i
+                bestVisible = visible
+            }
+        }
+        return best
     }
 
     /** Scrolls so that the given page is at the top of the visible area. */
@@ -478,21 +583,6 @@ class PdfPagesView @JvmOverloads constructor(
         reportViewport()
     }
 
-    private fun animateZoom(target: Float) {
-        val to = target.coerceIn(MIN_ZOOM, MAX_ZOOM)
-        zoomAnimator?.cancel()
-        if (to == zoom || width == 0) return
-        scroller.forceFinished(true)
-        val fx = width / 2f
-        val fy = (insetTop + (height - insetBottom)) / 2f
-        zoomAnimator = ValueAnimator.ofFloat(zoom, to).apply {
-            duration = 180
-            interpolator = DecelerateInterpolator()
-            addUpdateListener { zoomTo(it.animatedValue as Float, fx, fy) }
-            start()
-        }
-    }
-
     override fun computeScroll() {
         if (scroller.computeScrollOffset()) {
             scrollXf = scroller.currX.toFloat()
@@ -505,7 +595,7 @@ class PdfPagesView @JvmOverloads constructor(
     }
 
     private fun reportViewport() {
-        val page = firstVisiblePage()
+        val page = currentPage()
         if (page != lastReportedPage || zoom != lastReportedZoom) {
             lastReportedPage = page
             lastReportedZoom = zoom
@@ -798,7 +888,7 @@ class PdfPagesView @JvmOverloads constructor(
             if (detail.isNotEmpty()) invalidate()
             return
         }
-        if (!scroller.isFinished || scaleGestures.isInProgress || zoomAnimator?.isRunning == true) {
+        if (!scroller.isFinished || scaleGestures.isInProgress) {
             scheduleDetail(DETAIL_DELAY_MS)
             return
         }
@@ -836,6 +926,7 @@ class PdfPagesView @JvmOverloads constructor(
             val rect = RectF(left, top, left + bw / zoom, top + bh / zoom)
             val z = zoom
             val version = pageVersion[i]
+            val generation = layoutGeneration
             val requestedFor = src
             // pixels per point at this zoom, and where the patch starts within the page, in pixels
             val scale = pageScale[i] * z
@@ -845,7 +936,9 @@ class PdfPagesView @JvmOverloads constructor(
             request.handle = src.render(i, bitmap, scale, offsetX, offsetY) { ok ->
                 request.finished = true
                 if (pendingDetail[i] === request) pendingDetail.remove(i)
-                if (!ok || source !== requestedFor || i >= pageCount || version != pageVersion[i] || z != zoom) {
+                if (!ok || source !== requestedFor || i >= pageCount || version != pageVersion[i] || z != zoom ||
+                    generation != layoutGeneration
+                ) {
                     bitmap.recycle()
                 } else {
                     detail.remove(i)?.bitmap?.recycle()
@@ -877,7 +970,6 @@ class PdfPagesView @JvmOverloads constructor(
     override fun onDetachedFromWindow() {
         super.onDetachedFromWindow()
         cancelAll()
-        zoomAnimator?.cancel()
         scroller.forceFinished(true)
     }
 
@@ -892,7 +984,6 @@ class PdfPagesView @JvmOverloads constructor(
     companion object {
         const val MIN_ZOOM = 0.5f
         const val MAX_ZOOM = 8f
-        const val ZOOM_STEP = 1.4f
 
         /** Above this zoom the base bitmap is visibly soft and a detail patch is rendered. */
         private const val DETAIL_FROM_ZOOM = 1.05f

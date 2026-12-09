@@ -4,6 +4,9 @@ For each feature: what it does, the decisions and assumptions behind it, what ou
 tested, and what is tested today. Test names are given so they can be found with a search.
 How to run the tests is in [TESTING.md](TESTING.md).
 
+Features 1 to 6 are the original specification (see the README). Those from 7 on were asked for
+afterwards and came with version 1.1.
+
 Test locations:
 
 | Short name | Path | Runs on |
@@ -17,7 +20,7 @@ Test locations:
 
 ## Opening and viewing
 
-Not one of the six numbered features, but everything else stands on it.
+Not one of the numbered features, but everything else stands on it.
 
 **What it does.** A PDF is opened from the start screen (system file picker), from the list of
 recent documents, through "Open with" in another app, or by sharing a PDF to the app. Pages are
@@ -30,8 +33,23 @@ shown as one continuous vertical strip; the title bar shows the file name and "P
   hands over, and it never goes online.
 - One document at a time (`singleTask`). Opening another replaces the current one; nothing is
   lost because edits are saved as they are made.
+- **"Page x" is the page that takes up most of the screen** – not the page whose top edge is
+  showing. With the end of one page and most of the next in view, it is the next. This is the
+  page the title bar names and the page "Delete this page" means, so the two can never
+  disagree.
 - Page sizes are measured in the background; until then every page is assumed to be the size of
   the first. For the usual uniform document nothing moves.
+- **Nothing that was worked out for the size a page was assumed to have outlives that
+  assumption.** Pages are drawn as soon as a document is open, so a page can be drawn – or be
+  on its way – before it has been measured. When it turns out to have another size, its
+  picture is thrown away and made again, and so are the sharp patches of a zoomed-in view,
+  which are remembered by where they lie in the strip of pages (`PdfPagesView.
+  onPageSizesChanged`). Kept and stretched into the page's real shape, the picture would show
+  the page squeezed and cut off, with highlights beside the words. The same goes for the
+  ratio between the renderer's and the engine's measure of a page, which converts taps and
+  highlights where the two count a page in different units (a PDF can state a `UserUnit`):
+  it is worked out afresh each time it is needed, and only from a measured size – until
+  then it is 1 (`DocumentViewModel.ratio`).
 - Each visible page has a bitmap at screen width; when zoomed in, the visible part is rendered
   again at the exact zoom. Memory use therefore does not grow with zoom or page count.
 - **Turning the phone keeps the reader's place**: whatever was at the top of the visible area
@@ -45,6 +63,14 @@ shown as one continuous vertical strip; the title bar shows the file name and "P
   contains such things, a message names them as it opens ("This PDF contains notes and
   stamps, which this app cannot display. Parts of a page may look empty."). Highlights,
   underlines and strike-outs are drawn by the app itself and are always shown.
+- **A page that is to be shown turned is drawn turned on every Android version.** A page can
+  say that it is displayed turned by a quarter or half (a scan fed in sideways, a landscape
+  slide), and its boxes need not begin where its coordinates begin. Android 7's renderer takes
+  both into account when asked for a whole page – and forgets both when asked for a part of
+  one, which is how the app asks. There the app tells the renderer what it left out
+  (`TurnedPages`), reading how each page is turned and cut from the file with the engine
+  (`PageFrames`). Whether a device needs this is found out by trying, once per run, with a
+  tiny turned page the app carries in code – not looked up by Android version.
 - **Nothing is backed up or moved to a new phone** (`allowBackup="false"` plus
   `res/xml/data_extraction_rules.xml` for Android 12+). The app's storage holds working copies
   of the user's documents, which are private, and links to recent documents, which only work
@@ -62,6 +88,18 @@ shown as one continuous vertical strip; the title bar shows the file name and "P
   does not draw them. Drawing them itself is possible future work.
 - Password-protected PDFs are not supported yet and are reported as such. So are PDFs
   encrypted for the holder of a certificate.
+- The engine and the device's renderer mean the same by "the page as displayed": the crop box
+  cut to the media box, turned by `/Rotate` in quarter turns. For everything a valid PDF can
+  say they do; a device test compares the two for every kind of turned and cut page in the
+  fixtures. Where the renderer has to be told (Android 7) and the engine cannot read a
+  document at all, the pages of that document are drawn as the renderer draws them left to
+  itself: a turned page not turned. Such a document cannot be selected from or edited either.
+- Android 7.1 has the renderer of 7.0 and is covered by the same measurement on the device,
+  but the suite has only been run on 7.0.
+- In the moment before a page has been measured, a tap on it is taken for the right spot as
+  long as renderer and engine count the page in the same units – which they do unless the PDF
+  states a `UserUnit` and the device's renderer goes by it. No such document has been seen;
+  the tests imitate one with a renderer that counts every page twice as large.
 - **Screen readers:** the bars, buttons, dialogs and messages are labelled, but the pages
   themselves are pictures to TalkBack – the text on them is not read out. Selecting by tapping
   words needs sight.
@@ -71,6 +109,15 @@ shown as one continuous vertical strip; the title bar shows the file name and "P
   file; a very large file; pages of mixed size and rotation; turning the phone; process death
   and return.
 - Rendering is correct and sharp at every zoom level; memory stays bounded on long documents.
+- A page looks the same whether the renderer is asked for all of it or for a part: turned
+  pages in every direction, with and without a crop box, boxes that do not begin at the
+  origin, sizes that are not whole points.
+- A page that is drawn before it has been measured (the two race when a document opens, and
+  a page can be of another size than the first): its picture, a picture still on its way and
+  the sharp patches are made again for its real shape; nothing is thrown away when nothing
+  turned out different; what is tapped on the page is taken for the right spot, and a
+  highlight is stored on the words it is shown on, before the page has been measured and
+  after. The same where the renderer counts a page in other units than the engine.
 
 **Tested today**
 - engine `ExtractionTest`: `basicDocumentIsSegmentedIntoItsParagraphs`,
@@ -81,13 +128,23 @@ shown as one continuous vertical strip; the title bar shows the file name and "P
 - app `DocumentViewModelTest`: `openingADocumentShowsItAndThenMakesTextToolsAvailable`,
   `pagesOfDifferentSizesAreMeasuredInTheBackground`, `aFileThatIsNotAPdfIsReportedAndForgotten`,
   `aPasswordProtectedFileIsExplained`,
-  `openingAnotherDocumentReplacesTheFirstAndClosingReturnsToTheStartScreen`
+  `openingAnotherDocumentReplacesTheFirstAndClosingReturnsToTheStartScreen`,
+  `whatIsTappedOnAPageIsFoundThereWhetherOrNotThePageHasBeenMeasured` (the measuring is held
+  back; a line on a page that lies on its side is selected by its ends before the page has
+  been measured and another after, and the highlight in the user's file is on those words),
+  `whereTheRendererCountsAPageInOtherUnitsTapsAndHighlightsAreConverted` (a renderer that
+  counts every page twice as large: taps and highlights are converted once a page has been
+  measured, and the screen is told to draw again although no page moved)
 - app `PdfPagesViewTest`: `pagesAreStackedAtFullWidthAndTheFirstOneIsVisible`,
   `visiblePagesAndTheNextOneAreRenderedAtTheWidthOfTheView`,
   `aRequestThatIsCancelledAndReplacedIsNotMistakenForItsReplacement`, `scrollingStopsAtTheEndsAndReportsThePage`,
   `newPageSizesKeepTheReaderOnTheSamePage`, `withoutADocumentNothingHappens`,
+  `theCurrentPageIsTheOneThatFillsMostOfTheScreen`,
   `turningThePhoneKeepsTheTopOfThePageExactlyWhereItWas`,
-  `turningThePhoneInTheMiddleOfAPageKeepsTheSameLineAtTheTop`
+  `turningThePhoneInTheMiddleOfAPageKeepsTheSameLineAtTheTop`,
+  `aPictureMadeForTheSizeAPageWasTakenToHaveGoesWhenItsRealSizeIsKnown` (a picture that has
+  arrived and one still on its way; the other pages keep theirs; nothing goes when nothing
+  changed), `sharpPatchesAreMadeAgainWhenTheirPageComesToLieElsewhere`
 - engine `ExtractionTest.formFieldsStampsAndNotesAreReportedByKind`
 - app `DocumentViewModelTest`: `aDocumentWithFormFieldsOrStampsNamesWhatCannotBeShown`,
   `onlyWhatTheRendererLeavesOutIsMentioned`
@@ -95,6 +152,30 @@ shown as one continuous vertical strip; the title bar shows the file name and "P
   one annotation of each type; squares are read as the right kinds
 - cross-check: the probe document in qpdf, PDFium (four ways: without annotations, with them,
   with the form module only, with both) and MuPDF
+- engine `PageFramesTest` (4 tests): `aPageThatIsNeitherTurnedNorCutIsPlain`,
+  `aTurnedOrCutPageIsFramedByItsVisibleBoxAndTheWayItIsTurned` (22 pages of three fixtures:
+  each corner of the visible box, read from the file directly, is where the frame says it is
+  displayed), `everyQuarterTurnIsThere`, `whatCannotBeToldIsNotMadeUp` (no such page, not a
+  PDF, a file that needs a password; nothing is left behind)
+- engine `ImagePlacementTest`: every picture placed on a turned or cut page is found, by an
+  interpreter of the page's content, where the page's frame says its corners are displayed
+- app `TurnedPagesTest` (5 tests): `aPageDisplayedAsItIsWrittenNeedsNothing`,
+  `toldTheRendererPutsEveryPointOfATurnedOrCutPageWhereItIsDisplayed` (the defect as
+  arithmetic, 12 pages, as a whole page and as a part zoomed in),
+  `withoutBeingToldThatRendererDrawsATurnedPageElsewhere`,
+  `theProbeIsAStrictlyWellFormedPdfOfOneTurnedPageThatBeginsAwayFromTheOrigin`,
+  `theProbeLooksForItsSquareWhereTheEngineAndTheDefectPutIt`
+- cross-check: the turned-page probe in qpdf, PDFium, MuPDF and Poppler – all four draw its
+  square top left, where the app expects it from a renderer that needs no telling
+- device: `everyPageIsDrawnAsThePlatformDrawsAWholePage` (28 pages of seven documents, 12 of
+  them turned or not beginning at the origin: each as a whole and, three times as large, the
+  ninth of it with the most on it; and the other way round – the renderer left to itself with
+  a turned page, which on Android 7 gives another picture altogether),
+  `rotatedPagesAndOtherProducersRenderWithOverlaysInPlace` (the words are under the highlight),
+  `aPageDrawnBeforeItWasMeasuredIsDrawnAgainInItsOwnShape` (the measuring is held back until
+  the page that lies on its side is on the screen, drawn upright; once measured, its first
+  line is where the file says it is, a tap on each end of the line selects that line, and
+  the words are under the highlight)
 - device: `opensADocumentAndDrawsItsPages` (checks real pixels: white paper, ink on the title),
   `aFileThatIsNotAPdfShowsAnErrorInsteadOfCrashing`,
   `aLargeDocumentOpensAndCanBeEditedOnALaterPage`,
@@ -117,6 +198,52 @@ shown as one continuous vertical strip; the title bar shows the file name and "P
 > the device test `afterFilesThatCannotBeOpenedTheNextDocumentStillOpens`, which only proves
 > something when run on Android 7.
 
+> **Regression note.** Up to version 1.0.1, pages that are displayed turned (`/Rotate`) and
+> pages whose boxes do not begin at the origin were drawn wrongly on Android 7: not
+> turned, shifted and partly cut off – while highlights and the selection, which the app
+> draws, were in the right place and so not on the words. Paragraph edits on such pages were
+> refused there ("would also change other parts of page …"), so nothing was written wrongly.
+> The cause is that Android version's renderer (see Decisions). Android 14 and 16 do not have
+> the fault; the versions in between have not been run, and the app does not go by the
+> version – it measures. It went unnoticed because the one device test that opened a turned
+> page looked at
+> the colour of the highlight, which the app draws, and not at the words under it. Found by
+> the on-device tests for signing: on Android 7 all 55 signatures placed on turned and cut
+> pages were refused by the check every edit passes. Guarded by the device tests
+> `everyPageIsDrawnAsThePlatformDrawsAWholePage` and
+> `rotatedPagesAndOtherProducersRenderWithOverlaysInPlace`, which only prove something about
+> the defect when run on Android 7, and by `TurnedPagesTest` and `PageFramesTest`.
+
+> **Regression note.** Up to version 1.0.1, a page of another size than the first page could
+> be shown squeezed and cut off, with highlights and the selection beside the words – on
+> every Android version. Pages are drawn as soon as a document is open and measured in the
+> background, and until a page has been measured it is taken to be as large as the first.
+> The picture made for that size – or still being made – was kept when the real size
+> arrived, and stretched to fit. Which of the two comes first for a page is a matter of
+> milliseconds; as a rule the measuring does, so it happened now and then, to the pages on
+> the first screen and the one after, in documents whose pages differ in size. Found by the
+> run of the release build of 1.1.0 on Android 14, where the device test for turned pages
+> found no words under its highlight; no test had made the measuring come second before.
+>
+> Looking for the same mistake elsewhere found it once more, and worse: the ratio between
+> the renderer's and the engine's measure of a page was worked out from whatever size was at
+> hand when the page was first asked about, and kept while the document stayed open. Asked
+> about before it had been measured, a page of another width than the first got a ratio that
+> was not 1. A tap on it was then taken for another spot – another word selected, another
+> paragraph opened – and a highlight was stored in the file on other words than the ones it
+> was shown on in this app. This needs the text engine to be ready before the page has been
+> measured – in practice a document of several hundred pages and a quick jump far into it –
+> and it has not been seen to happen outside a test. Highlights made with 1.0 or 1.0.1 on
+> such a page in such a document are worth a look in another PDF viewer.
+>
+> Guarded by `PdfPagesViewTest.aPictureMadeForTheSizeAPageWasTakenToHaveGoesWhenItsRealSizeIsKnown`
+> and `sharpPatchesAreMadeAgainWhenTheirPageComesToLieElsewhere`, by
+> `DocumentViewModelTest.whatIsTappedOnAPageIsFoundThereWhetherOrNotThePageHasBeenMeasured`,
+> and on a device by `aPageDrawnBeforeItWasMeasuredIsDrawnAgainInItsOwnShape`. The last two
+> hold the measuring back (`DocumentViewModel.holdMeasuring`, a switch for tests), so that the
+> order that went wrong is the order every time. Each of the four was run against the old
+> code and failed there.
+
 > **Regression note.** The first on-device rotation test (Android 16) found that turning the
 > phone left the end of the previous page showing above the page being read: the place was
 > remembered as a fraction of the page's height even when it lay in the gap *above* the page,
@@ -128,14 +255,23 @@ shown as one continuous vertical strip; the title bar shows the file name and "P
 ## 1. Save copy
 
 **What it does.** Writes the document, including every edit made so far, to a place the user
-chooses in the system's "create document" screen. The suggested name is `<name> (copy).pdf`.
-The app keeps working on the original.
+chooses in the system's "create document" screen. A document of more than one page is first
+asked about: **all pages, or only some** (feature 10). The suggested name is
+`<name> (copy).pdf`, or `<name> (pages 3-5).pdf` for some of the pages. The app keeps working
+on the original.
 
 **Decisions**
-- A copy is a byte-for-byte snapshot of the engine's current file, taken on the engine thread
-  so it cannot change while it is being written.
-- "Save as…" (in the read-only banner, see below) is the same operation, except that the new
-  file then becomes the document being edited.
+- **A copy is a file to hand on, so it holds what the document shows now and nothing else**
+  (since version 1.1). While nothing has been taken out of the document, that is the
+  document's own file, byte for byte. Once text was replaced, a highlight removed or a page
+  deleted, the copy is written from scratch instead, because the document's own file still
+  holds what was removed (see "Saving"). How that is done, and what it means for signatures,
+  bookmarks and the like, is described under feature 10.
+- The copy is made on the engine thread, so the document cannot change while it is written.
+- **"Save as…"** (in the read-only banner, see "Saving") ends in the same system screen but is
+  a different operation: it always writes the file exactly as it is, all pages, and that file
+  then becomes the document being edited. It has to be exact, because the next edit is added
+  to the end of that very file and Undo cuts it back.
 
 **Assumptions**
 - The chosen location accepts a truncating write (`wt`). Every storage provider that offers
@@ -144,39 +280,58 @@ The app keeps working on the original.
 **Should be tested**
 - The copy equals the document as shown, including edits; the original is unaffected and stays
   the document being edited; saving before the text engine has loaded; a location that fails.
+- After something was taken out: the copy does not hold it, the document's own file still
+  does, and Undo still works. "Save as…" stays exact.
 
 **Tested today**
 - app: `saveCopyWritesTheDocumentWithItsEditsAndStaysOnTheOriginal`,
-  `saveCopyBeforeTheTextEngineIsReadyCopiesTheOriginal`
-- engine `HighlightTest.copyToWritesTheCurrentDocument`
-- device: `feature1_saveCopyWritesTheEditedDocumentAndKeepsWorkingOnTheOriginal`
-- **Not automated:** the system's "create document" screen itself; a destination that fails
-  part-way (the error message path is exercised only by code review).
+  `saveCopyBeforeTheTextEngineIsReadyCopiesTheOriginal`,
+  `afterSomethingWasTakenOutACopyDoesNotHoldItButTheDocumentsOwnFileStillDoes`,
+  `saveAsKeepsTheFileAsItIsSoThatEditingAndUndoCanGoOnInIt`
+- engine `HighlightTest.copyToWritesTheCurrentDocument`, and `ExportTest` (see feature 10)
+- device: `feature1_saveCopyWritesTheEditedDocumentAndKeepsWorkingOnTheOriginal`,
+  `aCopyMadeAfterAPageWasDeletedDoesNotHoldThatPage`,
+  `saveCopyAndShareAskWhichPagesAndHandOnOnlyThose` (the button, the question, the system's
+  screen coming up with the pages kept in mind and a name that says which they are)
+- **Not automated:** choosing a place in the system's "create document" screen (the tests
+  open it and leave it again); a destination that fails part-way (the error message path is
+  exercised only by code review).
 
 ---
 
 ## 2. Share
 
 **What it does.** Opens Android's share sheet with the document (including edits) attached.
+A document of more than one page is first asked about: **all pages, or only some** (feature
+10).
 
 **Decisions**
-- What is shared is a snapshot copied to `cache/shared/<file name>`, handed out through a
-  `FileProvider` with read permission for the receiving app only. The folder is emptied before
-  each share, so at most one shared copy exists.
+- What is shared is a copy made as for "Save copy" – the document's own file while nothing
+  has been taken out of it, a file written from scratch otherwise – placed in
+  `cache/shared/<file name>` and handed out through a `FileProvider` with read permission for
+  the receiving app only. The folder is emptied before each share, so at most one shared copy
+  exists.
 - The shared file keeps the document's own name (characters illegal in file names replaced).
+  Some of the pages are called `<name> (pages 3-5).pdf` or `<name> (page 3).pdf`, so that
+  whoever receives the file can see that it is not the whole document.
 
 **Assumptions**
 - The receiving app reads the file reasonably promptly; the copy is replaced at the next share.
 
 **Should be tested**
 - The shared file equals the current document, has the right name and MIME type, and is
-  readable through the provider URI; sharing after edits; sharing before the engine is ready.
+  readable through the provider URI; sharing after edits; sharing before the engine is ready;
+  sharing some of the pages.
 
 **Tested today**
-- app: `shareProducesACopyNamedLikeTheDocument`
+- app: `shareProducesACopyNamedLikeTheDocument`, `sharingSomePagesNamesTheFileAfterThem`
 - device: `feature2_shareHandsOutAReadableCopyOfTheDocument` (reads the bytes back through the
-  real `FileProvider` and checks the MIME type)
-- **Not automated:** the share sheet and the receiving app.
+  real `FileProvider` and checks the MIME type),
+  `saveCopyAndShareAskWhichPagesAndHandOnOnlyThose` (the button, the question, the file handed
+  over for all pages and for one page, the share sheet coming up),
+  `aDocumentOfOnePageIsHandedOnWithoutAskingWhichPages`
+- **Not automated:** choosing something in the share sheet (the tests open it and leave it
+  again), and the receiving app.
 
 ---
 
@@ -208,27 +363,37 @@ screen. A small round button in the top corner brings them back; so does the Bac
 
 ## 4. Zoom in / out
 
-**What it does.** Two buttons step the magnification (×1.4 per tap) around the middle of the
-screen, and two fingers pinch freely. Range 0.5× to 8×, where 1× means "page fills the width".
+**What it does.** Two fingers pinch the pages larger or smaller, around the spot between the
+fingers. Range 0.5× to 8×, where 1× means "page fills the width".
 
 **Decisions**
+- **There are no zoom buttons** (since version 1.1; before, two buttons stepped the
+  magnification). The owner asked for them to go: everyone who uses a phone pinches, and the
+  room in the tool bar is needed for Undo.
 - **Double tap does not zoom**, because the README assigns double tap to editing a paragraph.
   Double-tap-and-drag zooming is switched off for the same reason.
 - While a gesture is in progress the existing bitmap is scaled; a sharp patch for the visible
   area follows 140 ms after things settle.
-- Buttons grey out at the limits.
+
+**Assumptions**
+- The reader can put two fingers on the screen. Who cannot has Android's own magnifier
+  (Settings → Accessibility → Magnification), which enlarges any app, though without drawing
+  the page again at the larger size.
 
 **Should be tested**
-- Steps and limits; the point under the centre (or between the fingers) stays put; text is
-  sharp after settling; taps still land on the right text at any zoom; horizontal scrolling
-  when zoomed in; centred when zoomed out.
+- The limits; the spot between the fingers stays put; text is sharp after settling; taps still
+  land on the right text at any zoom; horizontal scrolling when zoomed in; centred when zoomed
+  out; a pinch is not mistaken for a tap or a scroll.
 
 **Tested today**
-- app `PdfPagesViewTest`: `zoomButtonsStepWithinLimitsAndKeepTheCentreInPlace`,
-  `whenZoomedInTheVisiblePartIsRenderedSharply`, `screenPositionsMapBackToPagePositions`
-- device: `feature4_zoomButtonsChangeTheMagnification`
-- **Not automated:** pinch with two real fingers (the code path is the same `zoomTo` the
-  buttons use; the gesture recognition itself is Android's).
+- app `PdfPagesViewTest`: `pinchingZoomsWithinLimitsAndKeepsTheSpotBetweenTheFingersInPlace`,
+  `aPinchIsNotATapAndDoesNotScrollAway`, `whenZoomedInTheVisiblePartIsRenderedSharply`,
+  `screenPositionsMapBackToPagePositions`
+- device: `feature4_pinchingWithTwoFingersZoomsInAndOut` – two fingers sent through Android's
+  own touch handling: the page grows around a word, the word stays between the fingers and is
+  drawn there, taps then select exactly the words tapped, and pinching the other way stops at
+  half the width. It also checks that no zoom button is left.
+- **Not automated:** a pinch by real fingers on real glass (uneven movement, a resting palm).
 
 ---
 
@@ -411,17 +576,31 @@ paragraph's text. **Save** replaces the paragraph in the PDF, immediately and in
 
 ## Saving ("these edits are saved instantly over the same file")
 
-Applies to features 5 and 6.
+Applies to every feature that changes the document: 5, 6, 8, 9 and 11.
 
 **Decisions**
-- Each edit is written as a PDF incremental update and then mirrored to the document's real
-  location; where the provider allows, only the bytes after the untouched original are
-  written. Details in ARCHITECTURE.md → Saving.
+- Each edit is written as a PDF incremental update of its own – the file as it was, followed
+  by what the edit changed – and then mirrored to the document's real location; where the
+  provider allows, only the bytes after the part both files share are written. Details in
+  ARCHITECTURE.md → Saving.
+- **What an edit removes is still inside the document's own file.** Saving only ever adds to
+  the end of the file; nothing that was there is overwritten. That is what makes saving safe
+  and Undo exact, but it also means that replaced text, a removed highlight or a deleted page
+  can be dug out of that file again with the right tools. **Save copy and Share therefore do
+  not pass that file on** once something has been taken out of the document: they write a
+  fresh one (feature 10). The file that was opened and is edited in place keeps its history.
+- **The file remembers that something was taken out of it.** Each save adds a small private
+  note to the end of the file (`/XXLegacySimplePdfs` in the trailer; PDF software ignores
+  entries it does not know). It says whether, in this or an earlier session, text was
+  replaced, a highlight removed or a page deleted. That is how the app knows when a copy
+  must be written from scratch, also for a document that was edited last week. Undo takes
+  the note back with the edit it belongs to.
 - **Nothing is kept unless it verifies.** After writing, the file must open in Android's own
   PDF implementation with the same page count, and the changed pages must render. After a
   paragraph edit the page is additionally drawn before and after, and **outside the edited
-  paragraph the two pictures must be identical**. Otherwise the edit is rolled back and the
-  user is told the document was not changed. This costs two small page renders per edit and
+  paragraph the two pictures must be identical**. After a signature was placed the same holds
+  outside its box, and inside the box the signature must be there (feature 11). Otherwise the
+  edit is rolled back and the user is told the document was not changed. This costs two small page renders per edit and
   means an edit can be refused on a page where it would have been harmless – the safe side to
   err on with someone's document.
 - "Outside the edited paragraph" allows a margin around the old and the new text, because
@@ -433,7 +612,8 @@ Applies to features 5 and 6.
 - **Encrypted documents are view-only**, even when they open without a password. Writing into
   an encrypted file is easy to get subtly wrong, and the result of getting it wrong is a file
   nothing can open.
-- There is no undo. Because saving is instant, an unwanted edit has to be edited back.
+- Saving is instant, so there is no "close without saving". **Undo** (feature 7) takes edits
+  back instead.
 
 **Assumptions**
 - Nobody else changes the file while it is open. If its length is not what the app left, the
@@ -446,32 +626,919 @@ Applies to features 5 and 6.
 - Power loss in the middle of a write.
 
 **Tested today**
-- app `DocumentSourceTest` (7 tests): `onlyTheChangedTailIsWrittenWhenTheRemoteCopyIsAsWeLeftIt`,
+- app `DocumentSourceTest` (9 tests): `onlyTheChangedTailIsWrittenWhenTheRemoteCopyIsAsWeLeftIt`,
   `theWholeFileIsWrittenWhenTheRemoteCopyChangedBehindOurBack`,
-  `aShorterDocumentLeavesNoLeftoverBytes`, `providersWithoutRandomAccessGetAFullRewrite`,
+  `aShorterDocumentLeavesNoLeftoverBytes`, `undoingAnEditCutsTheEndOffAndRewritesNothing`,
+  `anEditAfterAnUndoReplacesOnlyWhatFollowsTheSharedPart`,
+  `providersWithoutRandomAccessGetAFullRewrite`,
   `aReadOnlyLocationIsDetectedAndWritingToItFailsCleanly`
 - app: `aReadOnlyDocumentKeepsEditsInTheAppUntilTheyAreSavedSomewhereElse`,
   `aProviderWithoutRandomAccessGetsTheWholeFileRewritten`
 - engine: `aFailedVerificationRollsTheEditBack`, `aFailedVerificationLeavesTheDocumentAsItWas`,
   `everyFileStructureCanBeEditedAndSaved`, `highlightsWorkOnEveryFileStructure`
-- app `RenderComparisonTest` (6 tests): the picture comparison itself, including the margin
-  for large type
+- app `RenderComparisonTest` (16 tests): the picture comparison itself, including the margin
+  for large type, and the check that a placed picture shows (feature 11)
 - device: `theSaveVerifierAcceptsACleanEditAndRejectsOneThatChangesSomethingElse` – the real
   verifier with the real renderer, including a change outside the declared area being refused
+- device: `theSaveVerifierComparesPagesThatMustStayAsTheyAreAndPagesThatWereCopied` – the
+  checks that page operations rely on: a page that moved must look as it did, a page that
+  differs or changed size is refused
 - device: both feature tests check that the file on disk grew and that its original bytes are
   an untouched prefix.
 - device: `aDocumentOpenedThroughAContentUriIsEditedInPlaceThroughItsProvider` – the way
   documents really arrive (a `content://` address with read and write permission): the name
-  comes from the provider, and the edit is written back through it as an appended tail.
+  comes from the provider, the edit is written back through it as an appended tail, and Undo
+  cuts that tail off again.
 - cross-check: qpdf opens every written file *without recovery* and reports no problems.
 - **Not tested:** power loss during a write (the design limits the damage to the appended
   tail, but this has not been exercised); real cloud storage providers.
 
 ---
 
+## 7. Undo
+
+**What it does.** The **Undo** button in the tool bar takes back the last change made since
+the document was opened: a highlight, a removed highlight, a paragraph edit, a deleted page,
+the pages of an added PDF, a signature.
+Pressing it again takes back the one before, and so on until the document is as it was when it
+was opened. A message says what was undone, and the page it happened on is brought into view
+if it is not showing.
+
+**Decisions**
+- **Undo cuts the file back; it does not "edit in reverse".** Every edit only adds to the end
+  of the file (see "Saving"), so taking an edit back means cutting the file off where that edit
+  began. There is no separate reverse operation per kind of edit that could be subtly wrong,
+  and the result is not *like* the earlier document, it *is* the earlier document: after
+  undoing everything the file is byte for byte the file that was opened.
+- The user's own file follows in the same way: its end is cut off, nothing else in it is
+  written. (Where a storage provider cannot do that, the file is rewritten in full, as for any
+  other save.)
+- **Only changes made since the document was opened** can be undone. What was done in an
+  earlier session – or in another app – is part of the document as it was opened. Closing the
+  document, opening another one, or Android ending the app in the background all end the
+  session. Reason: only for its own, current changes does the app know exactly where each
+  began.
+- **There is no redo.** A change that was undone is made again by making it again. One button
+  with one meaning suits an app that is meant to be simple; a redo could be added later
+  without changing how files are written.
+- The button is greyed out when there is nothing to undo and while something is being saved.
+- A selection is cleared by an undo: it may refer to text that has just changed.
+- In a **read-only document** the changes live in the app's copy only. Undoing all of them
+  also removes the "not in the original" banner, because there is then nothing left to save.
+- **"Save as…" does not end the session.** The new file is an exact copy, so Undo keeps
+  working across it and the new file follows.
+- Undo does not ask for confirmation. It only ever returns to a state the document was in a
+  moment ago; the cost of a slip is making one change again.
+
+**Assumptions**
+- Nobody else changes the file while it is open (as for all saving).
+- Storage: the app keeps one working file besides its copy of the original, however many
+  edits are made, plus up to two more for the moment a change is being saved or undone.
+
+**Should be tested**
+- Each kind of edit undone, alone and in sequence; the bytes after each undo; editing again
+  after an undo; undo when there is nothing to undo; undo after a failed edit; edits from
+  earlier sessions are out of reach.
+- The user's file after each step, for providers with and without random access; read-only
+  documents; after "Save as…".
+- The screen: the page is drawn again, the highlight disappears, deleted pages reappear, the
+  button's state, the page is brought into view.
+- Handles from before the undo (a selection, an open paragraph editor) cannot be used after.
+
+**Tested today**
+- engine `UndoTest` (6 tests): `undoGoesBackToExactlyTheBytesBeforeEachEdit`,
+  `afterAnUndoTheDocumentCanBeEditedAgain`,
+  `whatWasSelectedBeforeAnUndoCannotBeUsedAfterwards`, `aFailedEditIsNotSomethingToUndo`,
+  `editsMadeBeforeTheDocumentWasOpenedCannotBeUndone`, `undoWorksOnEveryFileStructure`
+- engine `PageOperationsTest.pagesCanBeDeletedUntilOneIsLeftAndUndoBringsThemBackOneByOne`
+- app `DocumentViewModelTest`: `undoTakesEditsBackOneByOneOnTheScreenAndInTheUsersFile`,
+  `afterAnUndoTheNextEditContinuesFromThere`,
+  `undoingEverythingInAReadOnlyDocumentLeavesNothingUnsaved`,
+  `aReadOnlyDocumentKeepsEditsInTheAppUntilTheyAreSavedSomewhereElse` (undo across
+  "Save as…"), `deletingAPageUpdatesTheScreenAndTheUsersFileAndUndoBringsItBack`
+- app `DocumentSourceTest`: `undoingAnEditCutsTheEndOffAndRewritesNothing`,
+  `anEditAfterAnUndoReplacesOnlyWhatFollowsTheSharedPart`
+- device: `undoTakesChangesBackOneByOneUntilTheFileIsWhatItWas` (the button, the bytes of the
+  file after each step, the old words and the highlight on the screen),
+  `deleteThisPageRemovesThePageOnTheScreenAndUndoBringsItBack`,
+  `aDocumentOpenedThroughAContentUriIsEditedInPlaceThroughItsProvider` (undo through another
+  app's provider)
+- cross-check: the files the undo tests end with are checked like every other written file.
+- **Not automated:** power loss while the end of the user's file is being cut off; real cloud
+  storage providers.
+
+---
+
+## 8. Delete this page
+
+**What it does.** The menu (⋮) has **Delete this page**. It asks "Delete page 4?" and then
+removes the page the title bar names. The message that follows offers **Undo**.
+
+**Decisions**
+- **It asks first.** A page is a lot to lose to a slip of the finger, and the question names
+  the page number, so there is no doubt which page is meant. Undo is the second safety net.
+- **"This page" is the page that takes up most of the screen**, the one the title bar names
+  (see "Opening and viewing").
+- **What goes by page numbers waits until the pages are at rest.** While a page is being
+  deleted, added or brought back by Undo, the screen still shows the old numbering for a
+  moment. "Delete this page", "Add a PDF after this page" and the question which pages to
+  save or share are therefore not started in that moment but right after it, when "page 4"
+  means on the screen what it means in the file. The tap is not lost; the reader notices at
+  most a short wait.
+- **The only page of a document cannot be deleted.** A PDF without pages is not a PDF. The app
+  says so instead of asking.
+- **What pointed at the page is tidied up**, so that other PDF software is not led astray:
+  - bookmarks that led to the page are removed – but one that still has sub-entries leading
+    elsewhere stays, as a heading;
+  - links on other pages that jumped to the page stay where they are but no longer do
+    anything (better than jumping to the wrong page);
+  - "open the document at this page" is dropped if it named the page;
+  - form fields that were only shown on the page leave the form (also from its calculation
+    order), so that a form cannot require an entry nobody can make; a field that is also shown
+    on another page stays;
+  - page numbering defined in the document ("i, ii, 1, 2 …") stays continuous: the pages after
+    the gap move up, each range of numbering keeps its style.
+- **Highlights, notes and everything else on the page go with it**; other pages keep theirs.
+- **Verified like every edit.** Before the deletion counts, Android's renderer must open the
+  new file, find one page fewer, and draw the pages on both sides of the gap and the first and
+  last page **exactly as before**. Otherwise nothing is changed.
+- **The page is taken out of the document, not scrubbed from the document's own file.** Like
+  every edit, the deletion is added to the end of the file. PDF software no longer shows the
+  page, counts it or finds its text – but its data is still in the earlier part of the file
+  and can be recovered by someone who goes looking. This is how the app keeps saving safe and
+  Undo exact (see "Saving"). **To hand the document on without the page, use Save copy or
+  Share:** since version 1.1 they write a new file that does not contain it (feature 10).
+  The file that was opened – in the Downloads folder, say – still does, so that one should
+  not be passed on by other means (a file manager, as an e-mail attachment) when the page
+  was confidential.
+- **A form's second description of itself is dropped** (XFA; rare, from older form software).
+  It describes all pages of the form once more, in another format, and viewers that prefer it
+  would go on showing the deleted page. The ordinary form stays and works.
+- Protected (encrypted) documents are view-only here as everywhere.
+- A document whose page list the engine and Android's renderer read differently (a damaged
+  file) is not touched: page commands go by page number, and the two must agree on what
+  "page 4" is.
+
+**Assumptions**
+- Other software treats a page that is no longer in the page list as gone. The four
+  independent implementations of the cross-check do.
+- In tagged (accessible) PDFs the entries of the structure tree that describe the deleted
+  page are left in place in the document's own file. They refer to a page that is no longer
+  listed; readers skip them. (A copy written from scratch leaves the structure tree out, see
+  feature 10.)
+
+**Should be tested**
+- Any page: first, last, middle, the only page of its branch of the page list, pages with
+  inherited size or rotation; down to one page and no further; every file structure; a large
+  document.
+- What pointed at the page: bookmarks (with and without sub-entries, folded, by name, through
+  an action), links (also ones written directly into the page's list), the open action, form
+  fields (on one page, on several, grouped), numbering.
+- The other pages: content, size, rotation, highlights, order – unchanged.
+- Refusals: last page, protected document, verification failure (document untouched).
+- The app: the page on the screen is the one that goes; the screen afterwards (pages, their
+  sizes, the title bar, fresh pictures); the user's file; undo; the question and the message.
+- The result in other PDF software.
+
+**Tested today**
+- engine `PageOperationsTest` (10 tests): `deletingAPageRemovesExactlyThatPage`,
+  `aBookmarkWithSubEntriesThatStillLeadSomewhereStaysAsAHeading`,
+  `formFieldsThatWereOnlyOnADeletedPageLeaveTheForm`, `anyPageCanBeDeleted`,
+  `pagesCanBeDeletedUntilOneIsLeftAndUndoBringsThemBackOneByOne`,
+  `aDeletedPageTakesItsHighlightsAlongAndTheOthersKeepTheirs`,
+  `deletingIsRefusedWhereItIsNotPossible`,
+  `aDeletionThatFailsVerificationLeavesTheDocumentAsItWas`,
+  `pagesCanBeDeletedFromEveryFileStructure`, `aPageInTheMiddleOfALargeDocumentCanBeDeleted`
+- app `DocumentViewModelTest`: `deletingAPageUpdatesTheScreenAndTheUsersFileAndUndoBringsItBack`,
+  `pagesCanBeDeletedDownToOneButNotFurther`, `pagesOfAProtectedDocumentCannotBeDeleted`,
+  `whenRendererAndEngineDisagreeAboutThePagesNoPageIsDeleted`
+- app `PdfPagesViewTest`: `theCurrentPageIsTheOneThatFillsMostOfTheScreen`,
+  `whenPagesAreRemovedTheRestIsLaidOutAgainAndOldPicturesAreNotReused`
+- device: `deleteThisPageRemovesThePageOnTheScreenAndUndoBringsItBack` (menu, question,
+  message, title bar, the file, the next page drawn in its place, Undo by button and from the
+  message), `theOnlyPageOfADocumentCannotBeDeleted`,
+  `theSaveVerifierComparesPagesThatMustStayAsTheyAreAndPagesThatWereCopied`,
+  `aboutShowsTheVersionAndTheOpenSourceLicences` (no page commands without a document),
+  `whatGoesByPageNumbersWaitsUntilAChangeToThePagesIsSaved` (Share tapped while a page is
+  being deleted, "Delete this page" chosen while Undo is bringing one back: each question
+  comes afterwards and speaks of the pages there are then)
+- cross-check: for every file with a page deleted – qpdf finds no problems; PDFium, MuPDF and
+  Poppler agree on the page count and the text of each page; **PDFium draws every remaining
+  page pixel for pixel like the page it was before**; page sizes, page numbering, bookmarks
+  (titles, nesting and targets, by MuPDF and by PDFium), links and form fields are as
+  expected.
+- **Not automated:** how screen readers treat the leftover structure-tree entries; a form
+  shown from its XFA description by a viewer that supports it (the tests check that the
+  description is gone, with `extras.pdf`).
+
+---
+
+## 9. Add a PDF after this page
+
+**What it does.** The menu (⋮) has **Add a PDF after this page…**. The system's file screen
+opens; the PDF chosen there is added to the document, all its pages, behind the page the title
+bar names. The first new page is brought into view, and a message says "Added 3 pages after
+page 2" and offers **Undo**.
+
+**Decisions**
+- **All pages of the other PDF, behind the page on the screen** – what was asked for. To add
+  a PDF at the end, go to the last page first. To add only some of its pages, add all and
+  delete the others, or first save those pages as a file of their own (feature 10). Putting
+  pages *before* page 1 is not offered.
+- **"This page" is the page the title bar named when the menu entry was chosen**, not the
+  page showing when the file screen closes. The app remembers it while that screen is open –
+  also when Android ends the app in the meantime, which it may do when memory is short. The
+  chosen file is then added once the document is open again. (If a change to the pages was
+  still being saved when the entry was chosen, the file screen opens when that is through;
+  see "Delete this page".)
+- **The pages are copied into the document.** The other file is only read; it can be moved or
+  deleted afterwards. A document can also be added to itself.
+- **What comes with the pages** is what is part of them: text, pictures and fonts; their size
+  and rotation, also where the other document set these for all pages at once; highlights,
+  notes and stamps; links from one added page to another (a link "to the place called
+  *chapter2*" becomes an ordinary link to that page); form fields with what was typed into
+  them; and layers in the state they are in, so that what was hidden stays hidden.
+- **An added page looks as it did where it came from, whatever its new neighbours do.** A
+  PDF can say once, for a whole group of pages, "turned by a quarter", "cut down to this
+  window" or "drawn with these fonts". A page put into such a group would start doing the
+  same. So an added page that does not say these things itself is made to say them: upright,
+  whole, with nothing but its own fonts.
+- **Form fields join the document's form.** A field whose name is already taken is renamed
+  ("name (2)"), because two fields with one name are one field with one value – typing into
+  one would change the other.
+- **What stays behind** is what describes the other document as a whole: its bookmarks, its
+  attachments, its description for screen readers (structure tree), its scripts, its title
+  and author, its own page numbering, and the order in which a form calculates its fields.
+- **Page numbering of the receiving document** (where it defines one: "i, ii, 1, 2 …") stays
+  with its pages. The added pages continue the numbering of the page they were put behind.
+  Bookmarks and links of the receiving document still lead to the pages they led to.
+- **Digital signatures are not carried over; what they look like on the page is.** A
+  signature vouches for the bytes of the file it was made in. In another file it could only
+  ever be reported as broken, which is worse than its not being there. A signed document can
+  *receive* pages: its signature is left as it is, and a viewer will say, correctly, that the
+  document was changed after signing.
+- **Protected PDFs cannot be added**, also those that open without a password. Their author
+  restricted what may be done with them, and taking them apart is not for this app to decide.
+  Nothing can be added *to* a protected document either (view-only, as everywhere).
+- **Verified like every edit.** Before the pages count as added, Android's renderer must open
+  the new file and find the right number of pages; the first page, the last page and the
+  pages on either side of the new ones must look **exactly as before**; and the new pages
+  must look **exactly like the pages of the other file** (all of them up to eight; of more,
+  eight spread evenly from the first to the last). Otherwise nothing is changed.
+- **One Undo takes all added pages out again**, and the file is byte for byte what it was.
+- **The app says again what it cannot show**, if the added pages bring something of a kind
+  the document did not have before (a filled-in form field, a stamp; see "Opening and
+  viewing"). Each kind is mentioned once per document.
+- If the file says at its start that it is, for example, PDF 1.4 and the added pages need
+  1.7, the document says so in its catalog – the first line of a file cannot be changed by
+  adding to its end.
+
+**Assumptions**
+- The device has cache space for a copy of the other PDF while it is being added
+  (`incoming.pdf` in the document's working folder, deleted afterwards), and for the document
+  growing by about the other PDF's size.
+- Nothing is merged between the two documents: a font that both contain is in the file twice.
+- In a tagged (accessible) document the added pages have no description for screen readers.
+- Scripts of the other document do not come along, so a form that calculates totals with
+  them no longer does on the added pages. The values it showed are kept.
+- Layers of the same name in both documents stay two layers, each with its own state.
+
+**Should be tested**
+- Behind the first, a middle and the last page; every kind of file as the source and as the
+  receiving document; a long document; a document added to itself; pages whose size, rotation
+  or resources are inherited – in the other document, and in the place they are put; a page
+  the source lists twice.
+- What comes along (links, form fields and their values, renamed fields, layers, annotations)
+  and what stays behind (bookmarks, attachments, structure, private data, signatures).
+- The receiving document: its pages, numbering, bookmarks, links and form are as before.
+- Added pages can be selected, highlighted, edited and deleted like any other.
+- Undo: the bytes, the page shown afterwards; edits made to the added pages are undone first.
+- Refusals with the document untouched: not a PDF, an empty file, a PDF without pages, a
+  protected source, a protected receiving document, verification failure, a document whose
+  pages the engine and the renderer count differently.
+- The app: the page is the one named when the menu entry was chosen; the file screen left
+  without a choice; the choice arriving while the document is still being re-opened; the
+  screen afterwards (pages, sizes, title bar, the new page drawn); the user's file; the
+  notice for content that cannot be shown.
+- The result in other PDF software.
+
+**Tested today**
+- engine `PageInsertTest` (18 tests): `allPagesOfTheOtherDocumentArePutBehindTheChosenPage`,
+  `pagesCanBeAddedBehindTheLastPageAndInTheMiddle`, `everyKindOfDocumentCanBeAdded`,
+  `pagesCanBeAddedToEveryKindOfDocument`, `aLongDocumentCanBeAdded`,
+  `aDocumentCanBeAddedToItself`, `addedPagesCanBeEditedLikeAnyOther`,
+  `addedPagesDoNotTakeOnWhatTheirNewPlaceSetsForItsPages`,
+  `aPageTheOtherDocumentListsTwiceBecomesTwoPages`,
+  `pageLabelsAndBookmarksOfTheReceivingDocumentStayWithTheirPages`,
+  `formFieldsOfAddedPagesBecomePartOfTheForm`, `aFieldWhoseNameIsTakenIsRenamed`,
+  `whatIsHiddenOnALayerStaysHidden`, `whatDescribesTheOtherDocumentAsAWholeStaysBehind`,
+  `aDigitalSignatureIsNotCarriedOverButWhatItLooksLikeIs`,
+  `aDocumentThatCannotBeUsedIsRefusedAndNothingHappens`,
+  `nothingCanBeAddedToAProtectedDocument`, `pagesThatFailVerificationAreNotKept`
+- app `DocumentViewModelTest`: `aPdfIsAddedBehindAPageAndUndoTakesItOutAgain`,
+  `whatAnAddedPdfHoldsThatCannotBeShownIsNamedOnce`,
+  `aFileThatCannotBeAddedIsExplainedAndNothingChanges`,
+  `nothingCanBeAddedToAProtectedDocument`,
+  `whenRendererAndEngineDisagreeAboutThePagesNothingIsAdded`,
+  `whatWasChosenWhileTheDocumentWasStillComingBackIsDealtWithOnceItIsThere`
+- app `PdfPagesViewTest.whenPagesAreRemovedTheRestIsLaidOutAgainAndOldPicturesAreNotReused`
+  (the page view after the list of pages changed)
+- device: `addAPdfAfterThisPagePutsItsPagesBehindThePageOnTheScreenAndUndoTakesThemOut` (the
+  menu entry, the system's file screen coming up with the page kept in mind, the message, the
+  title bar, the file on the device, the new page drawn in its own size, a highlight on it,
+  Undo twice back to the bytes that were opened),
+  `theSaveVerifierComparesPagesThatMustStayAsTheyAreAndPagesThatWereCopied` (the real
+  renderer comparing a copied page with its source), `aboutShowsTheVersionAndTheOpenSourceLicences`
+  (no page commands without a document)
+- cross-check: for every file with pages added – qpdf finds no problems; the original file is
+  an untouched prefix; PDFium, MuPDF and Poppler agree on the page count and the text of each
+  page; **PDFium draws every earlier page pixel for pixel as before and every added page
+  pixel for pixel like the page of the other file**; page numbering, bookmarks, links, form
+  fields, layers (their names and whether they are shown, by MuPDF and from the file by
+  qpdf) and attachments are as expected; words that belong to what stayed behind are nowhere
+  in what was added.
+- **Not automated:** choosing a file in the system's file screen. Where the device has one,
+  the test opens it and leaves it again, and then hands the app a choice the way that screen
+  would; the emulator images for Android 14 and 16 are slimmed-down ones without file
+  screens, and there the test checks that the app says so ("No app is available for this").
+  Also not automated: return after Android ended the app while the file screen was open (the
+  code that waits for the document is tested, the ending itself is not); real cloud storage
+  providers as the source.
+
+> **Regression note.** Found while this section was being written, by asking what the tests
+> did not cover: pages added to a document whose page list sets a rotation or a crop for all
+> its pages came out rotated and cropped too. The save check caught it – the new pages did not
+> look like the pages they were copied from, so the edit was refused – which made the feature
+> useless on such documents rather than harmful. Guarded by
+> `addedPagesDoNotTakeOnWhatTheirNewPlaceSetsForItsPages`, which fails without the fix.
+
+---
+
+## 10. Only some pages, and copies that hold nothing else
+
+Two things that belong together: handing on pages X to Y, and making sure that a file handed
+on holds only what was meant to be handed on.
+
+**What it does.** For a document of more than one page, **Save copy** and **Share** first ask
+which pages:
+
+- **All pages (n)** – chosen unless something else is;
+- **Only these pages**, *From page* … *To page* … – both start out as the page on the screen,
+  so one tap gives "just this page".
+
+Tapping or typing in a page number chooses "Only these pages"; so does activating one of the
+fields with a screen reader or a keyboard. Numbers that do not make a range (no number, zero,
+beyond the last page, the first larger than the second) are explained under the fields and
+the question stays open. A line at the bottom says what the copy will hold. The question
+stays open when the phone is turned, and scrolls where the screen is too low to show all of
+it (a phone held sideways with the keyboard up). A document of one page is not asked about.
+
+**Decisions**
+- **The question is asked every time**, with "All pages" as the answer, rather than adding a
+  second pair of buttons ("Save pages…", "Share pages…"): the tool bar stays as it is, and
+  handing on the whole document costs one more tap.
+- **The question is asked when the pages are at rest** (see "Delete this page"): tapped while
+  a page is being deleted or added, Share and Save copy ask a moment later, with the page
+  count and the page numbers that are then true. Handing on the wrong pages is the mistake
+  this feature must not make.
+- **The pages are those between two page numbers**, as asked for ("from pages X to Y"). Lists
+  such as "1, 3, 7-9" are not offered. Pages that are not next to each other can be handed
+  on by making a copy, opening it and deleting pages there.
+- **A range naming every page is the whole document.**
+- **The document itself is not changed** by a copy of some of its pages; nothing is to undo.
+- **Names say what is inside:** `report (pages 3-5).pdf`, `report (page 3).pdf`,
+  `report (copy).pdf`.
+- **A copy holds what its pages show now, and nothing else.** There are two ways a copy is
+  made, and the app chooses:
+  - *the file as it is*, byte for byte – when all pages are wanted and nothing was ever taken
+    out of the document by this app. Digital signatures in it stay valid;
+  - *written from scratch* – for some of the pages, and for all pages once text was replaced,
+    a highlight removed or a page deleted (in this session or an earlier one; see "Saving"
+    for how the file remembers). Only what can be reached from the pages that are wanted is
+    written; the file has no history. **Digital signatures in a file written from scratch are
+    no longer valid**, because it is another file than the one that was signed.
+- Undoing everything that was taken out makes the document's own file fit to hand on again,
+  and it is handed on as it is.
+- **What goes with pages that are left out** (deleted pages, and pages outside the range):
+  - bookmarks and links that led to them, the "open at this page" setting, and form fields
+    that were only on them – as for "Delete this page";
+  - names for places on them;
+  - their pictures, also where the document keeps one list of pictures for all pages (many
+    invoice and report programs do): each remaining page keeps only the pictures it draws;
+  - what describes the document as a whole and cannot be divided by page: the description
+    for screen readers (it contains texts, such as descriptions of pictures) and article
+    threads, when they refer to a page that is left out; and always the private data that the
+    program which made the file stored in it, because nobody else can tell what it holds.
+- **A range of pages is a document of its own:** the attachments of the whole document do not
+  go with it, and it gets an identifier of its own. Where the document defines page numbers
+  of its own ("i, ii, 1, 2 …"), the numbering closes up as it does after a deletion: each
+  style of numbering begins at its first number again, so pages "7, 8" of the document are
+  pages "1, 2" of the copy. (The numbers printed on the pages are part of their content and
+  stay what they are.) A copy of all pages keeps the attachments.
+- **A protected (encrypted) document can only be handed on whole**, as the file it is. It is
+  never rewritten by this app; asking for some of its pages is answered with a message.
+- **Verified before it is handed out.** A file written from scratch must open in Android's
+  renderer with the right number of pages, and its pages must look **exactly like the pages
+  they are** in the document: every page whose list of pictures was shortened (up to eight),
+  and eight more spread evenly from the first to the last. Otherwise no file is handed out
+  and a message says so.
+- **"Save as…" is not a copy in this sense** (see feature 1): it stays exact, history
+  included, because editing goes on in that file.
+- If the pages cannot be told apart reliably (the engine and the renderer count them
+  differently – a damaged file), a range is refused; the whole document can still be handed
+  on.
+
+**Assumptions – what may still travel in a file written from scratch**
+- **Fonts, colour definitions, patterns and shadings on a list that pages share** are not
+  sorted out per page, only pictures are. A page that is left out can thus leave a font
+  behind that only it used – a set of letter shapes, not its text.
+- **Pictures stay on a page's list when it is not certain what the page draws**: when
+  something on the page (a pattern, a special kind of font, a note's appearance, a
+  transparency mask) draws with the page's list instead of one of its own, or names its
+  picture in an unusual way. Leaving a picture out that is needed would damage the page;
+  that is the worse mistake.
+- **Lists that drawings inside a page name for themselves** (a letterhead drawn as a "form")
+  are left as they are.
+- **Documents edited with version 1.0 of this app** carry no note that something was taken
+  out. All their pages are handed on as the file is, as version 1.0 did. Some of their pages
+  are written from scratch like any others.
+- **What other programs took out** before the document came to this app is not known to it.
+  A copy of all pages is then the file as it is, with whatever history it has; a copy of
+  some pages is written from scratch and has none.
+- **The document's own file keeps its history** (see "Saving"). Only Save copy and Share
+  produce a file without it.
+- The title, author and other properties of the document go into every copy, also of one
+  page.
+
+**Should be tested**
+- The question: not asked for one page; the default; the fields start at the page on the
+  screen; choosing by tapping or typing; every kind of wrong entry; a range naming all pages;
+  the name suggested and the name of the shared file; turning the phone with the question
+  open.
+- A whole document nothing was taken from is the file itself; after each kind of removal it
+  is not, and holds none of what was removed – as bytes, packed or unpacked, and as text any
+  viewer can find; after undoing the removal it is the file itself again; adding (highlights,
+  pages) does not count as taking out.
+- Removals of an earlier session count as well.
+- Ranges: first page, last page, a middle run, one page; pages that inherit size, rotation
+  and resources; every kind of file; a long document; nothing of the other pages is in the
+  file, wherever a PDF can refer to a page from.
+- Pictures on shared lists: taken off when the page does not draw them, kept when it does,
+  left alone when uncertain.
+- What stays: the pages' content, size, rotation, highlights, links among them, bookmarks to
+  them, form fields on them; page numbering.
+- Refusals: a range of a protected document; an impossible range; verification failure (no
+  file left behind); a document whose pages cannot be told apart.
+- The document afterwards: unchanged, can be edited and undone.
+- The result in other PDF software, including that it is one clean file without history.
+
+**Tested today**
+- engine `ExportTest` (17 tests): `aDocumentFromWhichNothingWasTakenIsCopiedByteForByte`,
+  `addingToADocumentTakesNothingOutOfIt`, `afterAParagraphWasEditedTheCopyDoesNotHoldItsOldWording`,
+  `afterAHighlightWasRemovedTheCopyDoesNotHoldIt`, `afterAPageWasDeletedTheCopyHoldsNothingOfIt`,
+  `aPictureOfADeletedPageDoesNotStayOnAListAllPagesShare`,
+  `aPageDeletedInAnEarlierSessionIsLeftOutAsWell`,
+  `whenEverythingTakenOutIsBackTheFileItselfIsHandedOnAgain`, `aRangeOfPagesIsADocumentOfItsOwn`,
+  `rangesOfADocumentWhosePagesInheritFromThePageTree`, `everyKindOfDocumentCanBeWrittenFromScratch`,
+  `aRangeOfALongDocument`, `aPoolOfPicturesIsLeftAloneWhenItIsNotCertainWhatAPageUses`,
+  `aProtectedDocumentCanOnlyBeHandedOnWhole`, `aRangeThatDoesNotExistIsAMistakeOfTheCaller`,
+  `aCopyThatFailsVerificationIsNotHandedOut`, `theDocumentCanBeEditedAndUndoneAfterACopyWasMade`
+- "Is it really gone" is asked strictly in these tests: a word must not be in the file's
+  bytes, not in any of its data streams after unpacking them (whether or not anything still
+  refers to them), and not in any object the PDF library can reach, as plain text or as
+  UTF-16. The same helper must *find* the word in the document's own file, which shows that
+  it would notice.
+- app `PageRangeTest` (3 tests): `twoPageNumbersInOrderWithinTheDocumentAreARange`,
+  `anythingElseIsNotARange`, `aCopyIsNamedAfterTheDocumentAndThePagesItHolds`
+- app `DocumentViewModelTest`: `aCopyOfSomePagesHoldsThosePagesAndNothingOfTheOthers`,
+  `afterSomethingWasTakenOutACopyDoesNotHoldItButTheDocumentsOwnFileStillDoes`,
+  `saveAsKeepsTheFileAsItIsSoThatEditingAndUndoCanGoOnInIt`,
+  `sharingSomePagesNamesTheFileAfterThem`, `whenSomePagesCannotBeTakenOutTheReasonIsGiven`
+- device: `saveCopyAndShareAskWhichPagesAndHandOnOnlyThose` (the question for both buttons,
+  its default, a wrong entry explained, the pages and the suggested name kept in mind while
+  the system's screen is open, the files written for a range, for all pages and for the page
+  on the screen, opened again on the device), `aDocumentOfOnePageIsHandedOnWithoutAskingWhichPages`,
+  `aCopyMadeAfterAPageWasDeletedDoesNotHoldThatPage` (with the real renderer as the verifier;
+  Undo afterwards), `whatGoesByPageNumbersWaitsUntilAChangeToThePagesIsSaved`. The first of
+  these also turns the phone on its side with the question open: the question is still
+  there, a wrong entry is explained after scrolling to it, and a range is shared from there.
+- cross-check: every file written from scratch – qpdf finds no problems and **one revision
+  only** (one cross-reference table, no note, no leftover trailer entries); PDFium, MuPDF and
+  Poppler agree on the page count and the text of each page; PDFium draws every page pixel
+  for pixel like the page it is in the document; page sizes, numbering, bookmarks, links,
+  form fields, attachments and whether the file is tagged are as expected; and **the words
+  of what was left out are nowhere**: not in the bytes, not in any stream qpdf or MuPDF can
+  unpack (including objects nothing refers to), not in the text PDFium, MuPDF or Poppler
+  show for any page.
+- **Not automated:** the page numbers chosen with a screen reader (the code path is the
+  click on a field; it was not driven by TalkBack); whether a signature in a byte-for-byte
+  copy still verifies in signing software (the bytes are equal, which is what a signature
+  needs; no real signature is among the fixtures); files from programs that keep page
+  content in places PDF does not define.
+
+---
+
+## 11. Sign: a picture of your signature
+
+**What it does.** **Sign** in the tool bar puts a picture of the user's signature on the page
+wherever the page is tapped, as often as wanted.
+
+- *The first time*, "Your signature" asks for a picture: a photo of the signature on white
+  paper, a scan, or an image file, chosen in the system's file screen. The app takes the
+  paper away, shows what is left on a white sheet, and **Use** keeps it for next time.
+- *While signing*, the tool bar makes room for **Smaller · Larger · Undo · Signature · Done**
+  and a line that says "Tap where your signature should go (size 5 of 8)". Every tap on a
+  page places the signature with its middle at that spot. Scrolling and pinching work as
+  always, so several places on several pages can be signed one after the other.
+- **Smaller** and **Larger** change the size for what is placed next – and place the
+  signature that was placed last again in the new size, as long as nothing else was done
+  since. That is how a signature is fitted to its line: tap, look, adjust.
+- **Undo** takes the last signature away again. **Done**, the Sign button or Back end
+  signing. **Signature** opens "Your signature" again, to choose another picture or to
+  **remove** the kept one **from this device**.
+
+**Decisions**
+- **A picture, and it says so.** What was asked for is a signature *image* that is placed by
+  tapping. That is not a digital signature made with a certificate, which proves who signed
+  and that nothing was changed afterwards; the dialog says so in as many words, so that
+  nobody takes one for the other.
+- **The signature becomes part of the page**, as if it had been printed there – not a stamp
+  or note laid on top (an annotation). Every PDF program shows and prints what is on a page;
+  annotations are shown by some, hidden by others (Android's own renderer among them, see
+  "Opening and viewing") and can be moved or deleted with a slip of the finger in many
+  editors.
+- **Nothing that is in the file is rewritten.** The page gets one small addition behind its
+  content that draws the picture. The picture itself is stored once per document, however
+  often it is placed: a second signature costs a few hundred bytes. This also holds across
+  days – the app keeps the signature as the very pixels it places, so the document
+  recognises the picture it already has.
+- **Whatever the page left open is closed first.** Programs that write PDFs need not tidy up
+  at the end of a page, and many leave the page scaled, mirrored, clipped or inside a layer.
+  A picture simply added behind that would come out small, upside down, cut off or not at
+  all. So unless the page's content demonstrably leaves nothing behind, it is bracketed off
+  before the picture is drawn. **A page where that cannot be done safely is not signed**
+  ("A signature cannot be added to this page…"): content that is out of balance in a way
+  that would make bracketing it change how the page itself looks, or that cannot be read.
+- **Upright as the reader sees the page.** On a page that is shown turned (scans often are)
+  the signature is upright on the screen, which in the page's own terms means turned the
+  other way.
+- **Where it goes:** its middle where the page was tapped – or as near to that as the edges
+  allow, because a signature is always on the page whole.
+- **Eight sizes, measured against the page**, not the screen: from a tenth to just under
+  half of the page's shorter side, each step a quarter more; on A4 or Letter from about 2 cm
+  to about 10 cm wide. It starts at about 5 cm, the size of a signature written with a pen.
+  A picture that is tall for its width (initials, a seal) is limited by its height instead:
+  45 % of that width. The size last used is remembered.
+- **A size is tried on the page, not in a preview.** Smaller and Larger take the last
+  signature back and place it again at the same spot. In the document that is one signature,
+  not two, and one Undo removes it. Only the signature placed *last* follows the size, and
+  only until something else is done; earlier ones stay as they are.
+- **A tap counts at once while signing.** Outside Sign the app waits a moment after a tap to
+  see whether a second one follows (double tap edits a paragraph). While signing there is
+  nothing to wait for; and the second of two quick taps is taken for a slip, not for a wish
+  to sign twice in the same place. Sign and Select switch each other off.
+- **A tap that comes while the signature before it is still being saved is not lost**; it is
+  dealt with when the save is through.
+- **Taking the paper away.** A photo of a signature is a grey sheet under uneven light, not
+  black on white. The app works out what the paper looks like at every spot from the
+  brightest surroundings, divides the photo by that – which turns shadows and warm lamp light
+  into even white – and makes everything see-through that is about as light as its
+  surroundings. Ink keeps its own colour (blue stays blue), with the tint of the light taken
+  out. The soft edge of a pen stroke becomes ink that covers partly, not a grey rim, so the
+  signature sits on coloured or printed ground as ink would. How much unevenness counts as
+  "paper" is read off each photo, so a grainy photo taken in poor light loses its grain too.
+- **The switch "Remove the paper around it"** is on for photos and scans. A picture that is
+  see-through already (a signature saved as a PNG without background) is used as it is and
+  the switch starts off. Switching it off for a photo places the photo as a rectangle, paper
+  and all – for a stamp on coloured paper, say, where the paper belongs to it.
+- **The picture is cut down to the signature** (with a little air around it), so that the
+  tap is the middle of the ink and not of a mostly empty photo, and is made no larger than
+  1,200 pixels on its longer side: enough for print at every size offered.
+- **Photos are read the right way up.** A phone camera stores a photo as its sensor saw it
+  and adds a note saying how to turn it. Android 9 and later follow the note themselves; on
+  Android 7 and 8 the app reads it (`JpegOrientation`, a few dozen lines of its own rather
+  than a library, and not the system's older reader, which Android's tooling warns against).
+- **The signature is kept on this device only**: one file in the app's private storage, which
+  other apps cannot read and which is in no backup and no transfer to a new phone (see
+  "Opening and viewing"). It leaves the device only inside documents the user signs and hands
+  on. **Remove from this device** deletes it; signatures already placed in documents stay
+  there. If it cannot be kept (storage full), it can still be used for now, and a message
+  says so.
+- **Checked like every edit, and for being visible.** Before a signature counts as placed
+  the engine reads the page again – every letter must be where it was – and Android's
+  renderer draws the page before and after: outside the signature's box nothing may differ,
+  and **inside the box the page must now look like the page as it was with the signature
+  laid over it**. A signature that would be in the file but not on the screen is refused and
+  the document is not changed.
+- **"Looks like" is measured, with room for how renderers differ.** No two renderers turn a
+  picture into the same pixels, and each puts it on whole pixels, up to a pixel from where
+  it was asked for. So the part of the page with the signature is drawn large – 800 pixels
+  on its longer side, whatever the size of the signature – and what is compared is not
+  single pixels but the amount of ink in every square of 16 × 16 pixels, wherever the
+  square lies. The answer is a share of the signature: 0 % is exactly as expected, 100 % is
+  "not there", more is "something else is there". **30 % is the most that still counts as
+  shown** – in plain words, nearly a third of the ink may be missing or misplaced.
+  A signature that is drawn as it should be measures 10 % or less with Android's renderer
+  on the versions tested, and 14 % or less with the three desktop renderers of the
+  cross-check. A signature with a third of it hidden measures 33 % or more; one that is
+  mirrored, upside down, in another size or a couple of points off measures far more
+  (TESTING.md → "What renderers make of a placed picture").
+- **A pixel's benefit.** If a signature is further off than that exactly where it was
+  placed, the best fit within one pixel of there counts. That is for one case: a thin stroke
+  placed right beside a printed line – signing on the line is what people do. A renderer
+  that puts the picture one pixel lower draws that stroke *on* the line, where dark ink
+  adds nothing to the page that a comparison could see.
+- **Where the phone draws the page, not only where the file says.** Android's renderer
+  counts the size of a page in whole points. A4 is 595.28 × 841.89 points; Android calls it
+  595 × 841. Android 7 draws the page true to size all the same and leaves the fraction off
+  the edge. Android 14 draws it fitted into those whole points: everything a fraction of a
+  percent smaller, which in the bottom right corner of the page is most of a point up and
+  to the left of where the file says. Nobody sees that on a screen. A check
+  that looks at eight pixels to the point does: it is seven pixels, in the corner where
+  signatures go. Which way a given phone draws cannot be asked of it, so the check looks in
+  both places – fitted into the size the renderer reports, and true to size – and a
+  signature found in either is shown. It is measured in both every time, and the place
+  where it fits best is the one that counts.
+- **Form fields, stamps and notes lie on top of a page**, in every PDF program that shows
+  them, so a signature placed under one is covered there. The app looks at what the
+  document has at the spot:
+  - *something this device draws* (filled-in form fields on Android 15 and later): the reader
+    sees it. If it hides the signature, the check above refuses the edit and the message
+    names the reason ("Your signature would not show here: the PDF has a form field at this
+    spot. Nothing was placed.");
+  - *something this device does not draw* (stamps and notes everywhere, form fields before
+    Android 15): the signature looks fine here and may be covered elsewhere. It is placed,
+    and a warning with an **Undo** button says so ("Careful: at this spot the PDF has a
+    stamp, which this app cannot display. Other PDF apps may show that on top of your
+    signature."). Adjusting the size at the same spot does not repeat the warning unless the
+    signature now reaches something new.
+  - A form field that is empty and has neither frame nor background draws nothing and
+    covers nothing; signing on the line of such a field is the normal case and needs no
+    warning.
+- **Protected (encrypted) documents are not signed** – view-only, as everywhere.
+- **A document that cannot be written to** (a mail attachment) is signed in the app's copy;
+  the banner says the change is not in the original, and "Save as…" stores it.
+- **Handing on.** Adding a signature takes nothing out of the document, so Save copy and
+  Share still hand on the file as it is (feature 10). A signature that was undone is not in
+  the file any more: Undo cuts it off (feature 7).
+- **Adding to a document that carries a digital signature** leaves that signature's bytes
+  alone, like every edit here; signing software will report, correctly, that the document
+  was changed after it was signed.
+
+**Assumptions**
+- The photo shows **dark ink on light paper, and more paper than ink**. Then at least half
+  of the picture is paper, and its middle pixel by darkness tells how dark paper gets.
+  A picture of light ink on a dark ground gives "No signature was found in that picture" –
+  or is used as it is with the switch off.
+- **What taking the paper away cannot do:**
+  - a pen stroke that runs along the very edge of the photo is lost (the app assumes that
+    what touches the edge goes on beyond it – a shadow, the table – which is what keeps the
+    edge of a shadow from being taken for ink);
+  - where a stroke crosses the *sharp, slanting* edge of a shadow, a few pixels of the
+    stroke come out lighter, by no more than the shadow was dark. Shadows in real photos
+    have soft edges, where this is too small to see. The tests use a hard edge and count the
+    pixels (20 of about 5,100 in the stroke);
+  - a filled shape wider *and* taller than roughly a tenth of the photo (a solid logo, a
+    block of ink) is taken for a dark patch of paper in its middle and comes out hollow.
+    Signatures and stamps are made of lines, however thick the pen;
+  - lines printed on the paper (ruled or squared paper) are ink to the app.
+- **One signature is kept.** Initials *and* a signature, or the signatures of two people,
+  mean choosing another picture in between.
+- **A signature can only be taken off again with Undo, in the session it was placed in.**
+  Afterwards it is part of the page; this app has no tool that removes page content.
+- **Any picture can be placed** – the app does not judge whether it shows a signature. With
+  the switch off this also places a coloured stamp or a logo.
+- **Drawing a signature with a finger and taking the photo from inside the app are not
+  offered.** The first gives a poorer signature than pen and paper; the second would need
+  the camera permission, and the app asks for none. The system's file screen shows photos
+  already taken.
+- Pictures are read at no more than 1,600 pixels on their longer side. Working on one takes
+  roughly 50 MB for a moment; if the device cannot give the app that, the picture is
+  reported as unreadable and nothing else is affected.
+- The app cannot know what *other* programs draw on top of page content beyond what PDF
+  defines (form fields, stamps, notes, drawings). A viewer with its own overlays could cover
+  a signature without the app having warned.
+- A file's identifier (a number PDF keeps in the file's last lines) changes with every
+  save. A signature placed again in a size it had before therefore gives the same file *but
+  for that number* – which is how the tests compare.
+- **The check sees a signature that is missing or largely hidden, not one with an edge
+  covered.** With the limit at 30 %, a signature of which a fifth is hidden still counts as
+  shown. What is on the screen is what the phone's renderer draws, so the user sees such a
+  signature exactly as it is; the check is there for what the user cannot be expected to
+  work out – why nothing, or only half of something, appeared.
+- **A renderer lays out a page in one of two ways**: true to its size, or fitted into the
+  whole points it reports. Those are the two Android has been seen to do. A renderer that
+  did a third thing would have small signatures refused near the far corner of pages whose
+  size is not whole points ("The picture would not show…") – annoying, and visible at once,
+  but no document would be harmed.
+- **The check costs time**: the page is drawn four times (twice whole, twice the part with
+  the signature) and compared, on a page whose size is not whole points in two places. On
+  the emulators used for testing – which run without hardware acceleration and are many
+  times slower than a phone – placing a signature took 3.7 seconds on average on Android 7
+  (at most 10.8) and 5.9 seconds on Android 14 (at most 13.5). No real phone has been timed
+  (see "Not automated").
+
+**Should be tested**
+- The engine: the picture is where it was asked for, in its proportions, whole on the page,
+  upright on turned and cropped pages; nothing else on the page changes, in the file or as
+  drawn; pages that leave something open; pages without content; pages that cannot be added
+  to; every kind of document; the picture stored once; colour and opacity kept exactly;
+  wrong input; undo to the byte; what lies on top is reported; protected documents; text on
+  a signed page can still be selected, highlighted and edited.
+- Taking the paper away: uneven light, coloured light, shadows, grain, thick and thin
+  strokes, light strokes; nothing of the paper left, nothing of the ink lost; the colour of
+  the ink; edges; pictures that are see-through already; pictures without a signature; large
+  pictures.
+- Reading pictures on real devices: every orientation a camera can note, large pictures,
+  see-through pictures, files that are no pictures.
+- Keeping the signature: comes back exactly; replaced; removed; a damaged file; a full
+  device.
+- The app: the first use; choosing, the preview, the switch, errors; tapping; the user's
+  file after each step; sizes and placing again; warnings and refusals; read-only and
+  protected documents; Undo; leaving Sign; the screen (bar, hint, buttons enabled or not) –
+  also on a narrow phone and with large text.
+- The check that the picture shows: accepted on every kind of page with the device's real
+  renderer, in every size, for broad strokes and for the thin lines of a pen, on plain
+  paper, over print and along a printed line, in the far corner of pages whose size is not
+  a whole number of points; no size and no place on the pixels that stands out; refused
+  when the picture is missing, elsewhere, mirrored, upside down, resized, another picture,
+  or partly covered.
+- The result in other PDF software.
+
+**Tested today**
+- engine `ImagePlacementTest` (19 tests): `aPictureIsDrawnWhereItWasPlacedAndNothingElseChanges`,
+  `thePictureIsUprightOnPagesThatAreShownTurnedOrCropped` (also on A4 pages, whose size is
+  not a whole number of points, and in their far corner),
+  `whateverThePageLeftOpenIsClosedBeforeThePictureIsDrawn`, `aPageWithoutAnyContentTakesAPicture`,
+  `aPageThatCannotBeAddedToSafelyIsLeftAsItIs`, `theSamePictureIsStoredOnceHoweverOftenItIsPlaced`,
+  `colourAndOpacityAreStoredAsTheyWereGiven`, `aPictureStaysOnThePageWhole`,
+  `aPictureMustBeWhatItSaysItIs`, `undoTakesThePictureAwayAndTheFileIsAsItWas`,
+  `whatAStampOrAFilledInFieldWouldCoverIsReported`, `aFormFieldThatDrawsNothingCoversNothing`,
+  `whatLiesOnTopIsFoundOnTurnedPagesAndInDamagedLists`,
+  `aProtectedDocumentAndAPageThatIsNotThereAreRefused`,
+  `theVerifierIsToldWhereThePictureIsAndCanRefuseIt`, `everyKindOfDocumentTakesAPicture`,
+  `aLargePictureOfFineLinesIsDrawnMuchSmallerInEverySize` (a 1,200-pixel picture of thin pen
+  lines in each of the app's eight sizes – what a real signature is, and the hard case for
+  whoever draws it: the picture is shrunk to between a seventh and two thirds – and twelve
+  times on ruled paper, its long stroke a little further across a printed line each time),
+  `textOnASignedPageCanStillBeEditedHighlightedAndSignedAgain`,
+  `aSignedDocumentIsHandedOnAsItIsAndItsPagesKeepThePicture`
+- app `SignaturePictureTest` (9 tests), on made-up photos with a known answer (a stroke of
+  known shape and colour under fading, tinted light, a shadow and grain):
+  `thePaperGoesAndTheInkStaysWhateverTheLight`, `whatIsMadeLooksLikeThePhotoOnEvenPaper`,
+  `aGrainyPhotoLeavesNoSpecks`, `aThickMarkerOnASmallPictureHasNoHoles`,
+  `whatCannotBeSeenTakesTheColourOfTheInkBesideIt`, `aPictureThatIsSeeThroughAlreadyIsUsedAsItIs`,
+  `aPhotoCanAlsoBeUsedWithItsPaper`, `aPictureWithoutASignatureGivesNone`,
+  `aLargePictureIsMadeSmallerAndKeepsItsShape`
+- app `JpegOrientationTest` (4 tests): `theOrientationIsReadWhicheverWayTheCameraWroteIt`,
+  `aStreamThatDeliversLittleAtATimeIsReadJustTheSame`, `withoutANoteThePictureIsAsItIs`,
+  `aFileThatIsNotWhatItClaimsDoesNoHarm` (cut-off files, offsets that lead nowhere, random
+  bytes)
+- app `SignatureStoreTest` (5 tests): `whatIsKeptComesBackExactly`,
+  `aNewSignatureTakesThePlaceOfTheOldOne`, `forgettingRemovesTheFile`,
+  `aFileThatIsNotASignatureIsAsGoodAsNone`, `whenItCannotBeKeptThatIsSaidAndWhatWasKeptStays`
+- app `SigningTest` (16 tests), with the real engine, the real store and the real paper
+  removal: `signAsksForASignatureFirstAndAPhotoOfOneBecomesIt`,
+  `aPictureThatIsSeeThroughAlreadyIsTakenAsItIs`,
+  `aPictureThatCannotBeReadOrShowsNoSignatureIsExplained`,
+  `aPictureChosenWhileTheAppWasComingBackIsShownAllTheSame`,
+  `whenTheSignatureCannotBeKeptItCanStillBeUsedNow`,
+  `aTapPlacesTheSignatureThereAndItIsSavedInTheUsersFile`,
+  `aDocumentThatCannotBeWrittenToKeepsTheSignatureInTheAppUntilItIsSavedElsewhere`,
+  `smallerAndLargerPlaceTheLastSignatureAgainInThatSize`, `onlyTheSignaturePlacedLastFollowsTheSize`,
+  `aSignatureUnderSomethingThisDeviceDoesNotShowComesWithAWarning`,
+  `whatThisDeviceShowsOnTopNeedsNoWarning`,
+  `whereTheSignatureWouldNotShowNothingIsPlacedAndTheReasonIsGiven`,
+  `whenASignatureCannotBePlacedAgainInAnotherSizeThatIsSaid`,
+  `aProtectedDocumentAndAPageThatCannotBeAddedToAreNotSigned`,
+  `theSignatureIsKeptOnTheDeviceUntilItIsRemoved`, `signingAndSelectingTextExcludeEachOther`
+- app `RenderComparisonTest`: `aPictureLaidOverAPageMixesWithWhatWasThere`,
+  `aPictureDrawnWhereItWasPlacedIsRecognisedHoweverTheRendererScalesIt`,
+  `aPictureThatIsMissingMisplacedTurnedOrCoveredIsNot`, `whereNothingCanBeToldNothingIsClaimed`,
+  and with a signature as a pen writes it (thin loops, a long stroke underneath):
+  `aSignatureOfThinLinesIsRecognisedWhereverItFallsOnThePixels`,
+  `aSignatureIsAsCloseInOneSizeAsInTheNext` (60 sizes half a pixel apart, each drawn on whole
+  pixels and half a pixel beside), `aLineBesideAPrintedLineIsFoundAPixelFurtherOn`,
+  `aPageThatIsNotWholePointsIsLookedAtBothWaysARendererMayDrawIt`,
+  `aSignatureInTheCornerOfAnA4PageIsFoundWhicheverWayTheRendererDrawsThePage` (and one that
+  is in neither place is not),
+  `aPictureIsMeasuredWhereItFitsBestAndNotInTheFirstPlaceThatWillDo` (where the two places
+  are two pixels apart and the signature would pass in either; and looking a pixel around
+  when it is close enough in neither),
+  `aSignatureThatIsTurnedMovedResizedOrPartlyHiddenIsNotThatSignature`
+- app `PdfPagesViewTest.whileSigningATapCountsAtOnceAndASecondQuickTapNotAtAll`
+- device: `signPlacesTheSignatureWhereThePageIsTappedAndUndoTakesItAway` (the whole way
+  through the screen: the dialog, the system's file screen, the switch, Use, two taps, the
+  ink and the paper around it read off the screen pixel by pixel, Larger and Smaller, a
+  double tap, Larger after an Undo (which leaves the page alone), turning the phone, Undo,
+  Done, removing the signature),
+  `aSignatureIsUprightOnPagesThatAreShownTurnedAndIsKeptForTheNextTime`,
+  `aSignatureUnderSomethingThisDeviceDoesNotShowComesWithAWarningOrIsNotPlaced`,
+  `aPhotoOfASignatureIsReadTheRightWayUpAndItsPaperIsTakenAway` (the device's own picture
+  readers with all eight orientations a camera can note, a large photo, a half see-through
+  PNG, files that are no pictures; and how long the paper takes),
+  `theSaveVerifierSeesAPlacedPictureAndRefusesOneThatDoesNotShowAsItShould` (the real
+  renderer on every kind of fixture: a broad signature, a photo, and a signature of thin pen
+  lines in all eight sizes, small in the bottom right corner of every page, and across the
+  lines of ruled paper. The distances measured are written down and must stay under three
+  quarters of the limit; so is how long a placement takes and which way the device lays
+  out a page that is not whole points in size – it must be one way throughout. Six false
+  claims are refused),
+  `theToolsFitOnANarrowPhoneAndInAnotherTextSize`
+- cross-check: for every file with a picture placed – qpdf finds no problems; the original
+  is an untouched prefix; and the file is cut back to what it was before and after each
+  picture, and **PDFium, MuPDF and Poppler each draw the later page, inside the picture's
+  box, like the earlier page with the picture laid over it, and outside the box pixel for
+  pixel as before** – measured the way the app measures it, so that the figures (printed per
+  renderer, and listed in TESTING.md) say something about the app's limit.
+- **Not automated:** choosing a picture in the system's file screen (opened and left again
+  where the device has one; the choice is then handed to the app as that screen would);
+  photos from real cameras – all photos in the tests are made up, with light, shadow and
+  grain put in on purpose, so that the right answer is known; picture formats other than
+  JPEG and PNG; how a signature *looks* at each size (by eye, from the screenshots the
+  device tests write); other apps drawing a stamp over a signature (the warning is tested,
+  the other app is not); how long signing takes on a real phone (timed on emulators only,
+  which are far slower); how the renderers of the Android versions between those tested
+  lay out a page (the check allows for both ways seen, see "Where the phone draws the
+  page").
+
+> **Regression note.** The screenshots of the first on-device run showed the warning for a
+> signature under a stamp cut off after two lines: "Careful: at this spot the PDF has a
+> stamp, which this app cannot display. Other PDF …". Android's message bar does that to any
+> text that needs more room, and the sentence it dropped was the one that mattered. The test
+> had passed, because it asked whether the text was on the screen, and as far as Android is
+> concerned it was. Messages are now shown whole (up to eight lines), and the two longest
+> stay for ten seconds instead of six. The notice a document opens with when it has content
+> the app cannot show had the same fault since version 1.0.1, unnoticed: where it names
+> several kinds ("…filled-in form fields, notes and stamps…") it needs three lines on an
+> ordinary phone, and its last words, "a page may look empty", were dropped. Guarded by
+> `aSignatureUnderSomethingThisDeviceDoesNotShowComesWithAWarningOrIsNotPlaced` and
+> `theToolsFitOnANarrowPhoneAndInAnotherTextSize`, which now read the message bar's own
+> layout: every character laid out, nothing replaced by an ellipsis, all lines inside the
+> bar – on an ordinary phone, a narrow one, and in large print.
+>
+> **Regression note.** The check that a signature shows first compared the two drawings in
+> the cells of a fixed grid, 8 × 8 pixels each. A test with a signature as a pen writes it –
+> thin loops and a long stroke underneath, which the broad test picture used until then was
+> not – measured 23 %, 27 % and 30 % with the three renderers of the cross-check: at the
+> limit, for a signature that was drawn perfectly well. The cause was the grid. A renderer
+> puts a picture on whole pixels, about half a pixel from where it is expected; a long thin
+> line on the border between two rows of cells is then in the upper row for the one and in
+> the lower row for the other, and counts as missing here and as something else there.
+> Whether a signature hit that case depended on nothing but the size it was drawn in. On a
+> phone, a real signature in an unlucky size would have been refused with "The picture
+> would not show…". The comparison now sums over every square of 16 pixels, not over the
+> cells of a grid, on a drawing of a fixed size. Guarded by
+> `RenderComparisonTest.aSignatureIsAsCloseInOneSizeAsInTheNext` (sixty sizes half a pixel
+> apart: at most 8 % now; against the old comparison the test fails with "furthest off:
+> 0.28 at 495 pixels wide"), `aSignatureOfThinLinesIsRecognisedWhereverItFallsOnThePixels`
+> and `aLineBesideAPrintedLineIsFoundAPixelFurtherOn`, by the thin-pen signatures of
+> `ImagePlacementTest.aLargePictureOfFineLinesIsDrawnMuchSmallerInEverySize`, which the
+> cross-check measures with three renderers, and on devices by `theSaveVerifierSees…`.
+>
+> **Regression note.** The first run of that device test with the new comparison measured
+> 38 % for a thin-pen signature on a page written by Chromium – accepted only because a
+> pixel around is looked at – where desktop PDFium, the same renderer, had measured 11 %.
+> The page is 595.92 × 842.88 points. Android reports that as 595 × 842 and, on Android 14,
+> draws the page fitted into it; at the place of that signature this is 2.6 pixels of the
+> check, and in the bottom right corner 7. A small signature in that corner of an A4 page –
+> the most likely thing anyone does with this feature – would have been refused. It was
+> measured with a black block placed at a known spot, its edges read off Android's drawing:
+> 6.2 to 6.8 pixels from where the file says, where "fitted into whole points" predicts 6.1
+> to 6.9, and none on a page of 612 × 792 points. The check now also looks where a renderer
+> that fits the page draws the signature. Guarded by
+> `RenderComparisonTest.aSignatureInTheCornerOfAnA4PageIsFoundWhicheverWayTheRendererDrawsThePage`
+> and `aPageThatIsNotWholePointsIsLookedAtBothWaysARendererMayDrawIt`, by a new fixture,
+> `a4_turned.pdf` (A4 pages upright, turned each way and cropped), and on devices by
+> `theSaveVerifierSees…`, which now signs small in the bottom right corner of every page.
+> The first comparison, at two pixels to the point, had been too coarse to show it: its
+> largest value, 16 %, had been at just such a spot.
+>
+> **Regression note.** The first run on Android 7 – once its turned pages were put right
+> (see "Opening and viewing") – measured 24 % for thin-pen signatures in the upper half of
+> a letter on A4, where Android 14 had measured under 10 % for the same ones. All were
+> accepted; the limit is 30 %. Android 7, it turned out, had drawn every one of them exactly
+> where the file says. It was the check that looked somewhere else. Android 7 draws a page
+> that is not whole points in size true to size, Android 14 fitted into whole points, and
+> the check looked in the "fitted" place first and took the first place in which the picture
+> was close enough. In the corner of a page the two places are seven pixels apart, and only
+> the right one will do. In the middle of a page they are a pixel or two apart, and a
+> signature passes in the wrong one, measured as a quarter off. Nothing wrong was accepted
+> because of it – but a signature that Android 7 had drawn a little less exactly than these
+> would have been refused there for no reason, and the figures the limit rests on were not
+> the device's. The check now measures the picture in both places every time and takes the
+> one where it fits best, and remembers nothing from one signature to the next; on the same
+> pages Android 7 measures at most 7.4 %. Guarded by
+> `RenderComparisonTest.aPictureIsMeasuredWhereItFitsBestAndNotInTheFirstPlaceThatWillDo`
+> (a thin-pen signature two pixels from the other place: 17 % there, 4 % where it is) and
+> on devices by `theSaveVerifierSees…`, whose rule that honest signatures stay under three
+> quarters of the limit is what failed.
+
+---
+
 ## About and open-source licences
 
-Not one of the six features; it is there because the app contains other people's work.
+Not one of the numbered features; it is there because the app contains other people's work.
 
 **What it does.** The menu's **About** shows the app's name and version and what it is built
 with. **Open-source licences** opens the full licence texts of every library and font inside

@@ -1,16 +1,20 @@
 package io.github.legacylive88.simplepdfs
 
+import android.annotation.SuppressLint
 import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.view.LayoutInflater
+import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
 import android.widget.TextView
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.enableEdgeToEdge
@@ -25,6 +29,7 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.isVisible
 import androidx.core.view.updateLayoutParams
 import androidx.core.view.updatePadding
+import androidx.core.widget.doAfterTextChanged
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
@@ -34,7 +39,11 @@ import com.google.android.material.snackbar.Snackbar
 import io.github.legacylive88.simplepdfs.databinding.ActivityMainBinding
 import io.github.legacylive88.simplepdfs.databinding.DialogEditParagraphBinding
 import io.github.legacylive88.simplepdfs.databinding.DialogLicencesBinding
+import io.github.legacylive88.simplepdfs.databinding.DialogPagesBinding
+import io.github.legacylive88.simplepdfs.databinding.DialogSignatureBinding
+import io.github.legacylive88.simplepdfs.doc.PageRange
 import io.github.legacylive88.simplepdfs.pdfcore.ParagraphInfo
+import io.github.legacylive88.simplepdfs.pdfcore.StampImage
 import io.github.legacylive88.simplepdfs.view.PdfPagesView
 import kotlinx.coroutines.launch
 import java.io.File
@@ -53,15 +62,49 @@ class MainActivity : AppCompatActivity(), PdfPagesView.Listener {
     private var systemBottom = 0
     private var shown: UiState? = null
     private var attachedDocument: Uri? = null
-    private var saveAsAdopts = false
     private var editor: EditorDialog? = null
+    private var pagesDialog: PagesDialog? = null
+    private var signatureDialog: SignatureDialog? = null
+
+    /** Whether the question "all pages, or only some?" is on the screen. */
+    internal val askingWhichPages: Boolean get() = pagesDialog != null
+
+    /** Whether "Your signature" is on the screen. */
+    internal val showingSignature: Boolean get() = signatureDialog != null
+
+    /** What the reader asked for while a change was still being saved; see [onceSaved]. */
+    private var whenSaved: (() -> Unit)? = null
+
+    // What the reader asked for before one of the system's file screens was opened. Android may
+    // restart the app while such a screen is showing, so these are kept in the saved state.
+
+    /** The copy being saved becomes the document's own file ("Save as…"). */
+    internal var saveAsAdopts = false
+
+    /** The pages chosen for the copy being saved (counted from 0); null for all of them. */
+    internal var copyPages: IntRange? = null
+
+    /** The page the PDF being chosen will be added after (counted from 0); -1 when none is. */
+    internal var addAfterPage = -1
 
     private val pickDocument = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) vm.open(uri, persist = true)
     }
 
     private val createCopy = registerForActivityResult(ActivityResultContracts.CreateDocument("application/pdf")) { uri ->
-        if (uri != null) vm.saveCopyTo(uri, adopt = saveAsAdopts)
+        val pages = copyPages
+        copyPages = null
+        if (uri != null) vm.saveCopyTo(uri, adopt = saveAsAdopts, pages = if (saveAsAdopts) null else pages)
+    }
+
+    private val pickAddition = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        val after = addAfterPage
+        addAfterPage = -1
+        if (uri != null && after >= 0) vm.addPdfAfter(after, uri)
+    }
+
+    private val pickSignature = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) vm.choosePicture(uri)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -79,6 +122,7 @@ class MainActivity : AppCompatActivity(), PdfPagesView.Listener {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 launch { vm.state.collect { render(it) } }
                 launch { vm.events.collect { handle(it) } }
+                launch { vm.signatureDraft.collect { showSignature(it) } }
             }
         }
 
@@ -86,10 +130,17 @@ class MainActivity : AppCompatActivity(), PdfPagesView.Listener {
 
         if (savedInstanceState == null) {
             handleIntent(intent)
-        } else if (vm.state.value.phase == Phase.EMPTY) {
-            // The process was killed while a document was open: open it again.
-            val uri = savedInstanceState.getString(KEY_URI)?.let(Uri::parse)
-            if (uri != null) vm.open(uri, persist = false)
+        } else {
+            saveAsAdopts = savedInstanceState.getBoolean(KEY_SAVE_ADOPTS, false)
+            copyPages = savedInstanceState.getIntArray(KEY_COPY_PAGES)?.takeIf { it.size == 2 }?.let { it[0]..it[1] }
+            addAfterPage = savedInstanceState.getInt(KEY_ADD_AFTER, -1)
+            if (vm.state.value.phase == Phase.EMPTY) {
+                // The process was killed while a document was open: open it again. A file
+                // chosen in the meantime is handed over right after this; the view model
+                // holds it back until the document is there.
+                val uri = savedInstanceState.getString(KEY_URI)?.let(Uri::parse)
+                if (uri != null) vm.open(uri, persist = false)
+            }
         }
     }
 
@@ -111,10 +162,16 @@ class MainActivity : AppCompatActivity(), PdfPagesView.Listener {
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         vm.currentUri?.let { outState.putString(KEY_URI, it.toString()) }
+        outState.putBoolean(KEY_SAVE_ADOPTS, saveAsAdopts)
+        copyPages?.let { outState.putIntArray(KEY_COPY_PAGES, intArrayOf(it.first, it.last)) }
+        outState.putInt(KEY_ADD_AFTER, addAfterPage)
     }
 
     override fun onDestroy() {
         editor?.dismiss()
+        pagesDialog?.dismiss()
+        // only the window goes; what it showed stays with the view model and comes back with the next screen
+        signatureDialog?.close()
         b.pages.release()
         super.onDestroy()
     }
@@ -156,6 +213,8 @@ class MainActivity : AppCompatActivity(), PdfPagesView.Listener {
         b.toolbar.setOnMenuItemClickListener { item ->
             when (item.itemId) {
                 R.id.menu_open -> openPicker()
+                R.id.menu_add_pdf -> onceSaved { pickPdfToAdd() }
+                R.id.menu_delete_page -> onceSaved { confirmDeletePage() }
                 R.id.menu_close -> vm.closeDocument()
                 R.id.menu_about -> showAbout()
                 else -> return@setOnMenuItemClickListener false
@@ -166,13 +225,12 @@ class MainActivity : AppCompatActivity(), PdfPagesView.Listener {
 
         // Feature 5: select
         b.toolSelect.setOnClickListener { vm.toggleSelectMode() }
-        // Feature 4: zoom
-        b.toolZoomIn.setOnClickListener { b.pages.zoomIn() }
-        b.toolZoomOut.setOnClickListener { b.pages.zoomOut() }
+        b.toolSign.setOnClickListener { vm.toggleSignMode() }
+        b.toolUndo.setOnClickListener { vm.undo() }
         // Feature 1: save copy
-        b.toolSaveCopy.setOnClickListener { askWhereToSave(adopt = false) }
+        b.toolSaveCopy.setOnClickListener { onceSaved { askWhichPages(forShare = false) } }
         // Feature 2: share
-        b.toolShare.setOnClickListener { vm.share() }
+        b.toolShare.setOnClickListener { onceSaved { askWhichPages(forShare = true) } }
         // Feature 3: show / hide tools
         b.toolHide.setOnClickListener { vm.setToolsVisible(false) }
         b.showTools.setOnClickListener { vm.setToolsVisible(true) }
@@ -182,7 +240,14 @@ class MainActivity : AppCompatActivity(), PdfPagesView.Listener {
         b.selRemoveHighlight.setOnClickListener { vm.removeHighlightFromSelection() }
         b.selDone.setOnClickListener { vm.clearSelection() }
 
-        b.bannerSaveAs.setOnClickListener { askWhereToSave(adopt = true) }
+        // Sign. A size is changed once the signature that is being placed right now is there.
+        b.signSmaller.setOnClickListener { onceSaved { vm.resizeSignature(larger = false) } }
+        b.signLarger.setOnClickListener { onceSaved { vm.resizeSignature(larger = true) } }
+        b.signUndo.setOnClickListener { vm.undo() }
+        b.signPicture.setOnClickListener { vm.editSignature() }
+        b.signDone.setOnClickListener { vm.stopSigning() }
+
+        b.bannerSaveAs.setOnClickListener { askWhereToSave(adopt = true, pages = null) }
     }
 
     private val backCallback = object : OnBackPressedCallback(false) {
@@ -190,6 +255,7 @@ class MainActivity : AppCompatActivity(), PdfPagesView.Listener {
             val s = vm.state.value
             when {
                 s.selectMode != SelectMode.OFF || s.selection != null -> vm.clearSelection()
+                s.signMode -> vm.stopSigning()
                 !s.toolsVisible -> vm.setToolsVisible(true)
             }
         }
@@ -203,11 +269,57 @@ class MainActivity : AppCompatActivity(), PdfPagesView.Listener {
         }
     }
 
-    private fun askWhereToSave(adopt: Boolean) {
+    /**
+     * Runs [action] now, or as soon as the change that is being saved right now is through.
+     *
+     * Everything that goes by page numbers is started this way: "this page", "pages 2 to 4".
+     * While pages are being deleted, added or brought back by Undo, the numbers on the screen
+     * are still the old ones, and an action that took them at their word would hit other pages
+     * than the reader meant. Waiting costs a moment and the tap is not lost.
+     */
+    private fun onceSaved(action: () -> Unit) {
+        if (vm.state.value.working) whenSaved = action else action()
+    }
+
+    /**
+     * Save copy and Share hand on the whole document or some of its pages. With a single page
+     * there is nothing to choose.
+     */
+    private fun askWhichPages(forShare: Boolean) {
+        val s = vm.state.value
+        if (s.phase != Phase.READY) return
+        if (s.pageCount <= 1) {
+            handOn(forShare, null)
+            return
+        }
+        pagesDialog?.dismiss()
+        pagesDialog = PagesDialog(forShare, s.pageCount, b.pages.currentPage()).also { it.show() }
+    }
+
+    private fun handOn(forShare: Boolean, pages: IntRange?) {
+        if (forShare) vm.share(pages) else askWhereToSave(adopt = false, pages = pages)
+    }
+
+    private fun askWhereToSave(adopt: Boolean, pages: IntRange?) {
         saveAsAdopts = adopt
+        copyPages = if (adopt) null else pages
         try {
-            createCopy.launch(if (adopt) vm.displayName.ifBlank { "document.pdf" } else vm.suggestedCopyName())
+            createCopy.launch(if (adopt) vm.displayName.ifBlank { "document.pdf" } else vm.suggestedCopyName(pages))
         } catch (_: ActivityNotFoundException) {
+            copyPages = null
+            snack(getString(R.string.msg_no_app_for_action), true)
+        }
+    }
+
+    /** "Add a PDF after this page…": this page is the one the title bar names. */
+    private fun pickPdfToAdd() {
+        val page = b.pages.currentPage()
+        if (vm.state.value.phase != Phase.READY || page < 0) return
+        addAfterPage = page
+        try {
+            pickAddition.launch(arrayOf("application/pdf"))
+        } catch (_: ActivityNotFoundException) {
+            addAfterPage = -1
             snack(getString(R.string.msg_no_app_for_action), true)
         }
     }
@@ -216,19 +328,18 @@ class MainActivity : AppCompatActivity(), PdfPagesView.Listener {
     // Page view callbacks
     // ---------------------------------------------------------------------------------------------
 
-    override fun onTap(pageIndex: Int, x: Float, y: Float) = vm.onTap(pageIndex, x, y)
+    override fun onTap(pageIndex: Int, x: Float, y: Float) {
+        // A tap that comes while the signature before it is still being saved is not lost.
+        if (vm.state.value.signMode) onceSaved { vm.onTap(pageIndex, x, y) } else vm.onTap(pageIndex, x, y)
+    }
 
     override fun onDoubleTap(pageIndex: Int, x: Float, y: Float) = vm.onDoubleTap(pageIndex, x, y)
 
-    override fun onViewportChanged(firstVisiblePage: Int, zoom: Float) {
-        updateSubtitle()
-        b.toolZoomIn.isEnabled = b.pages.canZoomIn
-        b.toolZoomOut.isEnabled = b.pages.canZoomOut
-    }
+    override fun onViewportChanged(currentPage: Int, zoom: Float) = updateSubtitle()
 
     private fun updateSubtitle() {
         val s = vm.state.value
-        val page = b.pages.firstVisiblePage()
+        val page = b.pages.currentPage()
         b.toolbar.subtitle = if (s.phase == Phase.READY && page >= 0) {
             getString(R.string.page_indicator, page + 1, s.pageCount)
         } else {
@@ -251,7 +362,11 @@ class MainActivity : AppCompatActivity(), PdfPagesView.Listener {
             attachedDocument = uri
             b.pages.setSource(if (ready) vm else null)
         } else if (ready && old != null) {
-            if (old.layoutVersion != s.layoutVersion) b.pages.onPageSizesChanged()
+            when {
+                // pages were added or removed: everything is laid out afresh
+                old.structureVersion != s.structureVersion -> b.pages.onDocumentChanged(s.showPage)
+                old.layoutVersion != s.layoutVersion -> b.pages.onPageSizesChanged()
+            }
             if (old.markupVersion != s.markupVersion) b.pages.onMarkupsChanged()
         }
         b.pages.isVisible = ready
@@ -277,6 +392,8 @@ class MainActivity : AppCompatActivity(), PdfPagesView.Listener {
         // Title bar
         b.toolbar.title = if (s.title.isNotEmpty()) s.title else getString(R.string.app_name)
         b.toolbar.menu.findItem(R.id.menu_close)?.isVisible = ready
+        b.toolbar.menu.findItem(R.id.menu_delete_page)?.isVisible = ready
+        b.toolbar.menu.findItem(R.id.menu_add_pdf)?.isVisible = ready
         b.progress.isVisible = s.working || s.textBusy || s.phase == Phase.OPENING
         b.banner.isVisible = ready && s.editsNotInOriginal
         updateSubtitle()
@@ -289,26 +406,50 @@ class MainActivity : AppCompatActivity(), PdfPagesView.Listener {
         b.navigationScrim.isVisible = ready
 
         // Selection: instructions while picking, actions once something is selected.
+        // Sign: instructions and its own tools for as long as it is switched on.
         val selecting = s.selectMode != SelectMode.OFF
-        b.hint.isVisible = selecting
+        val signing = s.signMode
+        b.hint.isVisible = selecting || signing
         if (selecting) {
             b.hint.setText(if (s.selectMode == SelectMode.FIRST_POINT) R.string.hint_select_first else R.string.hint_select_second)
+        } else if (signing) {
+            b.hint.text = getString(R.string.hint_sign, s.signSize + 1, DocumentViewModel.SIGNATURE_SIZES.size)
         }
         b.selectionBar.isVisible = s.selection != null
-        b.toolBar.isVisible = s.selection == null
+        b.signBar.isVisible = signing && s.selection == null
+        b.toolBar.isVisible = s.selection == null && !signing
         markActive(b.toolSelect, selecting)
-        b.pages.immediateTaps = selecting
+        b.pages.immediateTaps = selecting || signing
+        b.pages.secondTapIgnored = signing
         b.pages.setSelectionAnchor(s.anchorPage, s.anchorQuads)
         val sel = s.selection
         if (sel != null) b.pages.setSelection(sel.pageIndex, sel.quads) else b.pages.setSelection(-1, emptyList())
-        // A selection must stay reachable even if the tools were hidden.
-        if (ready && !s.toolsVisible && (selecting || sel != null)) vm.setToolsVisible(true)
+        // A selection, and the way out of Sign, must stay reachable even if the tools were hidden.
+        if (ready && !s.toolsVisible && (selecting || sel != null || signing)) vm.setToolsVisible(true)
 
-        b.toolZoomIn.isEnabled = b.pages.canZoomIn
-        b.toolZoomOut.isEnabled = b.pages.canZoomOut
-        backCallback.isEnabled = ready && (selecting || sel != null || !s.toolsVisible)
+        val canUndo = s.canUndo && !s.working
+        for (undo in listOf(b.toolUndo, b.signUndo)) enable(undo, canUndo)
+        enable(b.signSmaller, s.signSize > 0)
+        enable(b.signLarger, s.signSize < DocumentViewModel.SIGNATURE_SIZES.size - 1)
+        backCallback.isEnabled = ready && (selecting || sel != null || signing || !s.toolsVisible)
 
         b.root.post { updatePageInsets() }
+
+        // What was asked for while a change was being saved (see onceSaved) is done now.
+        if (!ready) {
+            whenSaved = null
+        } else if (!s.working) {
+            whenSaved?.let { action ->
+                whenSaved = null
+                action()
+            }
+        }
+    }
+
+    /** A tool that cannot be used right now is shown faded. */
+    private fun enable(button: View, enabled: Boolean) {
+        button.isEnabled = enabled
+        button.alpha = if (enabled) 1f else DISABLED_ALPHA
     }
 
     /** Shows a tool as switched on (the Select button while a selection is being made). */
@@ -345,10 +486,20 @@ class MainActivity : AppCompatActivity(), PdfPagesView.Listener {
             is UiEvent.Message -> snack(
                 if (event.argument != null) getString(event.text, event.argument) else getString(event.text),
                 event.long,
+                event.undoable,
+            )
+            is UiEvent.Counted -> snack(
+                resources.getQuantityString(event.text, event.quantity, event.quantity, event.argument),
+                false,
+                event.undoable,
             )
             is UiEvent.CopyToClipboard -> copy(event.text)
             is UiEvent.Share -> share(event.file)
-            is UiEvent.PageChanged -> b.pages.invalidatePage(event.pageIndex)
+            is UiEvent.PageChanged -> {
+                b.pages.invalidatePage(event.pageIndex)
+                if (event.reveal) reveal(event.pageIndex)
+            }
+            is UiEvent.RevealPage -> reveal(event.pageIndex)
             is UiEvent.EditParagraph -> {
                 editor?.dismiss()
                 editor = EditorDialog(event.paragraph).also { it.show() }
@@ -357,10 +508,46 @@ class MainActivity : AppCompatActivity(), PdfPagesView.Listener {
         }
     }
 
-    private fun snack(text: String, long: Boolean) {
-        val bar = Snackbar.make(b.root, text, if (long) LONG_MESSAGE_MS else Snackbar.LENGTH_SHORT)
+    private fun snack(text: String, long: Boolean, undoable: Boolean = false) {
+        val time = when {
+            // a warning of several sentences takes longer to read than it would otherwise stay
+            text.length > LONG_TEXT -> VERY_LONG_MESSAGE_MS
+            long || undoable -> LONG_MESSAGE_MS
+            else -> Snackbar.LENGTH_SHORT
+        }
+        val bar = Snackbar.make(b.root, text, time)
+        // Messages are whole sentences, and the last one may be the one that matters: none is
+        // cut off after two lines, which is what a message bar does when left to itself.
+        bar.setTextMaxLines(MESSAGE_LINES)
+        if (undoable) bar.setAction(R.string.action_undo_short) { vm.undo() }
         if (b.bottomArea.isVisible) bar.anchorView = b.bottomArea
         bar.show()
+    }
+
+    /** Brings a page into view if none of it is: something on it has just changed. */
+    private fun reveal(pageIndex: Int) {
+        if (!b.pages.isPageVisible(pageIndex)) b.pages.scrollToPage(pageIndex)
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Pages
+    // ---------------------------------------------------------------------------------------------
+
+    /** "Delete this page": this page is the one the title bar names. */
+    private fun confirmDeletePage() {
+        val s = vm.state.value
+        val page = b.pages.currentPage()
+        if (s.phase != Phase.READY || page < 0) return
+        if (s.pageCount <= 1) {
+            snack(getString(R.string.msg_last_page), true)
+            return
+        }
+        MaterialAlertDialogBuilder(this)
+            .setTitle(getString(R.string.dialog_delete_page_title, (page + 1).toString()))
+            .setMessage(getString(R.string.dialog_delete_page_body, (page + 1).toString(), s.pageCount.toString()))
+            .setPositiveButton(R.string.action_delete) { _, _ -> vm.deletePage(page) }
+            .setNegativeButton(R.string.action_cancel, null)
+            .show()
     }
 
     private fun copy(text: String) {
@@ -472,10 +659,203 @@ class MainActivity : AppCompatActivity(), PdfPagesView.Listener {
         }
     }
 
+    // ---------------------------------------------------------------------------------------------
+    // "Which pages?" before a copy is saved or shared
+    // ---------------------------------------------------------------------------------------------
+
+    private inner class PagesDialog(private val forShare: Boolean, private val pageCount: Int, currentPage: Int) {
+        private val views = DialogPagesBinding.inflate(layoutInflater)
+        private val dialog: AlertDialog
+
+        init {
+            views.pagesAll.text = getString(R.string.pages_all, pageCount)
+            // "Only these pages" starts out as the page on the screen: the most likely wish,
+            // and the quickest to change into any other.
+            val here = (currentPage + 1).coerceIn(1, pageCount).toString()
+            views.pagesFrom.setText(here)
+            views.pagesTo.setText(here)
+            // Touching a page number or typing one says which of the two choices is meant.
+            for (field in listOf(views.pagesFrom, views.pagesTo)) {
+                chooseSomeWhenTouched(field)
+                field.doAfterTextChanged {
+                    views.pagesSome.isChecked = true
+                    views.pagesError.isVisible = false
+                }
+            }
+            views.pagesChoice.setOnCheckedChangeListener { _, _ -> views.pagesError.isVisible = false }
+            views.pagesTo.setOnEditorActionListener { _, action, _ ->
+                if (action == EditorInfo.IME_ACTION_DONE) {
+                    confirm()
+                    true
+                } else {
+                    false
+                }
+            }
+            dialog = MaterialAlertDialogBuilder(this@MainActivity)
+                .setTitle(if (forShare) R.string.dialog_pages_title_share else R.string.dialog_pages_title_save)
+                .setView(views.root)
+                // set below so that a mistake in the page numbers does not close the dialog
+                .setPositiveButton(if (forShare) R.string.action_share else R.string.action_save_copy, null)
+                .setNegativeButton(R.string.action_cancel, null)
+                .create()
+            dialog.setOnDismissListener { if (pagesDialog === this) pagesDialog = null }
+        }
+
+        /**
+         * The touch is only noticed here, not handled: the field goes on to do with it what it
+         * always does, clicks included. Activating a field without touching it (a screen
+         * reader, a keyboard) arrives as a click and means the same.
+         */
+        @SuppressLint("ClickableViewAccessibility")
+        private fun chooseSomeWhenTouched(field: View) {
+            field.setOnTouchListener { _, event ->
+                if (event.actionMasked == MotionEvent.ACTION_DOWN) views.pagesSome.isChecked = true
+                false
+            }
+            field.setOnClickListener { views.pagesSome.isChecked = true }
+        }
+
+        fun show() {
+            dialog.show()
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener { confirm() }
+        }
+
+        private fun confirm() {
+            var pages: IntRange? = null
+            if (views.pagesSome.isChecked) {
+                pages = PageRange.parse(views.pagesFrom.text?.toString().orEmpty(), views.pagesTo.text?.toString().orEmpty(), pageCount)
+                if (pages == null) {
+                    views.pagesError.text = getString(R.string.pages_invalid, pageCount)
+                    views.pagesError.isVisible = true
+                    return
+                }
+                // every page is the whole document
+                if (pages.first == 0 && pages.last == pageCount - 1) pages = null
+            }
+            dialog.dismiss()
+            handOn(forShare, pages)
+        }
+
+        fun dismiss() {
+            if (dialog.isShowing) dialog.dismiss()
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // "Your signature"
+    // ---------------------------------------------------------------------------------------------
+
+    /** The dialog follows what the view model says it shows; null closes it. */
+    private fun showSignature(draft: SignatureDraft?) {
+        if (draft == null) {
+            signatureDialog?.close()
+            return
+        }
+        val dialog = signatureDialog ?: SignatureDialog().also {
+            signatureDialog = it
+            it.show()
+        }
+        dialog.bind(draft)
+    }
+
+    private inner class SignatureDialog {
+        private val views = DialogSignatureBinding.inflate(layoutInflater)
+        private val dialog: AlertDialog
+        private var shown: StampImage? = null
+        private var bitmap: Bitmap? = null
+
+        /** The switch is being set to what is the case, not flipped by the reader. */
+        private var binding = false
+
+        /** The dialog goes because the view model said so, not because the reader gave up. */
+        private var closing = false
+
+        init {
+            views.signatureChoose.setOnClickListener { choose() }
+            views.signatureRemove.setOnClickListener { vm.removeSignature() }
+            views.signatureRemovePaper.setOnCheckedChangeListener { _, checked -> if (!binding) vm.setRemovePaper(checked) }
+            dialog = MaterialAlertDialogBuilder(this@MainActivity)
+                .setTitle(R.string.dialog_signature_title)
+                .setView(views.root)
+                // set below so that the dialog stays until the signature has been kept
+                .setPositiveButton(R.string.action_use_signature, null)
+                .setNegativeButton(R.string.action_cancel, null)
+                .create()
+            dialog.setOnDismissListener {
+                if (signatureDialog === this) signatureDialog = null
+                views.signaturePreview.setImageDrawable(null)
+                bitmap?.recycle()
+                bitmap = null
+                if (!closing) vm.cancelSignature()
+            }
+        }
+
+        fun show() {
+            dialog.show()
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener { vm.useSignature() }
+        }
+
+        /** The system's file screen, for pictures. */
+        private fun choose() {
+            try {
+                pickSignature.launch(arrayOf("image/*"))
+            } catch (_: ActivityNotFoundException) {
+                // said in the dialog: a message on the screen behind it would hardly be seen
+                views.signatureError.setText(R.string.msg_no_app_for_action)
+                views.signatureError.isVisible = true
+            }
+        }
+
+        fun bind(draft: SignatureDraft) {
+            val image = draft.image
+            if (image !== shown) {
+                shown = image
+                val old = bitmap
+                bitmap = image?.let { Bitmap.createBitmap(it.pixels, it.width, it.height, Bitmap.Config.ARGB_8888) }
+                views.signaturePreview.setImageBitmap(bitmap)
+                old?.recycle()
+            }
+            views.signaturePreview.isVisible = image != null
+            views.signaturePreview.alpha = if (draft.busy) DISABLED_ALPHA else 1f
+            views.signatureNone.isVisible = image == null && !draft.busy
+            views.signatureProgress.isVisible = draft.busy
+            views.signatureError.isVisible = draft.error != 0
+            if (draft.error != 0) views.signatureError.setText(draft.error)
+            binding = true
+            views.signatureRemovePaper.isVisible = draft.canRemovePaper
+            views.signatureRemovePaper.isChecked = draft.removePaper
+            views.signatureRemovePaper.isEnabled = !draft.busy
+            binding = false
+            views.signatureChoose.isEnabled = !draft.busy
+            views.signatureRemove.isVisible = draft.kept
+            views.signatureRemove.isEnabled = !draft.busy
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.isEnabled = image != null && !draft.busy
+        }
+
+        /** Takes the dialog off the screen without telling the view model that the reader gave up. */
+        fun close() {
+            closing = true
+            if (dialog.isShowing) dialog.dismiss()
+        }
+    }
+
     private companion object {
         const val KEY_URI = "document_uri"
+        const val KEY_SAVE_ADOPTS = "save_as_adopts"
+        const val KEY_COPY_PAGES = "copy_pages"
+        const val KEY_ADD_AFTER = "add_after_page"
 
         /** Long messages are a sentence or two; the stock "long" (2.75 s) is too short to read them. */
         const val LONG_MESSAGE_MS = 6000
+        const val VERY_LONG_MESSAGE_MS = 10000
+
+        /** Characters from which a message counts as one that takes a while to read. */
+        const val LONG_TEXT = 120
+
+        /** Lines a message may take: enough for the longest of them on a narrow phone in large print. */
+        const val MESSAGE_LINES = 8
+
+        /** How a tool that cannot be used right now is shown. */
+        const val DISABLED_ALPHA = 0.38f
     }
 }

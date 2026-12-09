@@ -198,9 +198,46 @@ class PdfEditException(val reason: Reason, message: String, cause: Throwable? = 
         NOT_EDITABLE,
         /** The change was applied in memory but the result failed verification and was discarded. */
         VERIFICATION_FAILED,
+        /** A document must keep at least one page, so its only page cannot be deleted. */
+        LAST_PAGE,
+        /** The document whose pages were to be added cannot be read as a PDF, or has no pages. */
+        SOURCE_UNREADABLE,
+        /** The document whose pages were to be added is protected (password or other restrictions). */
+        SOURCE_PROTECTED,
+        /** The content of the page cannot be read well enough to add something to it safely. */
+        PAGE_CONTENT_UNREADABLE,
         /** Anything else (I/O, malformed PDF structures…). */
         FAILED,
     }
+}
+
+/**
+ * How the coordinates a page's content is written in relate to the page as it is displayed:
+ * turned by its `/Rotate`, cut to its crop box, measured from the top left corner with y
+ * running down.
+ * ```
+ * display x = a·x + c·y + e
+ * display y = b·x + d·y + f
+ * ```
+ * A renderer works this out for itself. This is for one that has to be told – see
+ * [PageFrames], and `TurnedPages` in the app for the renderer that needs it.
+ *
+ * @property width width of the page as displayed, in points
+ * @property height height of the page as displayed, in points
+ */
+class PageFrame(
+    val a: Float, val b: Float, val c: Float, val d: Float, val e: Float, val f: Float,
+    val width: Float, val height: Float,
+) {
+    /**
+     * True when the page is displayed just as it is written: not turned, and with its bottom
+     * left corner where its coordinates begin. Most pages are.
+     */
+    val isPlain: Boolean get() = a == 1f && b == 0f && c == 0f && d == -1f && e == 0f && f == height
+
+    /** Where a point of the page's own coordinates is on the displayed page. */
+    fun displayX(x: Float, y: Float): Float = a * x + c * y + e
+    fun displayY(x: Float, y: Float): Float = b * x + d * y + f
 }
 
 /**
@@ -212,6 +249,8 @@ class PdfEditException(val reason: Reason, message: String, cause: Throwable? = 
  *   paragraph, or the selection of a highlight. Everything outside it must look exactly as before.
  * @property overhang how far, in points, ink may reach beyond [area]. Glyphs overhang their
  *   boxes (italics, accents, long descenders), and the larger the type the further.
+ * @property picture set when the edit put a picture on the page: besides nothing having
+ *   changed outside [area], the picture must be there
  */
 class PageChange(
     val pageIndex: Int,
@@ -220,6 +259,7 @@ class PageChange(
     val contentChanged: Boolean,
     val area: List<Quad>,
     val overhang: Float = MIN_OVERHANG,
+    val picture: PlacedPicture? = null,
 ) {
     companion object {
         /** Overhang assumed for ordinary text sizes, in points. */
@@ -234,19 +274,95 @@ class PageChange(
 }
 
 /**
+ * A picture to put on a page with [PdfSession.placeImage].
+ *
+ * @property width number of pixels in a row
+ * @property height number of rows
+ * @property pixels row by row from the top left, each `0xAARRGGBB`. The colour is as it is,
+ *   not multiplied by the opacity (what Android's `Bitmap.getPixels` hands out). The array is
+ *   used as it is and must not be changed afterwards.
+ */
+class StampImage(val width: Int, val height: Int, val pixels: IntArray) {
+    init {
+        require(width in 1..MAX_SIDE && height in 1..MAX_SIDE) { "A picture must be 1 to $MAX_SIDE pixels wide and high" }
+        require(width.toLong() * height <= MAX_PIXELS) { "A picture may have $MAX_PIXELS pixels at most" }
+        require(pixels.size == width * height) { "A picture of $width x $height needs ${width * height} pixels" }
+    }
+
+    companion object {
+        const val MAX_SIDE = 4096
+        const val MAX_PIXELS = 4_000_000
+    }
+}
+
+/**
+ * A picture that an edit has put on a page, as told to a [SaveVerifier]: inside [box] the page
+ * must now look like the page as it was with [image] laid over it.
+ */
+class PlacedPicture(val box: Quad, val image: StampImage)
+
+/**
+ * Two pages that must look the same: page [before] of the document as it was and page [after]
+ * of the newly written file. After a page has been deleted, for example, what was page 5 must
+ * now be page 4 and look exactly as it did.
+ */
+class PagePair(val before: Int, val after: Int)
+
+/**
+ * A page of the newly written file that must look like a page of another file: page
+ * [sourcePage] of [source] was brought in as page [page].
+ */
+class CopiedPage(val source: java.io.File, val sourcePage: Int, val page: Int)
+
+/**
+ * What a newly written file has to satisfy before the engine accepts it.
+ *
+ * @property expectedPageCount number of pages the file must have
+ * @property changes pages whose own content or annotations were changed (same page number
+ *   before and after)
+ * @property unchanged pages that only moved, or did not change at all, and must look the same
+ * @property copied pages that came from another document
+ */
+class SaveCheck(
+    val expectedPageCount: Int,
+    val changes: List<PageChange> = emptyList(),
+    val unchanged: List<PagePair> = emptyList(),
+    val copied: List<CopiedPage> = emptyList(),
+)
+
+/**
  * Checks a freshly written file before the engine accepts it as the new document state.
  * The app supplies an implementation backed by an independent PDF implementation (Android's
  * PdfRenderer), so an edit is only ever kept if a second implementation can open the result
- * and agrees that nothing outside the edited area changed.
+ * and agrees that nothing changed except what was meant to.
  */
 fun interface SaveVerifier {
     /**
      * @param candidate the newly written file
      * @param previous the document as it was before this edit
-     * @param expectedPageCount number of pages the document must have
-     * @param changes what was changed
+     * @param check what the candidate must satisfy
      * @throws Exception if the candidate is not acceptable
      */
     @Throws(Exception::class)
-    fun verify(candidate: java.io.File, previous: java.io.File, expectedPageCount: Int, changes: List<PageChange>)
+    fun verify(candidate: java.io.File, previous: java.io.File, check: SaveCheck)
 }
+
+/**
+ * Result of [PdfSession.exportTo].
+ *
+ * @property pageCount number of pages in the written file
+ * @property exactCopy true when the file is byte for byte the document's own file; false when
+ *   it was written from scratch so that it holds nothing but the pages asked for
+ */
+class ExportResult internal constructor(val pageCount: Int, val exactCopy: Boolean)
+
+/** What kind of change an edit made; lets the app say what Undo has taken back. */
+enum class EditKind { HIGHLIGHT_ADDED, HIGHLIGHT_REMOVED, PARAGRAPH_EDITED, PAGE_DELETED, PAGES_ADDED, IMAGE_PLACED }
+
+/**
+ * An edit that [PdfSession.undo] has taken back.
+ *
+ * @property pageIndex the page to show the user: where the edit had been made, as a page
+ *   number of the document as it is now
+ */
+class UndoneEdit(val kind: EditKind, val pageIndex: Int)

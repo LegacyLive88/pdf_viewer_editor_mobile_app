@@ -10,16 +10,22 @@ import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.pdmodel.encryption.InvalidPasswordException
 import com.tom_roush.pdfbox.pdmodel.font.PDType1Font
 import io.github.legacylive88.simplepdfs.pdfcore.internal.BundledFontMapper
+import io.github.legacylive88.simplepdfs.pdfcore.internal.Exporter
 import io.github.legacylive88.simplepdfs.pdfcore.internal.FontBook
 import io.github.legacylive88.simplepdfs.pdfcore.internal.Glyph
+import io.github.legacylive88.simplepdfs.pdfcore.internal.ImageStamp
 import io.github.legacylive88.simplepdfs.pdfcore.internal.IncrementWriter
 import io.github.legacylive88.simplepdfs.pdfcore.internal.Markup
 import io.github.legacylive88.simplepdfs.pdfcore.internal.PageGeometry
+import io.github.legacylive88.simplepdfs.pdfcore.internal.PageImport
+import io.github.legacylive88.simplepdfs.pdfcore.internal.PageRemoval
 import io.github.legacylive88.simplepdfs.pdfcore.internal.PageText
+import io.github.legacylive88.simplepdfs.pdfcore.internal.PageTree
 import io.github.legacylive88.simplepdfs.pdfcore.internal.ParagraphEditor
 import java.io.BufferedOutputStream
 import java.io.Closeable
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.RandomAccessFile
@@ -34,10 +40,20 @@ import kotlin.math.abs
  *
  * ## Files
  * The session never touches the file it was opened from ([originalFile]). Each successful edit
- * writes a complete new file – the original bytes followed by one incremental update holding
- * *all* changes made so far – and publishes it as [currentFile]. Because the leading
- * [unchangedPrefixLength] bytes never change, a caller that mirrors the document somewhere else
- * (the user's actual file) only has to rewrite the tail.
+ * writes a new file – the document as it was, byte for byte, followed by one *incremental
+ * update* holding just that edit – and publishes it as [currentFile]. [undo] publishes the
+ * file as it was before the last edit: the same bytes, cut off where that edit began.
+ *
+ * So every state of the document in a session is either a longer or a shorter version of the
+ * same bytes. A caller that mirrors the document somewhere else (the user's actual file) only
+ * ever has to append to it or cut it short; what was there at the start ([unchangedPrefixLength]
+ * bytes) is never rewritten.
+ *
+ * ## What an edit leaves behind
+ * Appending means that nothing is ever removed from the file: text that was replaced, a
+ * highlight that was removed and a page that was deleted are hidden, not gone. That is what
+ * makes [undo] and safe saving possible, and it is why a document is handed on with
+ * [exportTo], which writes a file that holds only what the document shows.
  *
  * ## Failure behaviour
  * Every edit is all-or-nothing. If anything goes wrong, including the written file failing
@@ -51,10 +67,15 @@ class PdfSession private constructor(
     private val fonts: FontBook,
 ) : Closeable {
 
-    private val editedFile = File(workDir, "edited.pdf")
     private val dirty = LinkedHashSet<COSDictionary>()
     private var revisions = IntArray(doc.numberOfPages)
     private var generation = 0
+
+    /** One step of the edit history: how long the file was after it, and what the step was. */
+    private class State(val length: Long, val kind: EditKind?, val pageIndex: Int)
+
+    /** The document as opened, followed by one entry per edit that has not been undone. */
+    private val states = ArrayList<State>().apply { add(State(baseFile.length(), null, 0)) }
     private val textCache = object : LinkedHashMap<Int, PageText>(8, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, PageText>?): Boolean = size > TEXT_CACHE_PAGES
     }
@@ -62,23 +83,44 @@ class PdfSession private constructor(
 
     /**
      * `/Size` of the file the document was loaded from. Read once after loading: the in-memory
-     * trailer is updated by every save and would otherwise report sizes of earlier saves.
+     * trailer is updated by a save and would otherwise report the size of what was just written.
      */
     private var baseTrailerSize = trailerSize(doc)
 
     /** The file the session was opened from. Never modified. */
     val originalFile: File = baseFile
 
-    /** The file that holds the document as of the last successful edit. */
+    /**
+     * The file that holds the document as it is now. It is [originalFile] itself as long as
+     * nothing has been edited (or everything has been undone).
+     */
     var currentFile: File = baseFile
         private set
 
     /**
-     * Number of leading bytes of [currentFile] that are guaranteed identical to every earlier
-     * value of [currentFile] in this session.
+     * Number of leading bytes that every value of [currentFile] in this session has in common:
+     * the length of the document as it was opened.
      */
-    var unchangedPrefixLength: Long = baseFile.length()
-        private set
+    val unchangedPrefixLength: Long = baseFile.length()
+
+    /** True when [undo] has something to take back. */
+    val canUndo: Boolean get() = states.size > 1
+
+    /** How many edits [undo] can take back, one after the other. */
+    val undoDepth: Int get() = states.size - 1
+
+    /** What the edit was that [undo] would take back next; null when there is none. */
+    val lastEditKind: EditKind? get() = states[states.size - 1].kind
+
+    /** The note this app leaves in a file it appends edits to; see [IncrementWriter.HISTORY]. */
+    private fun history(): Int = doc.document.trailer?.getInt(IncrementWriter.HISTORY, 0) ?: 0
+
+    /**
+     * True when the document's file still holds something that was replaced or removed with
+     * this app, in this session or an earlier one: the old text of an edited paragraph, a
+     * removed highlight, a deleted page. [exportTo] leaves such things out.
+     */
+    val holdsRemovedContent: Boolean get() = (history() and IncrementWriter.HOLDS_REMOVED_CONTENT) != 0
 
     val pageCount: Int get() = doc.numberOfPages
 
@@ -176,7 +218,6 @@ class PdfSession private constructor(
         return sb.toString()
     }
 
-    /** Highlights and other text markup on the page, for drawing on top of the rendered page. */
     /**
      * The kinds of annotation in the document other than text markup and links: form fields
      * (with what was typed into them), notes, stamps, drawings. A viewer whose renderer leaves
@@ -197,6 +238,28 @@ class PdfSession private constructor(
         return kinds
     }
 
+    /**
+     * The kinds of annotation that draw something over [box] on a page: a filled-in or framed
+     * form field, a stamp, a note, a drawing.
+     *
+     * A picture placed with [placeImage] becomes part of the page, and viewers draw
+     * annotations on top of the page. Where one of these lies over the picture it covers it,
+     * in every viewer that shows annotations of that kind – which the one the picture was
+     * placed with may not.
+     */
+    fun annotationKindsOver(pageIndex: Int, box: Quad): Set<AnnotationKind> {
+        checkOpen(); checkPage(pageIndex)
+        val kinds = java.util.EnumSet.noneOf(AnnotationKind::class.java)
+        val page = doc.getPage(pageIndex)
+        try {
+            Markup.kindsDrawnOver(page, PageGeometry.of(page), box, kinds)
+        } catch (_: Exception) {
+            // a damaged annotation list shows nothing in any viewer
+        }
+        return kinds
+    }
+
+    /** Highlights and other text markup on the page, for drawing on top of the rendered page. */
     fun markups(pageIndex: Int): List<MarkupInfo> {
         checkOpen(); checkPage(pageIndex)
         val page = doc.getPage(pageIndex)
@@ -277,13 +340,13 @@ class PdfSession private constructor(
         checkOpen()
         requireAllowed(capabilities.canAnnotate)
         requireFresh(selection.pageIndex, selection.pageRevision)
-        transact {
+        transact(EditKind.HIGHLIGHT_ADDED, selection.pageIndex) {
             val page = doc.getPage(selection.pageIndex)
             val geom = PageGeometry.of(page)
             Markup.removeHighlights(doc, page, geom, selection.quads)?.let { dirty.addAll(it) }
             Markup.addHighlight(doc, page, geom, selection.quads, colorRgb, selection.text.ifEmpty { null })
             dirty.add(page.cosObject)
-            Change(Unit, PageChange(selection.pageIndex, pageSize(selection.pageIndex), false, selection.quads))
+            onPage(Unit, PageChange(selection.pageIndex, pageSize(selection.pageIndex), false, selection.quads))
         }
     }
 
@@ -303,11 +366,11 @@ class PdfSession private constructor(
         // Dry run first so "nothing to remove" does not cost a save.
         val existing = Markup.read(page, selection.pageIndex, geom).filter { it.kind == MarkupKind.HIGHLIGHT }
         if (existing.none { Markup.subtract(it.quads, selection.quads) != null }) return false
-        transact {
+        transact(EditKind.HIGHLIGHT_REMOVED, selection.pageIndex) {
             val modified = Markup.removeHighlights(doc, page, geom, selection.quads)
             if (modified != null) dirty.addAll(modified)
             dirty.add(page.cosObject)
-            Change(Unit, PageChange(selection.pageIndex, pageSize(selection.pageIndex), false, selection.quads))
+            onPage(Unit, PageChange(selection.pageIndex, pageSize(selection.pageIndex), false, selection.quads))
         }
         return true
     }
@@ -346,7 +409,7 @@ class PdfSession private constructor(
         }
 
         val oldArea = before.lineQuads(p)
-        return transact {
+        return transact(EditKind.PARAGRAPH_EDITED, pageIndex) {
             val outcome = editor.replace(p, newText)
             val page = doc.getPage(pageIndex)
             dirty.add(page.cosObject)
@@ -361,10 +424,196 @@ class PdfSession private constructor(
                 p.lines.maxOf { line -> line.glyphs.maxOfOrNull { it.size } ?: 0f },
                 written.maxOfOrNull { it.size } ?: 0f,
             )
-            Change(
+            onPage(
                 ParagraphEditResult(true, outcome.fontScale, outcome.overflowed, outcome.lineCount),
                 PageChange(pageIndex, pageSize(pageIndex), true, area, PageChange.overhangFor(largestType)),
             )
+        }
+    }
+
+    /**
+     * Removes a page from the document and saves. The other pages keep their order. A
+     * document always keeps at least one page.
+     *
+     * Bookmarks and links that led to the page, and form fields that were only shown on it,
+     * go with it; page labels ("iv", "12") stay continuous.
+     */
+    @Throws(PdfEditException::class)
+    fun deletePage(pageIndex: Int) {
+        checkOpen()
+        requireAllowed(capabilities.canEditContent)
+        if (pageIndex !in 0 until pageCount) {
+            throw PdfEditException(PdfEditException.Reason.STALE, "There is no such page")
+        }
+        val before = pageCount
+        if (before <= 1) {
+            throw PdfEditException(PdfEditException.Reason.LAST_PAGE, "A document must keep at least one page")
+        }
+        transact(EditKind.PAGE_DELETED, pageIndex) {
+            val page = doc.getPage(pageIndex).cosObject
+            dirty.addAll(PageTree.remove(page))
+            dirty.addAll(PageRemoval.detach(doc, listOf(page)))
+            PageTree.shiftPageLabels(doc, pageIndex, -1)?.let { dirty.add(it) }
+            invalidateHandles()
+            // The pages around the gap, and both ends, must look as they did.
+            val after = before - 1
+            val unchanged = sortedSetOf(0, pageIndex - 1, pageIndex, after - 1)
+                .filter { it in 0 until after }
+                .map { PagePair(before = if (it < pageIndex) it else it + 1, after = it) }
+            Change(Unit, SaveCheck(after, unchanged = unchanged))
+        }
+    }
+
+    /**
+     * Adds all pages of another PDF behind page [afterPageIndex] and saves.
+     *
+     * The pages come with everything that is part of them: content, annotations, form fields
+     * (renamed if a field of that name exists already), links among themselves, and the state
+     * of their layers. What describes the other document as a whole stays behind: its
+     * bookmarks, its attachments, its structure for screen readers, its scripts. Digital
+     * signatures are not carried over, because a signature only holds for the file it was
+     * made in; what they look like on the page is.
+     *
+     * @param sourceFile the PDF to add; it is read but never written
+     * @return the number of pages added
+     * @throws PdfEditException with [PdfEditException.Reason.SOURCE_PROTECTED] or
+     *   [PdfEditException.Reason.SOURCE_UNREADABLE] when the other PDF cannot be used, in which
+     *   case nothing has happened to this document
+     */
+    @Throws(PdfEditException::class)
+    fun insertPages(afterPageIndex: Int, sourceFile: File): Int {
+        checkOpen()
+        requireAllowed(capabilities.canEditContent)
+        if (afterPageIndex !in 0 until pageCount) {
+            throw PdfEditException(PdfEditException.Reason.STALE, "There is no such page")
+        }
+        val source = try {
+            load(sourceFile, workDir)
+        } catch (e: InvalidPasswordException) {
+            throw PdfEditException(PdfEditException.Reason.SOURCE_PROTECTED, "The PDF to add is password protected", e)
+        } catch (e: Exception) {
+            throw PdfEditException(PdfEditException.Reason.SOURCE_UNREADABLE, "The PDF to add cannot be read: ${e.message}", e)
+        } catch (e: OutOfMemoryError) {
+            throw PdfEditException(PdfEditException.Reason.SOURCE_UNREADABLE, "The PDF to add is too large", e)
+        } catch (e: LinkageError) {
+            // protected with a certificate; see open()
+            throw PdfEditException(PdfEditException.Reason.SOURCE_PROTECTED, "The PDF to add is protected", e)
+        }
+        try {
+            // Also when it opens without a password: its author restricted what may be done
+            // with it, and taking it apart is not for this app to decide.
+            if (source.isEncrypted) {
+                throw PdfEditException(PdfEditException.Reason.SOURCE_PROTECTED, "The PDF to add is protected")
+            }
+            val added = try {
+                source.numberOfPages
+            } catch (_: Exception) {
+                0
+            }
+            if (added <= 0) throw PdfEditException(PdfEditException.Reason.SOURCE_UNREADABLE, "The PDF to add has no pages")
+            val before = pageCount
+            return transact(EditKind.PAGES_ADDED, afterPageIndex + 1) {
+                val anchor = doc.getPage(afterPageIndex).cosObject
+                val copied = PageImport.copyPages(doc, source)
+                dirty.addAll(copied.changed)
+                dirty.addAll(PageTree.insertAfter(anchor, copied.pages))
+                PageTree.shiftPageLabels(doc, afterPageIndex + 1, added)?.let { dirty.add(it) }
+                // The added pages may use features newer than this file says it uses. What a
+                // file says at its very start cannot be changed by appending to it; the
+                // catalog can say it instead.
+                val catalog = doc.documentCatalog.cosObject
+                val ours = maxOf(doc.document.version, catalog.getNameAsString(COSName.VERSION)?.toFloatOrNull() ?: 0f)
+                if (source.version > ours) {
+                    catalog.setName(COSName.VERSION, source.version.toString())
+                    dirty.add(catalog)
+                }
+                invalidateHandles()
+                // Both ends and the pages on either side of the new ones must look as they did;
+                // the new ones must look like the pages they were copied from.
+                val after = before + added
+                val unchanged = sortedSetOf(0, afterPageIndex, afterPageIndex + added + 1, after - 1)
+                    .filter { it in 0 until after && (it <= afterPageIndex || it > afterPageIndex + added) }
+                    .map { PagePair(before = if (it <= afterPageIndex) it else it - added, after = it) }
+                val copies = spread(added, MAX_PAGE_CHECKS).map { CopiedPage(sourceFile, it, afterPageIndex + 1 + it) }
+                Change(added, SaveCheck(after, unchanged = unchanged, copied = copies))
+            }
+        } finally {
+            try {
+                source.close()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    /**
+     * Where [placeImage] would put a picture, in display space, without putting it there.
+     *
+     * @throws PdfEditException with [PdfEditException.Reason.STALE] when there is no such page
+     */
+    @Throws(PdfEditException::class)
+    fun imageBox(pageIndex: Int, center: PdfPoint, maxWidth: Float, maxHeight: Float, image: StampImage): Quad {
+        checkOpen()
+        if (pageIndex !in 0 until pageCount) {
+            throw PdfEditException(PdfEditException.Reason.STALE, "There is no such page")
+        }
+        return ImageStamp.boxFor(pageSize(pageIndex), center, maxWidth, maxHeight, image.width, image.height)
+    }
+
+    /**
+     * Puts a picture on a page, on top of what the page shows, and saves.
+     *
+     * The picture becomes part of the page's content, as if it had been printed there: every
+     * PDF viewer shows it, and none offers to move or remove it. It is drawn upright as the
+     * page is displayed, as large as fits into [maxWidth] × [maxHeight] with its proportions
+     * kept, and with its middle at [center] – or as near to it as the page allows, because the
+     * picture is kept on the page whole.
+     *
+     * The same picture placed again, on this page or another, is stored in the file only once.
+     *
+     * @return where the picture now is, in display space
+     * @throws PdfEditException with [PdfEditException.Reason.PAGE_CONTENT_UNREADABLE] when the
+     *   page's content cannot be read well enough to add to it; nothing has happened then
+     */
+    @Throws(PdfEditException::class)
+    fun placeImage(pageIndex: Int, center: PdfPoint, maxWidth: Float, maxHeight: Float, image: StampImage): Quad {
+        checkOpen()
+        requireAllowed(capabilities.canEditContent)
+        val box = imageBox(pageIndex, center, maxWidth, maxHeight, image)
+        val size = pageSize(pageIndex)
+        val before = pageText(pageIndex)
+        return transact(EditKind.IMAGE_PLACED, pageIndex) {
+            val page = doc.getPage(pageIndex)
+            ImageStamp.place(doc, page, PageGeometry.of(page), box, image)
+            dirty.add(page.cosObject)
+            revisions[pageIndex]++
+            textCache.remove(pageIndex)
+            verifySameText(before, pageText(pageIndex))
+            onPage(box, PageChange(pageIndex, size, true, listOf(box), PICTURE_OVERHANG, PlacedPicture(box, image)))
+        }
+    }
+
+    /**
+     * Safety net for adding to a page: every glyph must still be there, in the same order and
+     * in the same place. What is added goes behind the page's content and must not reach back
+     * into it.
+     */
+    private fun verifySameText(before: PageText, after: PageText) {
+        if (before.glyphs.size != after.glyphs.size) {
+            throw PdfEditException(
+                PdfEditException.Reason.VERIFICATION_FAILED,
+                "The change would have altered the text of the page (${before.glyphs.size} glyphs before, ${after.glyphs.size} after)",
+            )
+        }
+        for (i in before.glyphs.indices) {
+            val e = before.glyphs[i]
+            val a = after.glyphs[i]
+            val tol = 0.05f + 1e-4f * (abs(e.ox) + abs(e.oy))
+            if (e.text != a.text || abs(e.ox - a.ox) > tol || abs(e.oy - a.oy) > tol) {
+                throw PdfEditException(
+                    PdfEditException.Reason.VERIFICATION_FAILED,
+                    "The change would have moved the text of the page (glyph $i '${e.text}')",
+                )
+            }
         }
     }
 
@@ -435,14 +684,17 @@ class PdfSession private constructor(
         }
     }
 
-    /** The value an edit returns to its caller, plus what it did for the verifier. */
-    private class Change<T>(val value: T, val page: PageChange)
+    /** The value an edit returns to its caller, plus what the written file must satisfy. */
+    private class Change<T>(val value: T, val check: SaveCheck)
+
+    /** An edit that changed one page and left the number of pages alone. */
+    private fun <T> onPage(value: T, change: PageChange) = Change(value, SaveCheck(pageCount, changes = listOf(change)))
 
     /** Runs a change, saves it, and rolls everything back if any step fails. */
-    private inline fun <T> transact(change: () -> Change<T>): T {
+    private inline fun <T> transact(kind: EditKind, pageIndex: Int, change: () -> Change<T>): T {
         try {
             val result = change()
-            save(result.page)
+            save(result.check, kind, pageIndex)
             return result.value
         } catch (e: PdfEditException) {
             rollback()
@@ -458,9 +710,18 @@ class PdfSession private constructor(
 
     // --- saving -----------------------------------------------------------------------------------
 
-    private fun save(change: PageChange) {
+    /**
+     * Writes the document as it was plus one update holding what has changed since, has the
+     * result checked, and continues from the written file.
+     */
+    private fun save(check: SaveCheck, kind: EditKind, pageIndex: Int) {
         val tmp = File(workDir, "edited.tmp")
         tmp.delete()
+        val history = history() or IncrementWriter.EDITED or when (kind) {
+            EditKind.PAGE_DELETED -> IncrementWriter.HOLDS_REMOVED_CONTENT or IncrementWriter.HOLDS_REMOVED_PAGES
+            EditKind.PARAGRAPH_EDITED, EditKind.HIGHLIGHT_REMOVED -> IncrementWriter.HOLDS_REMOVED_CONTENT
+            else -> 0
+        }
         val source = RandomAccessBufferedFileInputStream(baseFile)
         try {
             val writer = IncrementWriter(
@@ -469,6 +730,7 @@ class PdfSession private constructor(
                 LinkedHashSet(dirty),
                 doc.document,
                 baseTrailerSize,
+                history,
             )
             try {
                 writer.write(doc, null)
@@ -482,9 +744,18 @@ class PdfSession private constructor(
             }
         }
 
+        val reloaded: PDDocument
         try {
             structuralCheck(tmp)
-            verifier?.verify(tmp, currentFile, pageCount, listOf(change))
+            verifier?.verify(tmp, currentFile, check)
+            // The next edit starts from this file, so the engine itself must be able to read
+            // it back, and must find the number of pages it meant to write.
+            reloaded = load(tmp, workDir)
+            if (reloaded.numberOfPages != check.expectedPageCount) {
+                val found = reloaded.numberOfPages
+                reloaded.close()
+                throw IOException("$found pages were written instead of ${check.expectedPageCount}")
+            }
         } catch (e: Exception) {
             tmp.delete()
             throw PdfEditException(
@@ -493,12 +764,31 @@ class PdfSession private constructor(
             )
         }
 
-        if (!tmp.renameTo(editedFile)) {
-            tmp.copyTo(editedFile, overwrite = true)
+        val next = File(workDir, "state-${++generation}.pdf")
+        // Renaming keeps the file the reloaded document has open; only its name changes.
+        if (!tmp.renameTo(next)) {
+            reloaded.close()
             tmp.delete()
+            throw PdfEditException(PdfEditException.Reason.FAILED, "The saved file could not be put in place")
         }
-        currentFile = editedFile
-        generation++
+        continueFrom(reloaded, next)
+        states.add(State(next.length(), kind, pageIndex))
+    }
+
+    /** Makes [file], already loaded as [loaded], the state the session works on. */
+    private fun continueFrom(loaded: PDDocument, file: File) {
+        try {
+            doc.close()
+        } catch (_: Exception) {
+        }
+        if (baseFile != originalFile && baseFile != file) baseFile.delete()
+        doc = loaded
+        baseFile = file
+        currentFile = file
+        baseTrailerSize = trailerSize(doc)
+        dirty.clear()
+        // Cached text refers to objects of the document that was just closed.
+        textCache.clear()
     }
 
     /** Cheap sanity check that does not depend on any PDF parser. */
@@ -521,7 +811,7 @@ class PdfSession private constructor(
         }
     }
 
-    /** Throws away the in-memory document and reloads the last successfully saved file. */
+    /** Throws away the in-memory document, which a failed edit has left half changed, and reloads the file. */
     private fun rollback() {
         try {
             doc.close()
@@ -529,26 +819,173 @@ class PdfSession private constructor(
         }
         dirty.clear()
         textCache.clear()
-        if (currentFile != baseFile) {
-            // The saved file becomes the new base; later updates are appended to it.
-            val newBase = File(workDir, "base-${generation}-${System.nanoTime()}.pdf")
-            if (!currentFile.renameTo(newBase)) currentFile.copyTo(newBase, overwrite = true)
-            if (baseFile != originalFile) baseFile.delete()
-            baseFile = newBase
-            currentFile = newBase
-            unchangedPrefixLength = minOf(unchangedPrefixLength, newBase.length())
-        }
         doc = load(baseFile, workDir)
         baseTrailerSize = trailerSize(doc)
-        // Anything handed out before the rollback refers to objects that no longer exist.
-        revisions = IntArray(doc.numberOfPages) { i -> (revisions.getOrNull(i) ?: 0) + 1 }
+        invalidateHandles()
     }
 
-    /** Copies the current document to [target] (used for "Save copy" and sharing). */
+    /**
+     * Makes every [TextSelection] and [ParagraphInfo] handed out so far unusable. Needed when
+     * pages may have changed places, and after a failed edit.
+     */
+    private fun invalidateHandles() {
+        val fresh = (revisions.maxOrNull() ?: 0) + 1
+        revisions = IntArray(doc.numberOfPages) { fresh }
+    }
+
+    // --- undo -------------------------------------------------------------------------------------
+
+    /**
+     * Takes back the last edit that has not been taken back yet.
+     *
+     * Because every edit only added to the end of the file, undoing one means cutting the file
+     * off where that edit began: [currentFile] afterwards has exactly the bytes it had before
+     * the edit. Edits made before the document was opened in this session cannot be undone.
+     *
+     * @return what was undone, or null when there is nothing to undo
+     */
+    @Throws(PdfEditException::class)
+    fun undo(): UndoneEdit? {
+        checkOpen()
+        if (states.size < 2) return null
+        val undone = states[states.size - 1]
+        val target = states[states.size - 2]
+        val file: File
+        val loaded: PDDocument
+        try {
+            if (states.size == 2) {
+                // Back to the document as it was opened: that file is still there, untouched.
+                file = originalFile
+            } else {
+                file = File(workDir, "state-${++generation}.pdf")
+                copyPrefix(currentFile, file, target.length)
+            }
+            loaded = try {
+                load(file, workDir)
+            } catch (e: Exception) {
+                if (file != originalFile) file.delete()
+                throw e
+            }
+        } catch (e: Exception) {
+            throw PdfEditException(PdfEditException.Reason.FAILED, "Undo failed: ${e.message}", e)
+        }
+        continueFrom(loaded, file)
+        states.removeAt(states.size - 1)
+        invalidateHandles()
+        val page = when (undone.kind) {
+            // the added pages are gone: show the page they had been put behind
+            EditKind.PAGES_ADDED -> (undone.pageIndex - 1).coerceIn(0, pageCount - 1)
+            // a deleted page is back in its place
+            else -> undone.pageIndex.coerceIn(0, pageCount - 1)
+        }
+        return UndoneEdit(undone.kind!!, page)
+    }
+
+    private fun copyPrefix(from: File, to: File, length: Long) {
+        FileInputStream(from).channel.use { src ->
+            FileOutputStream(to).channel.use { dst ->
+                var position = 0L
+                while (position < length) {
+                    val n = src.transferTo(position, length - position, dst)
+                    if (n <= 0) throw IOException("Could not copy the document")
+                    position += n
+                }
+            }
+        }
+        if (to.length() != length) throw IOException("Could not copy the document")
+    }
+
+    /**
+     * Copies the document's file as it is to [target]: all edits, and with them everything
+     * they replaced (see the class description). For keeping the document somewhere; to hand
+     * it on, use [exportTo].
+     */
     @Throws(IOException::class)
     fun copyTo(target: File) {
         checkOpen()
         currentFile.copyTo(target, overwrite = true)
+    }
+
+    /**
+     * Writes the document, or a range of its pages, to [target] as a file to hand on.
+     *
+     * A whole document from which nothing has been taken out is copied byte for byte, so that
+     * digital signatures in it stay valid. In every other case the file is written from
+     * scratch and holds only what the pages asked for show: no earlier wording of edited
+     * text, no removed highlights, no deleted pages, none of the pages outside the range (see
+     * [Exporter] for what that means for bookmarks, forms and the like). A file written from
+     * scratch is checked like a saved edit before it is handed out, and digital signatures in
+     * it are no longer valid.
+     *
+     * The document itself is not changed, and can be edited and undone as before.
+     *
+     * @param pages the pages to write (first to last, both included), or null for all
+     * @throws PdfEditException if the file could not be written or did not pass verification
+     *   ([target] is not left behind then), or with [PdfEditException.Reason.NOT_ALLOWED] when
+     *   a range of a protected document is asked for
+     */
+    @Throws(PdfEditException::class)
+    fun exportTo(target: File, pages: IntRange? = null): ExportResult {
+        checkOpen()
+        val count = pageCount
+        if (pages != null) {
+            require(pages.first in 0 until count && pages.last in pages.first until count) {
+                "No pages ${pages.first}..${pages.last} in a document of $count"
+            }
+        }
+        val range = pages?.takeUnless { it.first == 0 && it.last == count - 1 }
+        val history = history()
+        if (range == null && (history and IncrementWriter.HOLDS_REMOVED_CONTENT) == 0) {
+            try {
+                currentFile.copyTo(target, overwrite = true)
+            } catch (e: Exception) {
+                target.delete()
+                throw PdfEditException(PdfEditException.Reason.FAILED, "The copy could not be written: ${e.message}", e)
+            }
+            return ExportResult(count, exactCopy = true)
+        }
+        // Protected documents are never rewritten (see capabilities), and never edited, so
+        // the only thing that gets here is a request for some of their pages.
+        if (capabilities.encrypted) {
+            throw PdfEditException(PdfEditException.Reason.NOT_ALLOWED, "A protected document can only be passed on whole")
+        }
+        val tmp = File(workDir, "export.tmp")
+        tmp.delete()
+        try {
+            val written = try {
+                load(currentFile, workDir).use { copy ->
+                    Exporter.write(copy, tmp, range, sweep = (history and IncrementWriter.HOLDS_REMOVED_PAGES) != 0)
+                }
+            } catch (e: Exception) {
+                throw PdfEditException(PdfEditException.Reason.FAILED, "The copy could not be written: ${e.message}", e)
+            }
+            val size = written.pages.size
+            try {
+                // every page that was touched on the way, and a spread of the others
+                val sample = (written.slimmed.sorted().take(MAX_PAGE_CHECKS) + spread(size, MAX_PAGE_CHECKS)).distinct()
+                val check = SaveCheck(size, unchanged = sample.map { PagePair(before = written.pages[it], after = it) })
+                verifier?.verify(tmp, currentFile, check)
+                load(tmp, workDir).use { reloaded ->
+                    if (reloaded.numberOfPages != size) throw IOException("${reloaded.numberOfPages} pages were written instead of $size")
+                }
+            } catch (e: Exception) {
+                throw PdfEditException(
+                    PdfEditException.Reason.VERIFICATION_FAILED,
+                    "The copy did not pass verification: ${e.message}", e,
+                )
+            }
+            try {
+                tmp.copyTo(target, overwrite = true)
+            } catch (e: Exception) {
+                target.delete()
+                throw PdfEditException(PdfEditException.Reason.FAILED, "The copy could not be written: ${e.message}", e)
+            }
+            return ExportResult(size, exactCopy = false)
+        } catch (e: OutOfMemoryError) {
+            throw PdfEditException(PdfEditException.Reason.FAILED, "Not enough memory to write the copy", e)
+        } finally {
+            tmp.delete()
+        }
     }
 
     override fun close() {
@@ -565,6 +1002,17 @@ class PdfSession private constructor(
 
     companion object {
         private const val TEXT_CACHE_PAGES = 6
+
+        /** How many pages of a kind (copied, moved) a verifier is asked to compare at most. */
+        private const val MAX_PAGE_CHECKS = 8
+
+        /** A picture is drawn inside its box; only the smoothing of its edges reaches beyond. */
+        private const val PICTURE_OVERHANG = 1f
+
+        /** Up to [limit] of the numbers 0 until [count], evenly spread, with both ends. */
+        private fun spread(count: Int, limit: Int): List<Int> =
+            if (count <= limit) (0 until count).toList()
+            else (0 until limit).map { (it.toLong() * (count - 1) / (limit - 1)).toInt() }.distinct()
         private const val MAIN_MEMORY_BYTES = 24L * 1024 * 1024
 
         /**

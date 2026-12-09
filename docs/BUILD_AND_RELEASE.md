@@ -123,11 +123,11 @@ It is expected to report no errors and only the "newer version available" notes.
 3. Tag and push:
 
    ```bash
-   git tag v1.0.1
+   git tag v1.1.0
    ```
 
    ```bash
-   git push origin v1.0.1
+   git push origin v1.1.0
    ```
 
    CI runs the tests (including the device suite, on an emulator), builds the APK – signed if
@@ -145,12 +145,13 @@ adb install -r app-release.apk
 
 ## Size and minification
 
-The release APK is about 10.5 MB. Roughly: 4.5 MB code (the PDF library, AndroidX, Material,
-Kotlin), 2.8 MB fonts that are written into edited PDFs, 1.6 MB character maps and font
-metrics of the PDF library, 1.5 MB resources.
+The release APK is about 10.7 MB (version 1.1.0; 1.0.1 was 10.5 MB). Roughly: 4.6 MB code
+(the PDF library, AndroidX, Material, Kotlin), 2.8 MB fonts that are written into edited
+PDFs, 1.6 MB character maps and font metrics of the PDF library, 1.5 MB resources.
 
 **Code shrinking (R8) is switched off** (`isMinifyEnabled = false` in `app/build.gradle.kts`).
-With it on the APK would be 7.0 MB instead of 10.5 MB, but the on-device test suite cannot run
+With it on the APK would be about a third smaller (measured for version 1.0.1: 7.0 MB instead
+of 10.5 MB), but the on-device test suite cannot run
 against the release build: the tests share library code with the app (Kotlin, AndroidX), and
 R8 removes or renames what the app itself does not use, so the tests crash on start with
 `NoSuchMethodError`. A release that no device test can exercise was judged a bad trade for

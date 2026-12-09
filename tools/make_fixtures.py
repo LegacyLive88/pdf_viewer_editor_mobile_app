@@ -123,6 +123,333 @@ def raw_document(pages, path, fonts=None):
     pdf.write(path, catalog)
 
 
+def make_page_tree():
+    """
+    page_tree.pdf: six pages in a page tree with several levels, for the tests of deleting,
+    adding and exporting pages.
+
+      root  (fonts and the page size are inherited from here)
+       +- A        -> page 1 "alpha", page 2 "bravo" (rotated by 90 degrees)
+       +- B        (its list of children is an object of its own; smaller page size inherited)
+       |   +- C    -> page 3 "charlie"   (the only page of its node)
+       |   +- D    -> page 4 "delta"
+       |   +- page 5 "echo" (its own page size)
+       +- page 6 "foxtrot"
+
+    Page labels: i, ii for the first two pages, then 1, 2, 3, 4.
+
+    Bookmarks (the page each leads to in brackets):
+
+      Front matter [1]               unfolded
+        Alpha section [1]
+        Bravo section [2]            through an action instead of a destination
+      Chapter charlie [3]            folded; its destination is given by name
+        Charlie details [3]
+      Chapter delta [4]              unfolded
+        Echo inside delta [5]
+      Chapter foxtrot [6]
+      Website                        opens a web address
+
+    Links: on page 1 to page 3; on page 6 to page 4 (written into the annotation list itself,
+    and that list is an object of its own), to a web address, and to the named destination
+    "charlie". The document opens on page 3.
+    """
+    pdf = RawPdf()
+    catalog = pdf.reserve()
+    root = pdf.reserve()
+    f1 = pdf.add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>")
+    node_a, node_b, node_c, node_d = pdf.reserve(), pdf.reserve(), pdf.reserve(), pdf.reserve()
+    b_kids = pdf.reserve()
+    words = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot"]
+    parents = [node_a, node_a, node_c, node_d, node_b, root]
+    extras = ["", "/Rotate 90", "", "", "/MediaBox [0 0 500 700]", ""]
+    ys = [700, 700, 520, 520, 620, 700]
+    pages = [pdf.reserve() for _ in words]
+    link = pdf.add("<< /Type /Annot /Subtype /Link /Rect [72 640 300 660] /Border [0 0 0] /Dest [%d 0 R /Fit] >>" % pages[2])
+    web_link = pdf.add("<< /Type /Annot /Subtype /Link /Rect [72 560 300 580] /Border [0 0 0] "
+                       "/A << /S /URI /URI (https://example.org/) >> >>")
+    named_link = pdf.add("<< /Type /Annot /Subtype /Link /Rect [72 520 300 540] /Border [0 0 0] /Dest (charlie) >>")
+    last_annots = pdf.add("[ << /Type /Annot /Subtype /Link /Rect [72 600 300 620] /Border [0 0 0] "
+                          "/A << /S /GoTo /D [%d 0 R /Fit] >> >> %d 0 R %d 0 R ]" % (pages[3], web_link, named_link))
+    for i, word in enumerate(words):
+        content = pdf.stream("BT /F1 16 Tf 72 %d Td (Tree page %d %s) Tj ET\n"
+                             "BT /F1 11 Tf 72 %d Td (Only page %d says %s here.) Tj ET\n"
+                             % (ys[i], i + 1, word, ys[i] - 30, i + 1, word.upper()))
+        annots = " /Annots [%d 0 R]" % link if i == 0 else " /Annots %d 0 R" % last_annots if i == 5 else ""
+        pdf.set(pages[i], "<< /Type /Page /Parent %d 0 R /Contents %d 0 R %s%s >>" % (parents[i], content, extras[i], annots))
+    pdf.set(node_a, "<< /Type /Pages /Parent %d 0 R /Count 2 /Kids [%d 0 R %d 0 R] >>" % (root, pages[0], pages[1]))
+    pdf.set(node_b, "<< /Type /Pages /Parent %d 0 R /Count 3 /Kids %d 0 R /MediaBox [0 0 400 600] >>" % (root, b_kids))
+    pdf.set(b_kids, "[%d 0 R %d 0 R %d 0 R]" % (node_c, node_d, pages[4]))
+    pdf.set(node_c, "<< /Type /Pages /Parent %d 0 R /Count 1 /Kids [%d 0 R] >>" % (node_b, pages[2]))
+    pdf.set(node_d, "<< /Type /Pages /Parent %d 0 R /Count 1 /Kids [%d 0 R] >>" % (node_b, pages[3]))
+    pdf.set(root, "<< /Type /Pages /Count 6 /Kids [%d 0 R %d 0 R %d 0 R] /MediaBox [0 0 612 792] "
+                  "/Resources << /Font << /F1 %d 0 R >> >> >>" % (node_a, node_b, pages[5], f1))
+
+    outlines = pdf.reserve()
+    front, alpha, bravo, charlie, details, delta, echo, foxtrot, web = [pdf.reserve() for _ in range(9)]
+    pdf.set(front, "<< /Title (Front matter) /Parent %d 0 R /Next %d 0 R /First %d 0 R /Last %d 0 R /Count 2 "
+                   "/Dest [%d 0 R /Fit] >>" % (outlines, charlie, alpha, bravo, pages[0]))
+    pdf.set(alpha, "<< /Title (Alpha section) /Parent %d 0 R /Next %d 0 R /Dest [%d 0 R /XYZ 72 700 0] >>" % (front, bravo, pages[0]))
+    pdf.set(bravo, "<< /Title (Bravo section) /Parent %d 0 R /Prev %d 0 R /A << /S /GoTo /D [%d 0 R /Fit] >> >>" % (front, alpha, pages[1]))
+    pdf.set(charlie, "<< /Title (Chapter charlie) /Parent %d 0 R /Prev %d 0 R /Next %d 0 R /First %d 0 R /Last %d 0 R "
+                     "/Count -1 /Dest (charlie) >>" % (outlines, front, delta, details, details))
+    pdf.set(details, "<< /Title (Charlie details) /Parent %d 0 R /Dest [%d 0 R /Fit] >>" % (charlie, pages[2]))
+    pdf.set(delta, "<< /Title (Chapter delta) /Parent %d 0 R /Prev %d 0 R /Next %d 0 R /First %d 0 R /Last %d 0 R "
+                   "/Count 1 /Dest [%d 0 R /Fit] >>" % (outlines, charlie, foxtrot, echo, echo, pages[3]))
+    pdf.set(echo, "<< /Title (Echo inside delta) /Parent %d 0 R /Dest [%d 0 R /Fit] >>" % (delta, pages[4]))
+    pdf.set(foxtrot, "<< /Title (Chapter foxtrot) /Parent %d 0 R /Prev %d 0 R /Next %d 0 R /Dest [%d 0 R /Fit] >>" % (
+        outlines, delta, web, pages[5]))
+    pdf.set(web, "<< /Title (Website) /Parent %d 0 R /Prev %d 0 R /A << /S /URI /URI (https://example.org/) >> >>" % (
+        outlines, foxtrot))
+    pdf.set(outlines, "<< /Type /Outlines /First %d 0 R /Last %d 0 R /Count 8 >>" % (front, web))
+    pdf.set(catalog, "<< /Type /Catalog /Pages %d 0 R /Outlines %d 0 R /OpenAction [%d 0 R /Fit] "
+                     "/Names << /Dests << /Names [(charlie) [%d 0 R /Fit]] >> >> "
+                     "/PageLabels << /Nums [0 << /S /r >> 2 << /S /D /St 1 >>] >> >>" % (root, outlines, pages[2], pages[2]))
+    pdf.write(out("page_tree.pdf"), catalog)
+
+
+def make_form_pages():
+    """
+    form_pages.pdf: three pages of a form, for the tests of what happens to form fields when
+    their page leaves the document.
+
+      name          text field on page 1 (field and widget in one object)
+      agree         check box shown twice: on page 1 and on page 2
+      notes         text field on page 2, also listed in the calculation order
+      group.child   text field on page 3   } two fields under one parent
+      group.other   text field on page 1   }
+
+    The list of fields is an object of its own, and so is the form.
+    """
+    pdf = RawPdf()
+    catalog = pdf.reserve()
+    root = pdf.reserve()
+    f1 = pdf.add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>")
+    pages = [pdf.reserve() for _ in range(3)]
+    form, fields = pdf.reserve(), pdf.reserve()
+    name, agree, agree_1, agree_2, notes, group, child, other = [pdf.reserve() for _ in range(8)]
+
+    def text_field(obj, title, value, page, rect, parent=None):
+        pdf.set(obj, "<< /Type /Annot /Subtype /Widget /FT /Tx /T (%s) /V (%s) /Rect %s /P %d 0 R /F 4 "
+                     "/DA (/Helv 12 Tf 0 g)%s >>" % (title, value, rect, page, " /Parent %d 0 R" % parent if parent else ""))
+
+    text_field(name, "name", "Alice Example", pages[0], "[72 600 300 624]")
+    text_field(notes, "notes", "A private note", pages[1], "[72 600 300 624]")
+    text_field(child, "child", "Typed on page three", pages[2], "[72 600 300 624]", group)
+    text_field(other, "other", "Typed on page one", pages[0], "[72 500 300 524]", group)
+    pdf.set(group, "<< /T (group) /Kids [%d 0 R %d 0 R] >>" % (child, other))
+    pdf.set(agree, "<< /FT /Btn /T (agree) /V /Off /Kids [%d 0 R %d 0 R] >>" % (agree_1, agree_2))
+    for widget, page in ((agree_1, pages[0]), (agree_2, pages[1])):
+        pdf.set(widget, "<< /Type /Annot /Subtype /Widget /Parent %d 0 R /Rect [72 550 86 564] /P %d 0 R /F 4 /AS /Off >>" % (agree, page))
+    pdf.set(fields, "[%d 0 R %d 0 R %d 0 R %d 0 R]" % (name, agree, notes, group))
+    pdf.set(form, "<< /Fields %d 0 R /CO [%d 0 R] /NeedAppearances true /DA (/Helv 12 Tf 0 g) "
+                  "/DR << /Font << /Helv %d 0 R >> >> >>" % (fields, notes, f1))
+    annots = ["[%d 0 R %d 0 R %d 0 R]" % (name, agree_1, other), "[%d 0 R %d 0 R]" % (agree_2, notes), "[%d 0 R]" % child]
+    for i, page in enumerate(pages):
+        content = pdf.stream("BT /F1 16 Tf 72 700 Td (Form page %d) Tj ET\n" % (i + 1))
+        pdf.set(page, "<< /Type /Page /Parent %d 0 R /Contents %d 0 R /Annots %s >>" % (root, content, annots[i]))
+    pdf.set(root, "<< /Type /Pages /Count 3 /Kids [%s] /MediaBox [0 0 612 792] /Resources << /Font << /F1 %d 0 R >> >> >>" % (
+        " ".join("%d 0 R" % p for p in pages), f1))
+    pdf.set(catalog, "<< /Type /Catalog /Pages %d 0 R /AcroForm %d 0 R >>" % (root, form))
+    pdf.write(out("form_pages.pdf"), catalog)
+
+
+def make_layers():
+    """
+    layers.pdf: two pages, for the tests of adding pages whose content is on layers.
+
+      page 1   ordinary text, large text on the layer "Hidden draft" (switched off), and a
+               line on the layer "Shown notes" (switched on)
+      page 2   ordinary text only
+
+    A page copied into another document must keep what is hidden hidden. The file says it is
+    PDF 1.5 in its catalog only, as a file does that was updated by a newer program.
+    """
+    pdf = RawPdf()
+    catalog = pdf.reserve()
+    root = pdf.reserve()
+    f1 = pdf.add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>")
+    hidden = pdf.add("<< /Type /OCG /Name (Hidden draft) >>")
+    shown = pdf.add("<< /Type /OCG /Name (Shown notes) >>")
+    c1 = pdf.stream("BT /F1 16 Tf 72 700 Td (Layers page 1 visible) Tj ET\n"
+                    "/OC /MC0 BDC BT /F1 30 Tf 72 500 Td (HIDDEN DRAFT MARK) Tj ET EMC\n"
+                    "/OC /MC1 BDC BT /F1 12 Tf 72 640 Td (Shown layer note) Tj ET EMC\n")
+    c2 = pdf.stream("BT /F1 16 Tf 72 700 Td (Layers page 2 plain) Tj ET\n")
+    p1 = pdf.add("<< /Type /Page /Parent %d 0 R /Contents %d 0 R /Resources << /Font << /F1 %d 0 R >> "
+                 "/Properties << /MC0 %d 0 R /MC1 %d 0 R >> >> >>" % (root, c1, f1, hidden, shown))
+    p2 = pdf.add("<< /Type /Page /Parent %d 0 R /Contents %d 0 R /Resources << /Font << /F1 %d 0 R >> >> >>" % (root, c2, f1))
+    pdf.set(root, "<< /Type /Pages /Count 2 /Kids [%d 0 R %d 0 R] /MediaBox [0 0 612 792] >>" % (p1, p2))
+    pdf.set(catalog, "<< /Type /Catalog /Version /1.5 /Pages %d 0 R /OCProperties << /OCGs [%d 0 R %d 0 R] "
+                     "/D << /Name (Default) /OFF [%d 0 R] /Order [%d 0 R %d 0 R] "
+                     "/AS [<< /Event /Print /Category [/Print] /OCGs [%d 0 R] >>] >> >> >>" % (
+                         root, hidden, shown, hidden, hidden, shown, hidden))
+    pdf.write(out("layers.pdf"), catalog)
+
+
+def make_extras():
+    """
+    extras.pdf: three pages that the document refers to from every place a PDF can, for the
+    tests of what a copy that leaves pages out must not contain, and of what comes along when
+    pages are added to another document. Every piece carries a word that occurs nowhere else.
+
+      page 1   text "amber", picture Im1 (its bytes read AMBERPIXELS!)
+      page 2   text "birch", picture Im2 (BIRCHPIXELS!), and the drawing Fm2, which has no
+               resources of its own and draws Fm3 ("formtext birchform")
+      page 3   text "cedar", picture Im3 (CEDARPIXELS!)
+
+    All pages draw from one pool of resources, inherited from the top of the page tree.
+
+      bookmarks        Chapter amberbook [1, by name], Chapter birchbook [2], Chapter cedarbook [3]
+      named places     amberplace [1], birchplace [2], cedarplace [3] in a name tree with two
+                       levels; oldamberplace [1], oldcedarplace [3] in the catalog (the old way)
+      links            page 1: to "cedarplace", and to "birchplace" through an action;
+                       page 3: to "oldamberplace"
+      structure tree   one element per page with a description: amberalt, birchalt, cedaralt
+      article thread   over pages 1 and 3, called "threadtitle"
+      attachment       note.txt, saying "attachment walnut"
+      form             text field "remark" on page 2 holding "typed birchvalue"; a second
+                       description of the form (XFA) saying "xfa maple"
+      private data     of the program that made the file: "private teak"
+      page labels      A-1, A-2, A-3
+      title            "Extras fixture"; the document opens on page 3
+    """
+    pdf = RawPdf()
+    catalog = pdf.reserve()
+    root = pdf.reserve()
+    f1 = pdf.add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>")
+    words = ["amber", "birch", "cedar"]
+    pages = [pdf.reserve() for _ in words]
+    images = [pdf.stream("%sPIXELS!" % w.upper(), " /Type /XObject /Subtype /Image /Width 2 /Height 2 "
+                         "/ColorSpace /DeviceRGB /BitsPerComponent 8") for w in words]
+    fm3 = pdf.stream("BT /F1 10 Tf 0 4 Td (formtext birchform) Tj ET\n",
+                     " /Type /XObject /Subtype /Form /BBox [0 0 200 20] /Resources << /Font << /F1 %d 0 R >> >>" % f1)
+    fm2 = pdf.stream("q /Fm3 Do Q\n", " /Type /XObject /Subtype /Form /BBox [0 0 200 20]")
+
+    struct_root = pdf.reserve()
+    elems = [pdf.add("<< /Type /StructElem /S /P /P %d 0 R /Pg %d 0 R /K 0 /Alt (alt %salt) >>" % (struct_root, pages[i], w))
+             for i, w in enumerate(words)]
+    pdf.set(struct_root, "<< /Type /StructTreeRoot /K [%s] /ParentTree << /Nums [0 [%d 0 R] 1 [%d 0 R] 2 [%d 0 R]] >> "
+                         "/ParentTreeNextKey 3 >>" % (" ".join("%d 0 R" % e for e in elems), elems[0], elems[1], elems[2]))
+
+    thread, bead1, bead3 = pdf.reserve(), pdf.reserve(), pdf.reserve()
+    pdf.set(thread, "<< /Type /Thread /F %d 0 R /I << /Title (threadtitle) >> >>" % bead1)
+    pdf.set(bead1, "<< /Type /Bead /T %d 0 R /N %d 0 R /V %d 0 R /P %d 0 R /R [72 690 400 720] >>" % (thread, bead3, bead3, pages[0]))
+    pdf.set(bead3, "<< /Type /Bead /N %d 0 R /V %d 0 R /P %d 0 R /R [72 690 400 720] >>" % (bead1, bead1, pages[2]))
+
+    attached = pdf.stream("attachment walnut\n", " /Type /EmbeddedFile")
+    filespec = pdf.add("<< /Type /Filespec /F (note.txt) /UF (note.txt) /EF << /F %d 0 R >> >>" % attached)
+
+    xfa = pdf.stream("<xdp><template>xfa maple</template></xdp>")
+    field = pdf.add("<< /Type /Annot /Subtype /Widget /FT /Tx /T (remark) /V (typed birchvalue) /Rect [72 500 300 524] "
+                    "/P %d 0 R /F 4 /DA (/Helv 12 Tf 0 g) >>" % pages[1])
+    form = pdf.add("<< /Fields [%d 0 R] /XFA %d 0 R /DA (/Helv 12 Tf 0 g) /DR << /Font << /Helv %d 0 R >> >> "
+                   "/NeedAppearances true >>" % (field, xfa, f1))
+
+    link_cedar = pdf.add("<< /Type /Annot /Subtype /Link /Rect [72 640 300 660] /Border [0 0 0] /Dest (cedarplace) >>")
+    link_birch = pdf.add("<< /Type /Annot /Subtype /Link /Rect [72 610 300 630] /Border [0 0 0] "
+                         "/A << /S /GoTo /D (birchplace) >> >>")
+    link_amber = pdf.add("<< /Type /Annot /Subtype /Link /Rect [72 640 300 660] /Border [0 0 0] /Dest /oldamberplace >>")
+
+    outlines, b1, b2, b3 = pdf.reserve(), pdf.reserve(), pdf.reserve(), pdf.reserve()
+    pdf.set(b1, "<< /Title (Chapter amberbook) /Parent %d 0 R /Next %d 0 R /Dest (amberplace) >>" % (outlines, b2))
+    pdf.set(b2, "<< /Title (Chapter birchbook) /Parent %d 0 R /Prev %d 0 R /Next %d 0 R /Dest [%d 0 R /Fit] >>" % (
+        outlines, b1, b3, pages[1]))
+    pdf.set(b3, "<< /Title (Chapter cedarbook) /Parent %d 0 R /Prev %d 0 R /Dest [%d 0 R /Fit] >>" % (outlines, b2, pages[2]))
+    pdf.set(outlines, "<< /Type /Outlines /First %d 0 R /Last %d 0 R /Count 3 >>" % (b1, b3))
+
+    leaf1 = pdf.add("<< /Limits [(amberplace) (birchplace)] /Names [(amberplace) [%d 0 R /Fit] "
+                    "(birchplace) << /D [%d 0 R /Fit] >>] >>" % (pages[0], pages[1]))
+    leaf2 = pdf.add("<< /Limits [(cedarplace) (cedarplace)] /Names [(cedarplace) [%d 0 R /Fit]] >>" % pages[2])
+    places = pdf.add("<< /Kids [%d 0 R %d 0 R] >>" % (leaf1, leaf2))
+    info = pdf.add("<< /Title (Extras fixture) /Producer (tools/make_fixtures.py) >>")
+
+    extras = ["/StructParents 0 /Annots [%d 0 R %d 0 R] /B [%d 0 R]" % (link_cedar, link_birch, bead1),
+              "/StructParents 1 /Annots [%d 0 R]" % field,
+              "/StructParents 2 /Annots [%d 0 R] /B [%d 0 R]" % (link_amber, bead3)]
+    for i, w in enumerate(words):
+        body = ("/P << /MCID 0 >> BDC BT /F1 16 Tf 72 700 Td (Extras page %d %s) Tj ET EMC\n" % (i + 1, w)
+                + "q 40 0 0 40 72 560 cm /Im%d Do Q\n" % (i + 1))
+        if i == 1:
+            body += "q 1 0 0 1 72 460 cm /Fm2 Do Q\n"
+        pdf.set(pages[i], "<< /Type /Page /Parent %d 0 R /Contents %d 0 R %s >>" % (root, pdf.stream(body), extras[i]))
+    pdf.set(root, "<< /Type /Pages /Count 3 /Kids [%s] /MediaBox [0 0 612 792] /Resources << /Font << /F1 %d 0 R >> "
+                  "/XObject << /Im1 %d 0 R /Im2 %d 0 R /Im3 %d 0 R /Fm2 %d 0 R /Fm3 %d 0 R >> >> >>" % (
+                      " ".join("%d 0 R" % p for p in pages), f1, images[0], images[1], images[2], fm2, fm3))
+    pdf.set(catalog, "<< /Type /Catalog /Pages %d 0 R /Outlines %d 0 R /OpenAction [%d 0 R /Fit] "
+                     "/Names << /Dests %d 0 R /EmbeddedFiles << /Names [(note.txt) %d 0 R] >> >> "
+                     "/Dests << /oldamberplace [%d 0 R /Fit] /oldcedarplace [%d 0 R /Fit] >> "
+                     "/StructTreeRoot %d 0 R /MarkInfo << /Marked true >> /Threads [%d 0 R] /AcroForm %d 0 R "
+                     "/PieceInfo << /Example << /LastModified (D:20240101000000Z) /Private (private teak) >> >> "
+                     "/PageLabels << /Nums [0 << /P (A-) /S /D >>] >> >>" % (
+                         root, outlines, pages[2], places, filespec, pages[0], pages[2], struct_root, thread, form))
+    pdf.write(out("extras.pdf"), catalog, trailer_extra=" /Info %d 0 R" % info)
+
+
+def make_pool():
+    """
+    pool.pdf: three pages that all name the same list of resources, an object of its own that
+    holds every picture of the document. Programs that make invoices and reports often write
+    their files this way. Nothing but the page tree refers to the pages: no bookmarks, no
+    links, no structure. So when a page is deleted, nothing in the document shows that it was
+    ever there, and its picture is still on the list of every other page.
+
+      page 1   text "copper", picture Im1 (its bytes read COPPERPIXEL!)
+      page 2   text "nickel", picture Im2 (NICKELPIXEL!)
+      page 3   text "silver", picture Im3 (SILVERPIXEL!) and, once more, the picture of page 1
+    """
+    pdf = RawPdf()
+    catalog = pdf.reserve()
+    root = pdf.reserve()
+    f1 = pdf.add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>")
+    words = ["copper", "nickel", "silver"]
+    images = [pdf.stream("%sPIXEL!" % w.upper(), " /Type /XObject /Subtype /Image /Width 2 /Height 2 "
+                         "/ColorSpace /DeviceRGB /BitsPerComponent 8") for w in words]
+    pool = pdf.add("<< /Font << /F1 %d 0 R >> /XObject << /Im1 %d 0 R /Im2 %d 0 R /Im3 %d 0 R >> >>" % (
+        f1, images[0], images[1], images[2]))
+    pages = []
+    for i, w in enumerate(words):
+        body = ("BT /F1 16 Tf 72 700 Td (Pool page %d %s) Tj ET\n" % (i + 1, w)
+                + "q 40 0 0 40 72 560 cm /Im%d Do Q\n" % (i + 1))
+        if i == 2:
+            body += "q 40 0 0 40 172 560 cm /Im1 Do Q\n"
+        pages.append(pdf.add("<< /Type /Page /Parent %d 0 R /MediaBox [0 0 612 792] /Resources %d 0 R /Contents %d 0 R >>" % (
+            root, pool, pdf.stream(body))))
+    pdf.set(root, "<< /Type /Pages /Count 3 /Kids [%s] >>" % " ".join("%d 0 R" % p for p in pages))
+    pdf.set(catalog, "<< /Type /Catalog /Pages %d 0 R >>" % root)
+    pdf.write(out("pool.pdf"), catalog)
+
+
+def make_signed():
+    """
+    signed.pdf: two pages, and on the first a signature field that holds a digital signature.
+
+    The signature is not a real one and would not verify. It is built like one, which is what
+    matters here: the app must leave it exactly alone when it copies the file, leave it out
+    when it copies the pages into another document, and not be confused by it when it writes
+    the document anew. The field shows "Signed by signame"; the signature itself names
+    "Signer signame".
+    """
+    pdf = RawPdf()
+    catalog = pdf.reserve()
+    root = pdf.reserve()
+    f1 = pdf.add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>")
+    pages = [pdf.reserve(), pdf.reserve()]
+    signature = pdf.add("<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter /adbe.pkcs7.detached /Name (Signer signame) "
+                        "/M (D:20240101000000Z) /ByteRange [0 100 200 300] /Contents <" + "00" * 64 + "> >>")
+    look = pdf.stream("BT /F1 9 Tf 2 8 Td (Signed by signame) Tj ET\n",
+                      " /Type /XObject /Subtype /Form /BBox [0 0 200 24] /Resources << /Font << /F1 %d 0 R >> >>" % f1)
+    widget = pdf.add("<< /Type /Annot /Subtype /Widget /FT /Sig /T (Signature1) /V %d 0 R /Rect [72 500 272 524] "
+                     "/P %d 0 R /F 132 /AP << /N %d 0 R >> >>" % (signature, pages[0], look))
+    for i, page in enumerate(pages):
+        content = pdf.stream("BT /F1 16 Tf 72 700 Td (Signed page %d %s) Tj ET\n" % (i + 1, ["contract", "appendix"][i]))
+        pdf.set(page, "<< /Type /Page /Parent %d 0 R /Contents %d 0 R%s >>" % (
+            root, content, " /Annots [%d 0 R]" % widget if i == 0 else ""))
+    pdf.set(root, "<< /Type /Pages /Count 2 /Kids [%d 0 R %d 0 R] /MediaBox [0 0 612 792] "
+                  "/Resources << /Font << /F1 %d 0 R >> >> >>" % (pages[0], pages[1], f1))
+    pdf.set(catalog, "<< /Type /Catalog /Pages %d 0 R /AcroForm << /Fields [%d 0 R] /SigFlags 3 >> >>" % (root, widget))
+    pdf.write(out("signed.pdf"), catalog)
+
+
 def esc(s):
     return s.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
 
@@ -262,6 +589,29 @@ def make_reportlab():
 # --------------------------------------------------------------------------------------------
 # Hand-written content streams
 # --------------------------------------------------------------------------------------------
+def make_a4():
+    # a4_turned.pdf: pages whose size is not a whole number of points. A4 is 595.276 x 841.89;
+    # here it is upright, turned each way and cropped, and there is a page whose media box
+    # starts somewhere else. Android's renderer counts in whole points - it calls A4
+    # 595 x 841 - and some of its versions draw the page fitted into that, a fraction of a
+    # percent smaller than it is. Whatever is checked against a drawing by its coordinates
+    # has to allow for that, and nowhere more than in the far corner of a page.
+    a4 = "[0 0 595.276 841.89]"
+    frame = "0.6 G 0.75 w 12.5 12.5 570.276 816.89 re S\n"
+    content = (para_stream(["A4 page text line one", "and a second line below it."], 72, 740)
+               + para_stream(["Bottom marker"], 72, 100) + frame)
+    raw_document([
+        {"content": content, "mediabox": a4},
+        {"content": content, "mediabox": a4, "extra": "/Rotate 90"},
+        {"content": content, "mediabox": a4, "extra": "/Rotate 180"},
+        {"content": content, "mediabox": a4, "extra": "/Rotate 270"},
+        {"content": content, "mediabox": a4, "extra": "/Rotate 90 /CropBox [20.4 30.7 570.15 811.6]"},
+        {"content": para_stream(["Offset media box text", "second offset line"], 60, 560)
+         + para_stream(["Bottom marker"], 60, 80) + "0.6 G 0.75 w 22.5 32.25 395.9 571.7 re S\n",
+         "mediabox": "[10.5 20.25 430.4 615.95]"},
+    ], out("a4_turned.pdf"))
+
+
 def make_raw():
     # rotated.pdf: same content on pages rotated 0/90/180/270, plus crop box and media box offsets
     content = (para_stream(["Rotated page text line one", "and a second line below it."], 72, 700)
@@ -276,6 +626,8 @@ def make_raw():
          "mediabox": "[100 100 712 892]"},
         {"content": content, "extra": "/Rotate -90"},
     ], out("rotated.pdf"))
+
+    make_a4()
 
     # operators.pdf: the less common ways of showing text
     p1 = "\n".join([
@@ -683,6 +1035,12 @@ def main():
     print("Writing fixtures to", OUT)
     make_reportlab()
     make_raw()
+    make_page_tree()
+    make_form_pages()
+    make_layers()
+    make_extras()
+    make_pool()
+    make_signed()
     if make_libreoffice():
         make_cairo()
     make_chromium()

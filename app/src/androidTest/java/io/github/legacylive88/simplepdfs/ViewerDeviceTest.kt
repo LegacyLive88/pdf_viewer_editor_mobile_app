@@ -4,20 +4,26 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.SystemClock
+import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.View
 import androidx.core.content.FileProvider
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModelProvider
 import androidx.test.core.app.ActivityScenario
 import androidx.test.espresso.Espresso.onView
 import androidx.test.espresso.action.ViewActions.click
 import androidx.test.espresso.action.ViewActions.closeSoftKeyboard
 import androidx.test.espresso.action.ViewActions.replaceText
+import androidx.test.espresso.action.ViewActions.scrollTo
+import androidx.test.espresso.assertion.ViewAssertions.doesNotExist
 import androidx.test.espresso.assertion.ViewAssertions.matches
 import androidx.test.espresso.matcher.RootMatchers.isDialog
 import androidx.test.espresso.matcher.RootMatchers.isPlatformPopup
+import androidx.test.espresso.matcher.ViewMatchers.isChecked
 import androidx.test.espresso.matcher.ViewMatchers.isDescendantOfA
 import androidx.test.espresso.matcher.ViewMatchers.isDisplayed
+import androidx.test.espresso.matcher.ViewMatchers.isEnabled
 import androidx.test.espresso.matcher.ViewMatchers.withContentDescription
 import androidx.test.espresso.matcher.ViewMatchers.withEffectiveVisibility
 import androidx.test.espresso.matcher.ViewMatchers.withId
@@ -26,19 +32,31 @@ import androidx.test.espresso.matcher.ViewMatchers.Visibility
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.platform.graphics.HardwareRendererCompat
+import androidx.test.uiautomator.UiDevice
 import io.github.legacylive88.simplepdfs.pdfcore.AnnotationKind
+import io.github.legacylive88.simplepdfs.pdfcore.CopiedPage
 import io.github.legacylive88.simplepdfs.pdfcore.MarkupKind
 import io.github.legacylive88.simplepdfs.pdfcore.PageChange
+import io.github.legacylive88.simplepdfs.pdfcore.PagePair
 import io.github.legacylive88.simplepdfs.pdfcore.PageSize
+import io.github.legacylive88.simplepdfs.pdfcore.PdfEditException
 import io.github.legacylive88.simplepdfs.pdfcore.PdfPoint
 import io.github.legacylive88.simplepdfs.pdfcore.PdfSession
+import io.github.legacylive88.simplepdfs.pdfcore.PlacedPicture
 import io.github.legacylive88.simplepdfs.pdfcore.Quad
+import io.github.legacylive88.simplepdfs.pdfcore.SaveCheck
+import io.github.legacylive88.simplepdfs.pdfcore.StampImage
 import io.github.legacylive88.simplepdfs.render.AnnotationProbe
 import io.github.legacylive88.simplepdfs.render.PlatformRasterizer
+import io.github.legacylive88.simplepdfs.render.RenderComparison
 import io.github.legacylive88.simplepdfs.render.RendererFactory
+import io.github.legacylive88.simplepdfs.render.TurnedPages
+import io.github.legacylive88.simplepdfs.sign.PictureReader
+import io.github.legacylive88.simplepdfs.sign.SignaturePicture
 import io.github.legacylive88.simplepdfs.view.PdfPagesView
 import org.hamcrest.Matchers.allOf
 import org.hamcrest.Matchers.containsString
+import org.hamcrest.Matchers.not
 import org.junit.After
 import org.junit.Before
 import org.junit.Assert.assertEquals
@@ -52,8 +70,8 @@ import java.io.File
 import java.io.FileOutputStream
 
 /**
- * The six features exercised on a real Android runtime: real platform PDF rendering, real
- * touch events, the real file being written.
+ * The features exercised on a real Android runtime: real platform PDF rendering, real touch
+ * events, the real file being written.
  *
  * Each test copies a fixture into the app's storage, opens it through an "Open with" intent and
  * then works the UI. What ended up in the file is checked by reading it back with a fresh
@@ -82,6 +100,7 @@ class ViewerDeviceTest {
 
     @After
     fun tearDown() {
+        DocumentViewModel.holdMeasuring = false
         scenario?.close()
     }
 
@@ -134,10 +153,10 @@ class ViewerDeviceTest {
 
     private fun waitForIdleEngine() = waitFor("engine idle") { val s = state(); !s.working && !s.textBusy }
 
-    /** A fresh look at what is in the file on disk right now. */
-    private fun <T> readFile(block: (PdfSession) -> T): T {
+    /** A fresh look at what is in the file on disk right now (or in another file the app wrote). */
+    private fun <T> readFile(source: File = file, block: (PdfSession) -> T): T {
         val copy = File(dir, "check-${System.nanoTime()}.pdf")
-        file.copyTo(copy, overwrite = true)
+        source.copyTo(copy, overwrite = true)
         val session = PdfSession.open(context, copy, File(dir, "check-work-${System.nanoTime()}"))
         try {
             return block(session)
@@ -192,6 +211,144 @@ class ViewerDeviceTest {
         }
         instrumentation.waitForIdleSync()
     }
+
+    /**
+     * Two fingers on the pages, moving apart or towards each other along a horizontal line
+     * through [centre] (a position in the page view). The touches are handed to the system, so
+     * they reach the app the way real ones do.
+     */
+    private fun pinch(centre: FloatArray, fromSpan: Float, toSpan: Float, steps: Int = 30) {
+        val origin = IntArray(2)
+        onActivity { pagesView(it).getLocationOnScreen(origin) }
+        val x = origin[0] + centre[0]
+        val y = origin[1] + centre[1]
+        val fingers = Array(2) { i -> MotionEvent.PointerProperties().apply { id = i; toolType = MotionEvent.TOOL_TYPE_FINGER } }
+        fun at(span: Float) = Array(2) { i ->
+            MotionEvent.PointerCoords().apply { this.x = x + (i - 0.5f) * span; this.y = y; pressure = 1f; size = 1f }
+        }
+        val down = SystemClock.uptimeMillis()
+        fun send(action: Int, count: Int, span: Float) {
+            val e = MotionEvent.obtain(
+                down, SystemClock.uptimeMillis(), action, count, fingers, at(span),
+                0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0,
+            )
+            assertTrue("the system accepts the touch", instrumentation.uiAutomation.injectInputEvent(e, true))
+            e.recycle()
+        }
+        val second = 1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT
+        send(MotionEvent.ACTION_DOWN, 1, fromSpan)
+        send(MotionEvent.ACTION_POINTER_DOWN or second, 2, fromSpan)
+        for (i in 1..steps) {
+            send(MotionEvent.ACTION_MOVE, 2, fromSpan + (toSpan - fromSpan) * i / steps)
+            SystemClock.sleep(10)
+        }
+        send(MotionEvent.ACTION_POINTER_UP or second, 2, toSpan)
+        send(MotionEvent.ACTION_UP, 1, toSpan)
+        instrumentation.waitForIdleSync()
+    }
+
+    private fun zoom(): Float = onActivity { pagesView(it).zoom }
+
+    /** Puts another fixture next to the open document, as a file the reader might pick. */
+    private fun other(fixture: String): File {
+        val target = File(File(dir, "docs").apply { mkdirs() }, "other-$fixture")
+        instrumentation.context.assets.open("fixtures/$fixture").use { input ->
+            FileOutputStream(target).use { input.copyTo(it) }
+        }
+        return target
+    }
+
+    private fun bytesAsText(f: File) = String(f.readBytes(), Charsets.ISO_8859_1)
+
+    /**
+     * Whether this device has a screen for choosing a file ([Intent.ACTION_OPEN_DOCUMENT]) or
+     * a place to save one ([Intent.ACTION_CREATE_DOCUMENT]). Phones do. The slimmed-down
+     * system images made for automated tests come without, and there the app has to say so
+     * instead of doing nothing. Since Android 11 the question is put to the system through
+     * the shell, because an app is no longer told about other apps it has no business with.
+     */
+    private fun deviceHasFileScreenFor(action: String, type: String = "application/pdf"): Boolean {
+        // Before Android 11 an app is told, so it is simply asked. (The shell would not do
+        // there: on Android 7 its command leaves the kind of file out of the question and
+        // finds no screen for anything, though there is one.)
+        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.R) {
+            val intent = Intent(action).addCategory(Intent.CATEGORY_OPENABLE).setType(type)
+            return context.packageManager.resolveActivity(intent, android.content.pm.PackageManager.MATCH_DEFAULT_ONLY) != null
+        }
+        val answer = shell("cmd package resolve-activity --brief -a $action -c android.intent.category.OPENABLE -t $type")
+        return !answer.contains("No activity found")
+    }
+
+    /**
+     * Some buttons lead to a screen of the system: the file picker, the share sheet. Those
+     * screens are the system's to get right, and they look different on every Android version.
+     * This waits until one has come in front of the app, lets [whileItShows] look at what the
+     * app keeps in mind meanwhile, and leaves the screen with Back, as a reader who changed
+     * their mind would.
+     */
+    private fun leaveSystemScreen(whileItShows: () -> Unit = {}) {
+        val running = scenario!!
+        waitFor("a system screen in front of the app", 60_000) { running.state != Lifecycle.State.RESUMED }
+        whileItShows()
+        val device = UiDevice.getInstance(instrumentation)
+        for (attempt in 1..5) {
+            if (running.state == Lifecycle.State.RESUMED) break
+            device.pressBack()
+            val end = SystemClock.uptimeMillis() + 6_000
+            while (SystemClock.uptimeMillis() < end && running.state != Lifecycle.State.RESUMED) SystemClock.sleep(100)
+        }
+        assertEquals("back in the app", Lifecycle.State.RESUMED, running.state)
+        instrumentation.waitForIdleSync()
+    }
+
+    /** Opens the menu behind the three dots in the title bar and chooses an entry. */
+    private fun chooseFromMenu(entry: Int) {
+        onView(withContentDescription(androidx.appcompat.R.string.abc_action_menu_overflow_description)).perform(click())
+        // the menu is a window of its own, which may take a moment to appear
+        onView(withText(entry)).inRoot(isPlatformPopup()).perform(click())
+    }
+
+    /** Waits until a text is on the screen (messages slide in and stay for a few seconds). */
+    private fun waitForText(text: String, timeoutMs: Long = 10_000) = waitFor("'$text' on the screen", timeoutMs) {
+        try {
+            onView(withText(text)).check(matches(isDisplayed())); true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    /**
+     * The message at the bottom of the screen is [text], and it is there from its first word
+     * to its last: a message bar left to itself shows two lines and drops the rest.
+     */
+    private fun assertMessageWhole(text: String, timeoutMs: Long = 10_000) {
+        waitForText(text, timeoutMs)
+        val problem = onActivity { activity ->
+            val view = activity.findViewById<android.widget.TextView>(com.google.android.material.R.id.snackbar_text)
+                ?: return@onActivity "no message on the screen"
+            val layout = view.layout ?: return@onActivity "the message is not laid out"
+            val last = layout.lineCount - 1
+            when {
+                view.text.toString() != text -> "another message is showing: ${view.text}"
+                layout.getEllipsisCount(last) > 0 -> "cut off after ${layout.lineCount} lines"
+                layout.getLineEnd(last) < text.length -> "only ${layout.getLineEnd(last)} of ${text.length} characters are shown"
+                layout.height > view.height - view.paddingTop - view.paddingBottom -> "its ${layout.lineCount} lines do not fit the bar"
+                else -> null
+            }
+        }
+        assertNull("'$text': $problem", problem)
+    }
+
+    private fun waitForEditor() = waitFor("editor shown") {
+        try {
+            onView(withId(R.id.editText)).inRoot(isDialog()).check(matches(isDisplayed())); true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun subtitleShows(text: String) =
+        onView(allOf(withText(text), isDescendantOfA(withId(R.id.toolbar)))).check(matches(isDisplayed()))
 
     private fun screenshot(name: String) {
         instrumentation.waitForIdleSync()
@@ -283,23 +440,59 @@ class ViewerDeviceTest {
     }
 
     @Test
-    fun feature4_zoomButtonsChangeTheMagnification() {
+    fun feature4_pinchingWithTwoFingersZoomsInAndOut() {
         launch("basic.pdf")
-        val start = onActivity { pagesView(it).zoom }
-        assertEquals(1f, start, 0.001f)
-        onView(withId(R.id.toolZoomIn)).perform(click())
-        waitFor("zoomed in") { onActivity { pagesView(it).zoom } > 1.35f }
-        onView(withId(R.id.toolZoomIn)).perform(click())
-        waitFor("zoomed in twice") { onActivity { pagesView(it).zoom } > 1.9f }
+        assertEquals(1f, zoom(), 0.001f)
+        // Earlier versions had buttons for this. Two fingers do it, as everywhere else.
+        onView(withContentDescription(containsString("oom"))).check(doesNotExist())
+
+        // Android only takes two fingers for a pinch when they are a good way apart (27 mm).
+        val metrics = context.resources.displayMetrics
+        val width = onActivity { pagesView(it).width }.toFloat()
+        val near = 30f / 25.4f * metrics.xdpi
+        val far = 0.76f * width
+        assertTrue("the screen is wide enough for the gesture ($near to $far)", far > near * 1.3f)
+
+        // Fingers apart, around a word: the page grows and the word stays between the fingers.
+        val word = locate(0, "grew")
+        val spot = toView(0, word)
+        var gestures = 0
+        while (zoom() < 1.8f && gestures < 6) {
+            val before = zoom()
+            pinch(toView(0, word), near, far)
+            gestures++
+            assertTrue("moving the fingers apart magnifies (from $before to ${zoom()})", zoom() > before * 1.1f)
+        }
+        assertTrue("zoomed in to ${zoom()} with $gestures gestures", zoom() >= 1.8f)
+        val now = toView(0, word)
+        assertEquals("the word is still under the fingers (across)", spot[0], now[0], width * 0.04f)
+        assertEquals("the word is still under the fingers (down)", spot[1], now[1], width * 0.04f)
         SystemClock.sleep(2500) // let the sharp patch render
-        screenshot("04-zoomed-in")
-        // Text must still be where the engine says it is after zooming: tap-to-select proves it.
-        onView(withId(R.id.toolZoomOut)).perform(click())
-        waitFor("zoomed out once") { onActivity { pagesView(it).zoom } < 1.5f }
-        onView(withId(R.id.toolZoomOut)).perform(click())
-        onView(withId(R.id.toolZoomOut)).perform(click())
-        waitFor("zoomed out below 1") { onActivity { pagesView(it).zoom } < 0.8f }
-        screenshot("04-zoomed-out")
+        screenshot("04-pinched-in")
+        val ink = darkestAlong(0, word)
+        assertTrue("the word is drawn where it should be, darkest was ${Integer.toHexString(ink)}", (ink and 0xFF) < 0x90)
+
+        // Text is still where the engine says it is: taps select the words that are tapped.
+        onView(withId(R.id.toolSelect)).perform(click())
+        tap(0, locate(0, "Sales"))
+        waitFor("first point taken") { state().selectMode == SelectMode.SECOND_POINT }
+        tap(0, word)
+        waitFor("selection made") { state().selection != null }
+        assertEquals("Sales grew", state().selection!!.text)
+        onView(withId(R.id.selDone)).perform(click())
+
+        // Fingers together: smaller again, down to less than the full width, but not endlessly.
+        gestures = 0
+        while (zoom() > 0.8f && gestures < 8) {
+            val before = zoom()
+            pinch(floatArrayOf(width / 2f, spot[1]), far, near)
+            gestures++
+            assertTrue("moving the fingers together makes it smaller (from $before to ${zoom()})", zoom() < before * 0.95f)
+        }
+        assertTrue("zoomed out to ${zoom()} with $gestures gestures", zoom() <= 0.8f)
+        repeat(3) { pinch(floatArrayOf(width / 2f, spot[1]), far, near) }
+        assertEquals("half the width is the smallest", PdfPagesView.MIN_ZOOM, zoom(), 0.001f)
+        screenshot("04-pinched-out")
     }
 
     @Test
@@ -376,13 +569,7 @@ class ViewerDeviceTest {
         launch("basic.pdf")
         val original = file.readBytes()
         doubleTap(0, locate(0, "follows"))
-        waitFor("editor shown") {
-            try {
-                onView(withId(R.id.editText)).inRoot(isDialog()).check(matches(isDisplayed())); true
-            } catch (_: Throwable) {
-                false
-            }
-        }
+        waitForEditor()
         onView(withId(R.id.editText)).inRoot(isDialog())
             .check(matches(withText(containsString("A second paragraph follows after a blank line."))))
         onView(withId(R.id.editNote)).inRoot(isDialog()).check(matches(withText(containsString("Liberation Sans"))))
@@ -432,13 +619,7 @@ class ViewerDeviceTest {
         assertFalse("the place can be written to, so edits go into the file itself", state().editsNotInOriginal)
 
         doubleTap(0, locate(0, "follows"))
-        waitFor("editor shown") {
-            try {
-                onView(withId(R.id.editText)).inRoot(isDialog()).check(matches(isDisplayed())); true
-            } catch (_: Throwable) {
-                false
-            }
-        }
+        waitForEditor()
         val newText = "Written back through the provider."
         onView(withId(R.id.editText)).inRoot(isDialog()).perform(replaceText(newText), closeSoftKeyboard())
         onView(withText(R.string.action_save)).inRoot(isDialog()).perform(click())
@@ -452,6 +633,12 @@ class ViewerDeviceTest {
             assertFalse(text, text.contains("A second paragraph follows"))
         }
         assertFalse(state().editsNotInOriginal)
+
+        // Undo takes the tail off again, in the other app's file.
+        onView(withId(R.id.toolUndo)).perform(click())
+        waitFor("undo written back") { !state().working && file.length() == original.size.toLong() }
+        assertTrue("the other app's file is exactly what it was", file.readBytes().contentEquals(original))
+        assertFalse(state().editsNotInOriginal)
         file.delete()
     }
 
@@ -460,13 +647,7 @@ class ViewerDeviceTest {
         launch("basic.pdf")
         val original = file.readBytes()
         doubleTap(0, locate(0, "follows"))
-        waitFor("editor shown") {
-            try {
-                onView(withId(R.id.editText)).inRoot(isDialog()).check(matches(isDisplayed())); true
-            } catch (_: Throwable) {
-                false
-            }
-        }
+        waitForEditor()
         onView(withId(R.id.editText)).inRoot(isDialog()).perform(replaceText("Chinese 中文 text"), closeSoftKeyboard())
         onView(withText(R.string.action_save)).inRoot(isDialog()).perform(click())
         // The message names the characters; it appears under the text field, in the dialog.
@@ -544,6 +725,12 @@ class ViewerDeviceTest {
         // highlight on the page rotated by 90 degrees and check the tint lands on its text
         onActivity { pagesView(it).scrollToPage(1) }
         SystemClock.sleep(1500)
+        highlightTheLineOnTheTurnedPage("07-rotated-highlight")
+    }
+
+    /** Selects the first line of the second page of rotated.pdf by its ends and highlights it. */
+    private fun highlightTheLineOnTheTurnedPage(picture: String) {
+        val drawn = state().markupVersion
         onView(withId(R.id.toolSelect)).perform(click())
         tap(1, locate(1, "Rotated"))
         waitFor("first point") { state().selectMode == SelectMode.SECOND_POINT }
@@ -551,9 +738,9 @@ class ViewerDeviceTest {
         waitFor("selection") { state().selection != null }
         assertEquals("Rotated page text line one", state().selection!!.text)
         onView(withId(R.id.selHighlight)).perform(click())
-        waitFor("saved") { val st = state(); !st.working && st.markupVersion > 0 }
+        waitFor("saved") { val st = state(); !st.working && st.markupVersion > drawn }
         SystemClock.sleep(800)
-        screenshot("07-rotated-highlight")
+        screenshot(picture)
         // The line runs top to bottom on this page. Sample its box just beside the glyphs.
         val quad = readFile { it.markups(1).first { m -> m.kind == MarkupKind.HIGHLIGHT }.quads[0] }
         val inside = colourAt(1, floatArrayOf((quad.left + quad.right) / 2f, quad.top + 1.5f))
@@ -561,6 +748,224 @@ class ViewerDeviceTest {
         // and beside the line the page is still plain paper
         val beside = colourAt(1, floatArrayOf(quad.left - 6f, (quad.top + quad.bottom) / 2f))
         assertFalse("no tint beside the line, was ${Integer.toHexString(beside)}", isHighlightTint(beside))
+        // The tint is drawn by the app, the words by the device's renderer: the words must be
+        // under the tint. On Android 7 they were not (see TurnedPages); and on every version
+        // they were not when the page's picture had been made before the page was measured
+        // (see PdfPagesView.onPageSizesChanged). A picture may take a moment to arrive.
+        var words = 0
+        try {
+            waitFor("the words under the highlight", 20_000) {
+                words = darkPixelsIn(1, quad)
+                words >= 150
+            }
+        } catch (_: AssertionError) {
+            screenshot("$picture-without-its-words")
+            throw AssertionError("the words are under the highlight ($words dark pixels in its box)")
+        }
+    }
+
+    @Test
+    fun aPageDrawnBeforeItWasMeasuredIsDrawnAgainInItsOwnShape() {
+        // The regression test for a page shown squeezed and cut off. Until a page has been
+        // measured it is taken to be as large as the first; pages are drawn as soon as the
+        // document is open and measured in the background. Which of the two comes first for
+        // a page is a matter of which thread is quicker – here the measuring is held back, so
+        // that it is the drawing. The second page of this document lies on its side.
+        DocumentViewModel.holdMeasuring = true
+        launch("rotated.pdf")
+        onActivity { pagesView(it).scrollToPage(1) }
+        SystemClock.sleep(2500)
+        assertEquals("nothing has been measured", 0, state().layoutVersion)
+        val taken = onActivity { viewModel(it).pageSize(1).clone() }
+        assertTrue("the second page is taken to stand upright, like the first", taken[0] < taken[1])
+        screenshot("07a-before-the-page-was-measured")
+
+        DocumentViewModel.holdMeasuring = false
+        waitFor("the pages measured", 30_000) { state().layoutVersion > 0 }
+        val real = onActivity { viewModel(it).pageSize(1).clone() }
+        assertTrue("and it lies on its side (${real[0]} x ${real[1]})", real[0] > real[1])
+        assertEquals("the reader is still at the top of that page", 1, onActivity { pagesView(it).firstVisiblePage() })
+
+        // The words are where the file says they are: where a highlight on them would be drawn.
+        val line = readFile { it.findText(1, "Rotated page text line one", ignoreCase = false)[0].quads[0] }
+        var words = 0
+        try {
+            waitFor("the words in their place", 20_000) {
+                words = darkPixelsIn(1, line)
+                words >= 150
+            }
+        } catch (_: AssertionError) {
+            screenshot("07b-measured-but-not-drawn-again")
+            throw AssertionError("the page is drawn in its own shape ($words dark pixels where its first line is)")
+        }
+        note("a page drawn before it was measured: $words dark pixels where its first line is, once measured")
+        screenshot("07b-drawn-again-once-measured")
+
+        // And what is tapped on the page is taken for what is there, a highlight drawn where
+        // its words are: neither goes by anything worked out while the page was taken to be
+        // of another size (see DocumentViewModel.ratio).
+        highlightTheLineOnTheTurnedPage("07c-highlight-on-a-page-measured-late")
+    }
+
+    /** How many dark pixels the screen shows inside a box of a page: text, as a rule. */
+    private fun darkPixelsIn(page: Int, box: Quad): Int {
+        val a = toView(page, floatArrayOf(box.left, box.top))
+        val b = toView(page, floatArrayOf(box.right, box.bottom))
+        val origin = IntArray(2)
+        onActivity { pagesView(it).getLocationOnScreen(origin) }
+        val bitmap = instrumentation.uiAutomation.takeScreenshot()
+        try {
+            var dark = 0
+            for (y in (origin[1] + minOf(a[1], b[1])).toInt()..(origin[1] + maxOf(a[1], b[1])).toInt()) {
+                for (x in (origin[0] + minOf(a[0], b[0])).toInt()..(origin[0] + maxOf(a[0], b[0])).toInt()) {
+                    if (x !in 0 until bitmap.width || y !in 0 until bitmap.height) continue
+                    val c = bitmap.getPixel(x, y)
+                    if (((c shr 16) and 0xFF) + ((c shr 8) and 0xFF) + (c and 0xFF) < 300) dark++
+                }
+            }
+            return dark
+        } finally {
+            bitmap.recycle()
+        }
+    }
+
+    @Test
+    fun everyPageIsDrawnAsThePlatformDrawsAWholePage() {
+        // No UI. The app asks the device's renderer for parts of pages, with a transform. Asked
+        // for a whole page without one, the renderer lays the page out itself – turned as the
+        // page says, cut to its boxes – and that is the picture to go by. Both ways of asking
+        // must give the same picture: on Android 7 they did not (see TurnedPages).
+        File(dir, "docs").mkdirs()
+        val forgets = TurnedPages.rendererForgetsFrames(dir)
+        // Each picture as squares of 8 x 8 pixels, their ink added up: what is compared is
+        // where the ink is, not how each renderer path smooths the edge of a letter.
+        fun squares(pixels: IntArray, width: Int, height: Int): IntArray {
+            val columns = (width + 7) / 8
+            val rows = (height + 7) / 8
+            val ink = IntArray(columns * rows)
+            for (y in 0 until height) for (x in 0 until width) {
+                val c = pixels[y * width + x]
+                ink[(y / 8) * columns + x / 8] += 765 - ((c shr 16) and 0xFF) - ((c shr 8) and 0xFF) - (c and 0xFF)
+            }
+            return ink
+        }
+        // 0 for the same picture, 1 for two that have nothing in common; null for two blank ones
+        fun apart(a: IntArray, b: IntArray, width: Int, height: Int): Float? {
+            val inkA = squares(a, width, height)
+            val inkB = squares(b, width, height)
+            var all = 0L
+            var different = 0L
+            for (i in inkA.indices) {
+                all += inkA[i] + inkB[i]
+                different += kotlin.math.abs(inkA[i] - inkB[i])
+            }
+            return if (all < 20_000) null else different.toFloat() / all
+        }
+        var pages = 0
+        var turned = 0
+        var worst = 0f
+        var worstWhere = ""
+        var worstPart = 0f
+        var worstPartWhere = ""
+        for (name in listOf("rotated.pdf", "a4_turned.pdf", "page_tree.pdf", "basic.pdf", "lo_letter.pdf", "chrome_article.pdf", "form_pages.pdf")) {
+            val document = other(name)
+            val frames = io.github.legacylive88.simplepdfs.pdfcore.PageFrames.open(document, dir)
+            val reference = android.graphics.pdf.PdfRenderer(android.os.ParcelFileDescriptor.open(document, android.os.ParcelFileDescriptor.MODE_READ_ONLY))
+            val ours = PlatformRasterizer.open(document)
+            try {
+                assertEquals(reference.pageCount, ours.pageCount)
+                for (page in 0 until minOf(ours.pageCount, 8)) {
+                    val where = "$name page ${page + 1}"
+                    val size = ours.pageSize(page)
+                    if (frames.frame(page)?.isPlain == false) turned++
+                    pages++
+                    // the whole page, 400 pixels wide, and three times as large for a part of it
+                    for (zoom in intArrayOf(1, 3)) {
+                        val width = 400 * zoom
+                        val height = Math.round(width * size[1] / size[0])
+                        val whole = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                        whole.eraseColor(android.graphics.Color.WHITE)
+                        reference.openPage(page).use { it.render(whole, null, null, android.graphics.pdf.PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY) }
+                        val expected = IntArray(width * height)
+                        whole.getPixels(expected, 0, width, 0, 0, width, height)
+                        whole.recycle()
+                        val scale = width / size[0]
+                        if (zoom == 1) {
+                            val drawn = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                            ours.render(page, drawn, scale, 0f, 0f)
+                            val actual = IntArray(width * height)
+                            drawn.getPixels(actual, 0, width, 0, 0, width, height)
+                            drawn.recycle()
+                            val off = apart(expected, actual, width, height)
+                            assertNotNull("$where has something on it", off)
+                            if (off!! > worst) {
+                                worst = off
+                                worstWhere = where
+                            }
+                            assertTrue("$where is drawn as the platform draws it whole (apart by $off)", off < 0.3f)
+                        } else {
+                            // the ninth of the page with the most on it, as a tile of its own
+                            val w = width / 3
+                            val h = height / 3
+                            fun part(pixels: IntArray, stride: Int, left: Int, top: Int) = IntArray(w * h) { i -> pixels[(top + i / w) * stride + left + i % w] }
+                            val (left, top) = (0 until 9).map { (it % 3) * w to (it / 3) * h }.maxByOrNull { (l, t) ->
+                                squares(part(expected, width, l, t), w, h).sumOf { it.toLong() }
+                            }!!
+                            val tile = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                            ours.render(page, tile, scale, left.toFloat(), top.toFloat())
+                            val actual = IntArray(w * h)
+                            tile.getPixels(actual, 0, w, 0, 0, w, h)
+                            tile.recycle()
+                            val off = apart(part(expected, width, left, top), actual, w, h)
+                            assertNotNull("$where has something on that part", off)
+                            if (off!! > worstPart) {
+                                worstPart = off
+                                worstPartWhere = "$where from ($left, $top)"
+                            }
+                            assertTrue("a part of $where from ($left, $top) is drawn as that part of the whole page (apart by $off)", off < 0.3f)
+                        }
+                    }
+                }
+            } finally {
+                ours.close()
+                reference.close()
+                frames.close()
+            }
+        }
+        // The other way round, so that it is known what this test would see: page 2 of
+        // rotated.pdf, shown turned by a quarter, drawn with nothing but "so many pixels per
+        // point" handed over – which is all the app did before. A renderer that forgets how a
+        // page is turned then draws another picture altogether; one that does not, the same.
+        val leftAlone = other("rotated.pdf").let { document ->
+            android.graphics.pdf.PdfRenderer(android.os.ParcelFileDescriptor.open(document, android.os.ParcelFileDescriptor.MODE_READ_ONLY)).use { renderer ->
+                renderer.openPage(1).use { page ->
+                    val width = 400
+                    val height = Math.round(width * page.height.toFloat() / page.width)
+                    val pictures = listOf(null, android.graphics.Matrix().apply { setScale(width / page.width.toFloat(), width / page.width.toFloat()) }).map { transform ->
+                        val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                        bitmap.eraseColor(android.graphics.Color.WHITE)
+                        page.render(bitmap, null, transform, android.graphics.pdf.PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                        IntArray(width * height).also { bitmap.getPixels(it, 0, width, 0, 0, width, height); bitmap.recycle() }
+                    }
+                    apart(pictures[0], pictures[1], width, height)!!
+                }
+            }
+        }
+        note(
+            "pages drawn in parts as the platform draws them whole: $pages pages, $turned of them turned or not beginning at the origin; " +
+                "furthest apart ${"%.1f".format(worst * 100)} % ($worstWhere), a part of a page ${"%.1f".format(worstPart * 100)} % ($worstPartWhere); " +
+                "this device's renderer ${if (forgets) "has to be told how a page is turned" else "turns pages itself"}: " +
+                "left to itself it draws a turned page apart by ${"%.1f".format(leftAlone * 100)} %",
+        )
+        if (forgets) {
+            assertTrue("left to itself, this renderer draws a turned page elsewhere (apart by $leftAlone)", leftAlone > 0.6f)
+        } else {
+            assertTrue("left to itself, this renderer draws a turned page right (apart by $leftAlone)", leftAlone < 0.3f)
+        }
+        assertTrue("turned pages looked at: $turned", turned >= 12)
+        // what was measured where the suite has run: Android 7 forgets, Android 14 and 16 do not
+        if (android.os.Build.VERSION.SDK_INT == 24) assertTrue("Android 7.0 forgets how a page is turned", forgets)
+        if (android.os.Build.VERSION.SDK_INT >= 34) assertFalse("Android 14 and later turn pages themselves", forgets)
     }
 
     @Test
@@ -582,13 +987,13 @@ class ViewerDeviceTest {
         val size = PageSize(612f, 792f)
         // The same pair of files, honestly described: accepted.
         val honest = PageChange(0, size, true, paragraph.quads + Quad(72f, 200f, 420f, 200f, 420f, 250f, 72f, 250f))
-        PlatformRasterizer.VERIFIER.verify(edited, original, 2, listOf(honest))
+        PlatformRasterizer.VERIFIER.verify(edited, original, SaveCheck(2, changes = listOf(honest)))
 
         // Now claim the edit was somewhere else on the page. To the verifier this is an edit
         // that changed text outside its area – exactly what collateral damage looks like.
         val elsewhere = PageChange(0, size, true, listOf(Quad(72f, 600f, 300f, 600f, 300f, 640f, 72f, 640f)))
         try {
-            PlatformRasterizer.VERIFIER.verify(edited, original, 2, listOf(elsewhere))
+            PlatformRasterizer.VERIFIER.verify(edited, original, SaveCheck(2, changes = listOf(elsewhere)))
             throw AssertionError("a change outside the declared area must be rejected")
         } catch (e: java.io.IOException) {
             assertTrue(e.message, e.message!!.contains("other parts of page 1"))
@@ -596,18 +1001,59 @@ class ViewerDeviceTest {
 
         // A wrong page count is rejected, and so is something that is not a PDF at all.
         try {
-            PlatformRasterizer.VERIFIER.verify(edited, original, 3, listOf(honest))
+            PlatformRasterizer.VERIFIER.verify(edited, original, SaveCheck(3, changes = listOf(honest)))
             throw AssertionError("a wrong page count must be rejected")
         } catch (e: java.io.IOException) {
             assertTrue(e.message, e.message!!.contains("Page count"))
         }
         val junk = File(dir, "junk.pdf").apply { writeText("not a pdf") }
         try {
-            PlatformRasterizer.VERIFIER.verify(junk, original, 2, listOf(honest))
+            PlatformRasterizer.VERIFIER.verify(junk, original, SaveCheck(2, changes = listOf(honest)))
             throw AssertionError("junk must be rejected")
         } catch (e: java.io.IOException) {
             // expected
         }
+    }
+
+    @Test
+    fun theSaveVerifierComparesPagesThatMustStayAsTheyAreAndPagesThatWereCopied() {
+        // What deleting and adding pages rely on: pages that were not meant to change, and
+        // pages taken over from another file, must look exactly like where they came from.
+        File(dir, "docs").mkdirs()
+        val original = File(File(dir, "docs"), "pages.pdf")
+        instrumentation.context.assets.open("fixtures/page_tree.pdf").use { input -> FileOutputStream(original).use { input.copyTo(it) } }
+        val session = PdfSession.open(context, original, File(dir, "pages-work"), PlatformRasterizer.VERIFIER)
+        session.deletePage(2) // goes through the real verifier itself
+        assertEquals(5, session.pageCount)
+        val shorter = File(dir, "pages-shorter.pdf")
+        session.copyTo(shorter)
+        session.close()
+
+        fun rejected(check: SaveCheck, expected: String) {
+            try {
+                PlatformRasterizer.VERIFIER.verify(shorter, original, check)
+                throw AssertionError("must be rejected: $expected")
+            } catch (e: java.io.IOException) {
+                assertTrue(e.message, e.message!!.contains(expected))
+            }
+        }
+
+        // Honestly described: pages 1 and 2 stayed, the old pages 4 to 6 moved up by one.
+        val honest = listOf(PagePair(0, 0), PagePair(1, 1), PagePair(3, 2), PagePair(4, 3), PagePair(5, 4))
+        PlatformRasterizer.VERIFIER.verify(shorter, original, SaveCheck(5, unchanged = honest))
+        // The same described as pages taken from the other file.
+        PlatformRasterizer.VERIFIER.verify(
+            shorter, original,
+            SaveCheck(5, copied = listOf(CopiedPage(original, 0, 0), CopiedPage(original, 3, 2), CopiedPage(original, 5, 4))),
+        )
+
+        // Had the wrong page gone, a page would show something else than it did.
+        rejected(SaveCheck(5, unchanged = listOf(PagePair(0, 0), PagePair(4, 2))), "Page 3")
+        rejected(SaveCheck(5, unchanged = listOf(PagePair(2, 2))), "would no longer look as it did")
+        rejected(SaveCheck(5, copied = listOf(CopiedPage(original, 2, 2))), "would not look like the page it was copied from")
+        // A page that does not exist cannot be compared with.
+        rejected(SaveCheck(5, unchanged = listOf(PagePair(6, 4))), "no page 7")
+        rejected(SaveCheck(6, unchanged = honest), "Page count")
     }
 
     @Test
@@ -704,13 +1150,7 @@ class ViewerDeviceTest {
         waitFor("page indicator") { onActivity { pagesView(it).firstVisiblePage() } == 149 }
         SystemClock.sleep(2000)
         doubleTap(149, locate(149, "Section"))
-        waitFor("editor shown") {
-            try {
-                onView(withId(R.id.editText)).inRoot(isDialog()).check(matches(isDisplayed())); true
-            } catch (_: Throwable) {
-                false
-            }
-        }
+        waitForEditor()
         onView(withId(R.id.editText)).inRoot(isDialog()).perform(replaceText("Chapter 150"), closeSoftKeyboard())
         val before = file.length()
         onView(withText(R.string.action_save)).inRoot(isDialog()).perform(click())
@@ -777,6 +1217,423 @@ class ViewerDeviceTest {
     }
 
     @Test
+    fun undoTakesChangesBackOneByOneUntilTheFileIsWhatItWas() {
+        launch("basic.pdf")
+        val original = file.readBytes()
+        val follows = locate(0, "follows")
+        val grew = locate(0, "grew")
+        val tint = floatArrayOf(grew[0], grew[1] - 5.5f)
+        assertFalse(state().canUndo)
+        onView(withId(R.id.toolUndo)).check(matches(not(isEnabled())))
+
+        // First change: a highlight.
+        onView(withId(R.id.toolSelect)).perform(click())
+        tap(0, locate(0, "Sales"))
+        waitFor("first point") { state().selectMode == SelectMode.SECOND_POINT }
+        tap(0, grew)
+        waitFor("selection") { state().selection != null }
+        onView(withId(R.id.selHighlight)).perform(click())
+        waitFor("highlight saved") { val st = state(); !st.working && st.markupVersion > 0 }
+        val highlighted = file.readBytes()
+        assertTrue("the highlight was added to the file", highlighted.size > original.size)
+        onView(withId(R.id.toolUndo)).check(matches(isEnabled()))
+
+        // Second change: another paragraph gets a much shorter text.
+        doubleTap(0, follows)
+        waitForEditor()
+        onView(withId(R.id.editText)).inRoot(isDialog()).perform(replaceText("Brief."), closeSoftKeyboard())
+        onView(withText(R.string.action_save)).inRoot(isDialog()).perform(click())
+        waitFor("edit saved") { !state().working && file.length() > highlighted.size }
+        SystemClock.sleep(2500) // the page is drawn again from the new file
+        val paper = darkestAlong(0, follows)
+        assertTrue("where the old words stood is paper now, was ${Integer.toHexString(paper)}", (paper and 0xFF) > 0xC0)
+        screenshot("15-before-undo")
+
+        // Undo once: the paragraph is back, in the file and on the screen. The highlight stays.
+        onView(withId(R.id.toolUndo)).perform(click())
+        waitFor("paragraph edit undone") { !state().working && file.length() == highlighted.size.toLong() }
+        assertTrue("the file is exactly what it was after the highlight", file.readBytes().contentEquals(highlighted))
+        waitForText(context.getString(R.string.msg_undone_paragraph))
+        SystemClock.sleep(2500)
+        val ink = darkestAlong(0, follows)
+        assertTrue("the old words are drawn again, darkest was ${Integer.toHexString(ink)}", (ink and 0xFF) < 0x90)
+        assertTrue("the highlight is still shown", isHighlightTint(colourAt(0, tint)))
+        assertTrue(state().canUndo)
+        screenshot("15-undone-once")
+
+        // Undo again: nothing of what was done is left, and there is nothing more to undo.
+        onView(withId(R.id.toolUndo)).perform(click())
+        waitFor("highlight undone") { !state().working && file.length() == original.size.toLong() }
+        assertTrue("the file is exactly the file that was opened", file.readBytes().contentEquals(original))
+        waitForText(context.getString(R.string.msg_undone_highlight))
+        SystemClock.sleep(1500)
+        assertFalse("the highlight is gone from the screen", isHighlightTint(colourAt(0, tint)))
+        assertFalse(state().canUndo)
+        onView(withId(R.id.toolUndo)).check(matches(not(isEnabled())))
+        screenshot("15-undone-twice")
+    }
+
+    @Test
+    fun deleteThisPageRemovesThePageOnTheScreenAndUndoBringsItBack() {
+        launch("page_tree.pdf")
+        val original = file.readBytes()
+        assertEquals(6, state().pageCount)
+        // Page 4 measures 400 x 600 and page 5 500 x 700. When page 5 moves up into the place
+        // of page 4, a picture left over from page 4 would show its words in other spots.
+        onActivity { pagesView(it).scrollToPage(3) }
+        waitFor("page 4 is the page on the screen") { onActivity { pagesView(it).currentPage() } == 3 }
+        subtitleShows("Page 4 of 6")
+        SystemClock.sleep(1500)
+
+        chooseFromMenu(R.string.action_delete_page)
+        onView(withText(context.getString(R.string.dialog_delete_page_title, "4"))).inRoot(isDialog()).check(matches(isDisplayed()))
+        screenshot("16-delete-page-question")
+        onView(withText(R.string.action_delete)).inRoot(isDialog()).perform(click())
+        waitFor("page deleted", 240_000) { val st = state(); !st.working && st.pageCount == 5 }
+        waitForText(context.getString(R.string.msg_page_deleted, "4"))
+        subtitleShows("Page 4 of 5")
+
+        val saved = file.readBytes()
+        assertTrue("the deletion was added to the file; nothing before it was rewritten",
+            saved.size > original.size && saved.copyOfRange(0, original.size).contentEquals(original))
+        readFile { s ->
+            assertEquals(5, s.pageCount)
+            assertTrue(s.pageTextContent(2), s.pageTextContent(2).contains("Tree page 3 charlie"))
+            assertTrue(s.pageTextContent(3), s.pageTextContent(3).contains("Tree page 5 echo"))
+            assertTrue(s.pageTextContent(4), s.pageTextContent(4).contains("Tree page 6 foxtrot"))
+            assertEquals(500f, s.pageSize(3).width, 0.01f)
+        }
+        // The screen shows the new fourth page, drawn afresh: its words are where they belong.
+        SystemClock.sleep(2500)
+        for (word in listOf("echo", "ECHO")) {
+            val ink = darkestAlong(3, locate(3, word))
+            assertTrue("'$word' is drawn in its place, darkest was ${Integer.toHexString(ink)}", (ink and 0xFF) < 0x90)
+        }
+        screenshot("16-page-deleted")
+
+        // Undo with the button: the page is back and the file is what it was, byte for byte.
+        onView(withId(R.id.toolUndo)).perform(click())
+        waitFor("page back", 240_000) { val st = state(); !st.working && st.pageCount == 6 }
+        assertTrue("the file is exactly the file that was opened", file.readBytes().contentEquals(original))
+        waitForText(context.getString(R.string.msg_undone_page_deleted, "4"))
+        subtitleShows("Page 4 of 6")
+        SystemClock.sleep(2500)
+        for (word in listOf("delta", "DELTA")) {
+            val ink = darkestAlong(3, locate(3, word))
+            assertTrue("'$word' is drawn in its place again, darkest was ${Integer.toHexString(ink)}", (ink and 0xFF) < 0x90)
+        }
+        assertFalse(state().canUndo)
+
+        // The message about a deleted page offers Undo as well.
+        chooseFromMenu(R.string.action_delete_page)
+        onView(withText(R.string.action_delete)).inRoot(isDialog()).perform(click())
+        waitFor("page deleted again", 240_000) { val st = state(); !st.working && st.pageCount == 5 }
+        waitFor("Undo offered in the message", 10_000) {
+            try {
+                onView(allOf(withId(com.google.android.material.R.id.snackbar_action), withText(R.string.action_undo_short), isDisplayed()))
+                    .perform(click())
+                true
+            } catch (_: Throwable) {
+                false
+            }
+        }
+        waitFor("page back again", 240_000) { val st = state(); !st.working && st.pageCount == 6 }
+        assertTrue(file.readBytes().contentEquals(original))
+        screenshot("16-page-back")
+    }
+
+    @Test
+    fun theOnlyPageOfADocumentCannotBeDeleted() {
+        launch("columns.pdf")
+        val original = file.readBytes()
+        assertEquals(1, state().pageCount)
+        chooseFromMenu(R.string.action_delete_page)
+        waitForText(context.getString(R.string.msg_last_page))
+        waitForIdleEngine()
+        assertEquals(1, state().pageCount)
+        assertFalse(state().canUndo)
+        assertTrue("nothing was written", file.readBytes().contentEquals(original))
+    }
+
+    @Test
+    fun addAPdfAfterThisPagePutsItsPagesBehindThePageOnTheScreenAndUndoTakesThemOut() {
+        launch("page_tree.pdf")
+        val original = file.readBytes()
+        val addition = other("basic.pdf")
+        // Page 3 measures 400 x 600 and the pages to be added 612 x 792: a picture left over
+        // from the page that used to follow would show in the wrong shape.
+        onActivity { pagesView(it).scrollToPage(2) }
+        waitFor("page 3 is the page on the screen") { onActivity { pagesView(it).currentPage() } == 2 }
+        subtitleShows("Page 3 of 6")
+
+        // The menu entry opens the system's file screen. What the app has to keep in mind
+        // while that screen shows is the page the reader was on.
+        chooseFromMenu(R.string.action_add_pdf)
+        if (deviceHasFileScreenFor(Intent.ACTION_OPEN_DOCUMENT)) {
+            leaveSystemScreen { assertEquals(2, onActivity { it.addAfterPage }) }
+        } else {
+            waitForText(context.getString(R.string.msg_no_app_for_action))
+        }
+        assertEquals("without a choice nothing is added", -1, onActivity { it.addAfterPage })
+        waitForIdleEngine()
+        assertEquals(6, state().pageCount)
+        assertTrue(file.readBytes().contentEquals(original))
+
+        // The choice itself, as the file screen hands it over.
+        onActivity { viewModel(it).addPdfAfter(2, Uri.fromFile(addition)) }
+        waitFor("pages added", 240_000) { val st = state(); !st.working && st.pageCount == 8 }
+        waitForText(context.resources.getQuantityString(R.plurals.msg_pages_added, 2, 2, "3"))
+        waitFor("the first new page is the page on the screen") { onActivity { pagesView(it).currentPage() } == 3 }
+        subtitleShows("Page 4 of 8")
+
+        val saved = file.readBytes()
+        assertTrue("the pages were added to the file; nothing before them was rewritten",
+            saved.size > original.size && saved.copyOfRange(0, original.size).contentEquals(original))
+        readFile { s ->
+            assertEquals(8, s.pageCount)
+            assertTrue(s.pageTextContent(2), s.pageTextContent(2).contains("Tree page 3 charlie"))
+            assertTrue(s.pageTextContent(3), s.pageTextContent(3).contains("Quarterly Report"))
+            assertTrue(s.pageTextContent(4), s.pageTextContent(4).contains("The second page has a single line of text."))
+            assertTrue(s.pageTextContent(5), s.pageTextContent(5).contains("Tree page 4 delta"))
+            assertEquals(400f, s.pageSize(2).width, 0.01f)
+            assertEquals(612f, s.pageSize(3).width, 0.01f)
+            assertEquals(400f, s.pageSize(5).width, 0.01f)
+        }
+        // The new page is drawn in its own shape: its heading is where the file says it is.
+        SystemClock.sleep(2500)
+        val heading = darkestAlong(3, locate(3, "Quarterly"))
+        assertTrue("the heading of the added page is drawn, darkest was ${Integer.toHexString(heading)}", (heading and 0xFF) < 0x90)
+        screenshot("17-pdf-added")
+
+        // An added page is a page like any other: its text can be selected and highlighted.
+        onView(withId(R.id.toolSelect)).perform(click())
+        tap(3, locate(3, "Sales"))
+        waitFor("first point") { state().selectMode == SelectMode.SECOND_POINT }
+        tap(3, locate(3, "grew"))
+        waitFor("selection") { state().selection != null }
+        onView(withId(R.id.selHighlight)).perform(click())
+        waitFor("highlight saved") { val st = state(); !st.working && st.selection == null }
+        waitForIdleEngine()
+        readFile { s -> assertEquals(1, s.markups(3).size) }
+
+        // Undo, twice: first the highlight, then the pages. The file is what it was, byte for byte.
+        onView(withId(R.id.toolUndo)).perform(click())
+        waitFor("highlight undone") { !state().working && file.length() == saved.size.toLong() }
+        assertTrue(file.readBytes().contentEquals(saved))
+        onView(withId(R.id.toolUndo)).perform(click())
+        waitFor("pages gone", 240_000) { val st = state(); !st.working && st.pageCount == 6 }
+        assertTrue("the file is exactly the file that was opened", file.readBytes().contentEquals(original))
+        waitForText(context.getString(R.string.msg_undone_pages_added))
+        subtitleShows("Page 3 of 6")
+        assertFalse(state().canUndo)
+    }
+
+    @Test
+    fun saveCopyAndShareAskWhichPagesAndHandOnOnlyThose() {
+        launch("page_tree.pdf")
+        val original = file.readBytes()
+        onActivity { pagesView(it).scrollToPage(2) }
+        waitFor("page 3 is the page on the screen") { onActivity { pagesView(it).currentPage() } == 2 }
+
+        // Save copy asks which pages. "All pages" is the answer unless another is given, and
+        // "Only these pages" starts out as the page on the screen.
+        onView(withId(R.id.toolSaveCopy)).perform(click())
+        onView(withText(R.string.dialog_pages_title_save)).inRoot(isDialog()).check(matches(isDisplayed()))
+        onView(withText(context.getString(R.string.pages_all, 6))).inRoot(isDialog()).check(matches(isChecked()))
+        onView(withId(R.id.pagesFrom)).inRoot(isDialog()).check(matches(withText("3")))
+        onView(withId(R.id.pagesTo)).inRoot(isDialog()).check(matches(withText("3")))
+        screenshot("18-which-pages")
+
+        // Typing a page number chooses "Only these pages". Numbers that make no range are
+        // explained, and the question stays open.
+        onView(withId(R.id.pagesFrom)).inRoot(isDialog()).perform(replaceText("5"))
+        onView(withId(R.id.pagesTo)).inRoot(isDialog()).perform(replaceText("2"), closeSoftKeyboard())
+        onView(withId(R.id.pagesSome)).inRoot(isDialog()).check(matches(isChecked()))
+        onView(withId(android.R.id.button1)).inRoot(isDialog()).perform(click())
+        onView(withText(context.getString(R.string.pages_invalid, 6))).inRoot(isDialog()).check(matches(isDisplayed()))
+        screenshot("18-which-pages-mistake")
+        onView(withId(R.id.pagesFrom)).inRoot(isDialog()).perform(replaceText("2"))
+        onView(withId(R.id.pagesTo)).inRoot(isDialog()).perform(replaceText("3"), closeSoftKeyboard())
+        onView(withId(android.R.id.button1)).inRoot(isDialog()).perform(click())
+
+        // Now the system asks where to save. The app keeps the pages in mind meanwhile and
+        // suggests a name that says which they are.
+        if (deviceHasFileScreenFor(Intent.ACTION_CREATE_DOCUMENT)) {
+            leaveSystemScreen {
+                assertEquals(1..2, onActivity { it.copyPages })
+                assertFalse(onActivity { it.saveAsAdopts })
+                assertEquals("page_tree (pages 2-3).pdf", onActivity { viewModel(it).suggestedCopyName(it.copyPages) })
+            }
+        } else {
+            waitForText(context.getString(R.string.msg_no_app_for_action))
+            assertEquals("page_tree (pages 2-3).pdf", onActivity { viewModel(it).suggestedCopyName(1..2) })
+        }
+        assertNull("without a place to save to nothing is saved", onActivity { it.copyPages })
+
+        // The write itself, with a place to save to as the system's screen hands it over.
+        val target = File(dir, "part-${System.nanoTime()}.pdf")
+        target.createNewFile()
+        onActivity { viewModel(it).saveCopyTo(Uri.fromFile(target), adopt = false, pages = 1..2) }
+        waitFor("copy written", 240_000) { !state().working && target.length() > 0 }
+        waitForText(context.getString(R.string.msg_saved_copy))
+        readFile(target) { s ->
+            assertEquals(2, s.pageCount)
+            assertTrue(s.pageTextContent(0), s.pageTextContent(0).contains("Tree page 2 bravo"))
+            assertTrue(s.pageTextContent(1), s.pageTextContent(1).contains("Tree page 3 charlie"))
+            assertEquals(792f, s.pageSize(0).width, 0.01f)
+            assertEquals(400f, s.pageSize(1).width, 0.01f)
+        }
+        assertEquals("written in one go", 1, Regex("%%EOF").findAll(bytesAsText(target)).count())
+        assertTrue("the document itself was not touched", file.readBytes().contentEquals(original))
+        assertEquals(6, state().pageCount)
+        assertFalse(state().canUndo)
+
+        // Share asks the same question. All pages of a document nothing was taken out of are
+        // the file itself.
+        val sharedDir = File(context.cacheDir, "shared")
+        sharedDir.deleteRecursively()
+        onView(withId(R.id.toolShare)).perform(click())
+        // (the title and the button that confirms both say "Share")
+        onView(allOf(withId(androidx.appcompat.R.id.alertTitle), withText(R.string.dialog_pages_title_share)))
+            .inRoot(isDialog()).check(matches(isDisplayed()))
+        onView(withText(context.getString(R.string.pages_all, 6))).inRoot(isDialog()).check(matches(isChecked()))
+        onView(withId(android.R.id.button1)).inRoot(isDialog()).perform(click())
+        val whole = File(sharedDir, "page_tree.pdf")
+        waitFor("share file prepared", 240_000) { whole.isFile && whole.length() > 0 && !state().working }
+        assertTrue(whole.readBytes().contentEquals(original))
+        leaveSystemScreen() // the system's share sheet
+
+        // Only the page on the screen: one tap on "Only these pages".
+        onView(withId(R.id.toolShare)).perform(click())
+        onView(withId(R.id.pagesSome)).inRoot(isDialog()).perform(click())
+        onView(withId(android.R.id.button1)).inRoot(isDialog()).perform(click())
+        val one = File(sharedDir, "page_tree (page 3).pdf")
+        waitFor("share file prepared", 240_000) { one.isFile && one.length() > 0 && !state().working }
+        readFile(one) { s ->
+            assertEquals(1, s.pageCount)
+            assertTrue(s.pageTextContent(0), s.pageTextContent(0).contains("Tree page 3 charlie"))
+            assertEquals(400f, s.pageSize(0).width, 0.01f)
+        }
+        val uri = FileProvider.getUriForFile(context, context.packageName + ".files", one)
+        assertEquals("application/pdf", context.contentResolver.getType(uri))
+        leaveSystemScreen()
+
+        // Turning the phone while the question is open: it stays, with what was entered, and
+        // on the low, wide screen everything in it can still be reached.
+        onView(withId(R.id.toolShare)).perform(click())
+        onView(withId(R.id.pagesFrom)).inRoot(isDialog()).perform(replaceText("2"), closeSoftKeyboard())
+        onActivity { it.requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE }
+        waitFor("landscape", 60_000) { onActivity { val v = pagesView(it); v.width > v.height } }
+        SystemClock.sleep(1500)
+        assertTrue("the question is still open", onActivity { it.askingWhichPages })
+        onView(withId(R.id.pagesSome)).inRoot(isDialog()).check(matches(isChecked()))
+        onView(withId(R.id.pagesFrom)).inRoot(isDialog()).check(matches(withText("2")))
+        screenshot("18-which-pages-landscape")
+        onView(withId(R.id.pagesTo)).inRoot(isDialog()).perform(scrollTo(), replaceText("9"), closeSoftKeyboard())
+        onView(withId(android.R.id.button1)).inRoot(isDialog()).perform(click())
+        onView(withId(R.id.pagesError)).inRoot(isDialog()).perform(scrollTo()).check(matches(isDisplayed()))
+        onView(withId(R.id.pagesTo)).inRoot(isDialog()).perform(scrollTo(), replaceText("3"), closeSoftKeyboard())
+        onView(withId(android.R.id.button1)).inRoot(isDialog()).perform(click())
+        val two = File(sharedDir, "page_tree (pages 2-3).pdf")
+        waitFor("share file prepared", 240_000) { two.isFile && two.length() > 0 && !state().working }
+        readFile(two) { s -> assertEquals(2, s.pageCount) }
+        leaveSystemScreen()
+        onActivity { it.requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT }
+        waitFor("portrait", 60_000) { onActivity { val v = pagesView(it); v.height > v.width } }
+        assertTrue(file.readBytes().contentEquals(original))
+    }
+
+    @Test
+    fun whatGoesByPageNumbersWaitsUntilAChangeToThePagesIsSaved() {
+        launch("page_tree.pdf")
+        onActivity { pagesView(it).scrollToPage(3) }
+        waitFor("page 4 is the page on the screen") { onActivity { pagesView(it).currentPage() } == 3 }
+        // Page 4 is being deleted, and before that is through the reader taps Share. The
+        // screen still says "Page 4 of 6" at that moment.
+        val whileDeleting = onActivity { activity ->
+            viewModel(activity).deletePage(3)
+            val underWay = viewModel(activity).state.value.working
+            activity.findViewById<View>(R.id.toolShare).performClick()
+            Pair(underWay, activity.askingWhichPages)
+        }
+        assertTrue("the deletion was under way when Share was tapped", whileDeleting.first)
+        assertFalse("and the question was not asked there and then", whileDeleting.second)
+        // The question comes when the page is gone, and speaks of the pages there are now.
+        waitFor("the question about the pages", 240_000) { onActivity { it.askingWhichPages } }
+        assertEquals(5, state().pageCount)
+        assertFalse(state().working)
+        onView(withText(context.getString(R.string.pages_all, 5))).inRoot(isDialog()).check(matches(isChecked()))
+        onView(withId(R.id.pagesFrom)).inRoot(isDialog()).check(matches(withText("4")))
+        onView(withId(android.R.id.button2)).inRoot(isDialog()).perform(click())
+        waitFor("the question is gone") { !onActivity { it.askingWhichPages } }
+
+        // The same for "this page": Undo is bringing page 4 back while the reader asks for
+        // "Delete this page". Asked once the page is back, the question names the page that
+        // is then on the screen, and the count that is then true.
+        val whileUndoing = onActivity { activity ->
+            viewModel(activity).undo()
+            val underWay = viewModel(activity).state.value.working
+            activity.findViewById<androidx.appcompat.widget.Toolbar>(R.id.toolbar).menu.performIdentifierAction(R.id.menu_delete_page, 0)
+            underWay
+        }
+        assertTrue("the undo was under way when the menu entry was chosen", whileUndoing)
+        waitFor("page back", 240_000) { val st = state(); !st.working && st.pageCount == 6 }
+        instrumentation.waitForIdleSync()
+        val page = onActivity { pagesView(it).currentPage() } + 1
+        onView(withText(context.getString(R.string.dialog_delete_page_title, page.toString()))).inRoot(isDialog()).check(matches(isDisplayed()))
+        onView(withText(context.getString(R.string.dialog_delete_page_body, page.toString(), "6"))).inRoot(isDialog()).check(matches(isDisplayed()))
+        onView(withText(R.string.action_cancel)).inRoot(isDialog()).perform(click())
+        assertEquals(6, state().pageCount)
+    }
+
+    @Test
+    fun aDocumentOfOnePageIsHandedOnWithoutAskingWhichPages() {
+        launch("columns.pdf")
+        val sharedDir = File(context.cacheDir, "shared")
+        sharedDir.deleteRecursively()
+        onView(withId(R.id.toolShare)).perform(click())
+        val shared = File(sharedDir, "columns.pdf")
+        waitFor("share file prepared", 240_000) { shared.isFile && shared.length() > 0 && !state().working }
+        assertTrue(shared.readBytes().contentEquals(file.readBytes()))
+        leaveSystemScreen()
+        // the question is a dialog of its own; it never came up
+        onView(withId(R.id.pagesChoice)).check(doesNotExist())
+    }
+
+    @Test
+    fun aCopyMadeAfterAPageWasDeletedDoesNotHoldThatPage() {
+        launch("extras.pdf")
+        val original = file.readBytes()
+        chooseFromMenu(R.string.action_delete_page)
+        onView(withText(R.string.action_delete)).inRoot(isDialog()).perform(click())
+        waitFor("page deleted", 240_000) { val st = state(); !st.working && st.pageCount == 2 }
+        waitForIdleEngine()
+        // Deleting only added to the document's own file, so that Undo can bring the page back.
+        assertTrue(file.length() > original.size)
+        assertTrue(bytesAsText(file).contains("Extras page 1 amber"))
+
+        // A copy to hand on is written from scratch, and checked by drawing its pages.
+        val target = File(dir, "copy-${System.nanoTime()}.pdf")
+        target.createNewFile()
+        onActivity { viewModel(it).saveCopyTo(Uri.fromFile(target), adopt = false) }
+        waitFor("copy written", 240_000) { !state().working && target.length() > 0 }
+        waitForText(context.getString(R.string.msg_saved_copy))
+        val copy = bytesAsText(target)
+        for (word in listOf("amber", "AMBER")) assertFalse("'$word' is not in the copy", copy.contains(word))
+        assertEquals("written in one go", 1, Regex("%%EOF").findAll(copy).count())
+        readFile(target) { s ->
+            assertEquals(2, s.pageCount)
+            assertTrue(s.pageTextContent(0), s.pageTextContent(0).contains("Extras page 2 birch"))
+            assertTrue(s.pageTextContent(1), s.pageTextContent(1).contains("Extras page 3 cedar"))
+        }
+
+        // The document is as it was before the copy: Undo still brings the page back.
+        onView(withId(R.id.toolUndo)).perform(click())
+        waitFor("page back", 240_000) { val st = state(); !st.working && st.pageCount == 3 }
+        assertTrue(file.readBytes().contentEquals(original))
+    }
+
+    @Test
     fun turningThePhoneKeepsTheDocumentAndThePlaceInIt() {
         launch("operators.pdf") // four pages
         onActivity { pagesView(it).scrollToPage(2) }
@@ -804,6 +1661,10 @@ class ViewerDeviceTest {
         scenario = ActivityScenario.launch(MainActivity::class.java)
         onView(withContentDescription(androidx.appcompat.R.string.abc_action_menu_overflow_description)).perform(click())
         // the menu is a window of its own, which may take a moment to appear
+        onView(withText(R.string.action_about)).inRoot(isPlatformPopup()).check(matches(isDisplayed()))
+        // without a document there is no page to delete or to add a PDF after
+        onView(withText(R.string.action_delete_page)).inRoot(isPlatformPopup()).check(doesNotExist())
+        onView(withText(R.string.action_add_pdf)).inRoot(isPlatformPopup()).check(doesNotExist())
         onView(withText(R.string.action_about)).inRoot(isPlatformPopup()).perform(click())
         onView(withText(containsString(BuildConfig.VERSION_NAME))).inRoot(isDialog()).check(matches(isDisplayed()))
         screenshot("10-about")
@@ -822,5 +1683,942 @@ class ViewerDeviceTest {
             ),
         )
         screenshot("11-licences")
+    }
+
+    // --- Sign -------------------------------------------------------------------------------------
+
+    /** What the tests measure on this device, for whoever reads the log (`adb logcat -s SimplePdfsTest`). */
+    private fun note(text: String) {
+        android.util.Log.i("SimplePdfsTest", "API ${android.os.Build.VERSION.SDK_INT}: $text")
+        File(File(context.filesDir, "device-test-screens").apply { mkdirs() }, "measurements.txt").appendText(text + "\n")
+    }
+
+    /** Sizes of the signature drawn by [signaturePhoto], in pixels of the photo. */
+    private val crossArm = floatArrayOf(270f, 180f)
+    private val crossStroke = 16f
+
+    /**
+     * A photo of a signature as a phone takes it: on a sheet in warm light that fades to the
+     * right, with a soft shadow across one corner and the grain of a camera.
+     *
+     * The "signature" is two thick strokes of blue ink crossing in the middle of the photo,
+     * and a third along the top of them from the left corner to the middle. Its middle is
+     * ink, and it looks different mirrored or turned – which is what the tests look at.
+     */
+    private fun signaturePhoto(width: Int = 900, height: Int = 600): Bitmap {
+        val cx = width / 2f
+        val cy = height / 2f
+        val a = crossArm[0]
+        val b = crossArm[1]
+        val long = kotlin.math.sqrt(a * a + b * b)
+        var seed = 12345L
+        val pixels = IntArray(width * height)
+        for (y in 0 until height) for (x in 0 until width) {
+            val dx = x - cx
+            val dy = y - cy
+            var distance = Float.MAX_VALUE
+            if (kotlin.math.abs(dx) <= a + crossStroke) {
+                distance = minOf(kotlin.math.abs(dx * b - dy * a) / long, kotlin.math.abs(dx * b + dy * a) / long)
+                // the ends are cut off straight, where the strokes reach the corners
+                if (kotlin.math.abs(dx) > a) distance = maxOf(distance, kotlin.math.abs(dx) - a)
+            }
+            if (dx >= -a && dx <= 0f) distance = minOf(distance, kotlin.math.abs(dy + b))
+            val cover = (crossStroke + 0.5f - distance).coerceIn(0f, 1f)
+            val fade = 0.95f - 0.25f * x / width
+            val shadow = 1f - 0.25f * ((x + y - 1150f) / 120f).coerceIn(0f, 1f)
+            var pixel = 0xFF shl 24
+            val light = floatArrayOf(fade * shadow, fade * shadow * 0.97f, fade * shadow * 0.88f)
+            val ink = intArrayOf(0x1A, 0x23, 0x7E)
+            for (c in 0 until 3) {
+                seed = seed * 6364136223846793005L + 1442695040888963407L
+                val grain = ((seed ushr 40).toInt() % 7) - 3
+                val value = ((255f * (1f - cover) + ink[c] * cover) * light[c] + grain).toInt().coerceIn(0, 255)
+                pixel = pixel or (value shl (16 - 8 * c))
+            }
+            pixels[y * width + x] = pixel
+        }
+        return Bitmap.createBitmap(pixels, width, height, Bitmap.Config.ARGB_8888)
+    }
+
+    private fun stamp(bitmap: Bitmap): StampImage {
+        val pixels = IntArray(bitmap.width * bitmap.height)
+        bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
+        return StampImage(bitmap.width, bitmap.height, pixels)
+    }
+
+    /** The photo as a file of the given kind, the way a camera or a scanner app leaves one behind. */
+    private fun photoFile(name: String, format: Bitmap.CompressFormat = Bitmap.CompressFormat.JPEG, bitmap: Bitmap = signaturePhoto()): File {
+        val target = File(dir, name)
+        FileOutputStream(target).use { bitmap.compress(format, 92, it) }
+        bitmap.recycle()
+        return target
+    }
+
+    /** Before a test of Sign: a device on which no signature is kept and no size was chosen. */
+    private fun forgetSignature() {
+        File(context.filesDir, "signature.bin").delete()
+        context.getSharedPreferences("settings", android.content.Context.MODE_PRIVATE).edit().clear().commit()
+    }
+
+    /** Where the signatures in the file are drawn, in the order they were placed: left, bottom, width, height in the page's own coordinates. */
+    private fun placedIn(f: File = file): List<FloatArray> =
+        Regex("""([-\d.]+) ([-\d.]+) ([-\d.]+) ([-\d.]+) ([-\d.]+) ([-\d.]+) cm\s+/LSPIm\d+ Do""").findAll(bytesAsText(f)).map { m ->
+            val v = m.groupValues.drop(1).map { it.toFloat() }
+            floatArrayOf(v[4], v[5], v[0], v[3], v[1], v[2])
+        }.toList()
+
+    private fun isInk(colour: Int): Boolean {
+        val r = (colour shr 16) and 0xFF
+        val b = colour and 0xFF
+        return b - r > 45 && r < 130
+    }
+
+    /**
+     * Whether there is ink within a few pixels of a point of a page. The strokes of a
+     * signature in its usual size are only four or five pixels wide on the screen, so one
+     * place looked at with its surroundings mixed in would not do.
+     */
+    private fun inkNear(page: Int, point: FloatArray): Boolean {
+        val p = toView(page, point)
+        val origin = IntArray(2)
+        onActivity { pagesView(it).getLocationOnScreen(origin) }
+        val bitmap = instrumentation.uiAutomation.takeScreenshot()
+        try {
+            val x = (origin[0] + p[0]).toInt()
+            val y = (origin[1] + p[1]).toInt()
+            for (dy in -3..3) for (dx in -3..3) {
+                if (x + dx !in 0 until bitmap.width || y + dy !in 0 until bitmap.height) continue
+                if (isInk(bitmap.getPixel(x + dx, y + dy))) return true
+            }
+            return false
+        } finally {
+            bitmap.recycle()
+        }
+    }
+
+    /**
+     * Brings a page to the top of the screen. (That does not make it "the page on the
+     * screen" in the app's sense: a page that is shown lying on its side is short, and the
+     * one after it may fill more of the screen.)
+     */
+    private fun bringToTop(page: Int) {
+        onActivity { pagesView(it).scrollToPage(page) }
+        waitFor("page ${page + 1} is at the top of the screen") { onActivity { a -> pagesView(a).isPageVisible(page) && pagesView(a).firstVisiblePage() <= page } }
+        SystemClock.sleep(1500)
+    }
+
+    private fun isPaper(colour: Int): Boolean = ((colour shr 16) and 0xFF) > 0xE0 && ((colour shr 8) and 0xFF) > 0xE0 && (colour and 0xFF) > 0xE0
+
+    /**
+     * Points of a signature made from [signaturePhoto] that was placed into the box
+     * [left]..[right] x [top]..[bottom] of a page as it is displayed: the middle (ink), the
+     * middle of the stroke along the top on the left (ink), and the same place on the right,
+     * bottom left and bottom right (paper).
+     */
+    private fun marks(made: StampImage, left: Float, top: Float, right: Float, bottom: Float): Array<FloatArray> {
+        // the strokes are in the middle of the cut-out, which has the same air on every side
+        val kx = (right - left) / made.width
+        val ky = (bottom - top) / made.height
+        val cx = (left + right) / 2f
+        val cy = (top + bottom) / 2f
+        val scale = made.width / (2 * crossArm[0] + 2 * crossStroke + 2 * airAround(made))
+        val ax = crossArm[0] / 2f * scale * kx
+        val by = crossArm[1] * scale * ky
+        return arrayOf(
+            floatArrayOf(cx, cy), floatArrayOf(cx - ax, cy - by),
+            floatArrayOf(cx + ax, cy - by), floatArrayOf(cx - ax, cy + by), floatArrayOf(cx + ax, cy + by),
+        )
+    }
+
+    /** The air [SignaturePicture] leaves around the ink, in pixels of the photo: 3 % of the larger side of the ink. */
+    private fun airAround(made: StampImage): Float = (2 * crossArm[0] + 2 * crossStroke) * 0.03f
+
+    @Test
+    fun aPhotoOfASignatureIsReadTheRightWayUpAndItsPaperIsTakenAway() {
+        // no UI: what the device makes of a picture file, with its own decoders
+        val reader = PictureReader.platform(context)
+        val width = 900
+        val height = 600
+
+        // as the camera's sensor saw it, and what the camera noted about how it was held
+        fun notes(orientation: Int): ByteArray = byteArrayOf(
+            0xFF.toByte(), 0xE1.toByte(), 0, 34, 'E'.code.toByte(), 'x'.code.toByte(), 'i'.code.toByte(), 'f'.code.toByte(), 0, 0,
+            'M'.code.toByte(), 'M'.code.toByte(), 0, 42, 0, 0, 0, 8, 0, 1, 1, 0x12, 0, 3, 0, 0, 0, 1, 0, orientation.toByte(), 0, 0, 0, 0, 0, 0,
+        )
+        val plain = photoFile("photo.jpg")
+        val upright = reader.read(Uri.fromFile(plain))
+        assertEquals(width, upright.width)
+        assertEquals(height, upright.height)
+        fun inkAt(image: StampImage, x: Int, y: Int): Boolean = isInk(image.pixels[y * image.width + x])
+        val cx = width / 2
+        val cy = height / 2
+        val barX = cx - crossArm[0].toInt() / 2
+        val barY = cy - crossArm[1].toInt()
+        assertTrue("the middle is ink", inkAt(upright, cx, cy))
+        assertTrue("the stroke along the top is on the left", inkAt(upright, barX, barY) && !inkAt(upright, width - barX, barY))
+
+        val jpeg = plain.readBytes()
+        for (orientation in 1..8) {
+            // The same picture, stored turned or mirrored the way a camera held that way
+            // stores it, with the note that says how to put it right.
+            val source = signaturePhoto()
+            val undo = android.graphics.Matrix()
+            when (orientation) {
+                2 -> undo.setScale(-1f, 1f)
+                3 -> undo.setRotate(180f)
+                4 -> undo.setScale(1f, -1f)
+                // mirrored along a diagonal: putting that right is doing it again
+                5 -> { undo.setRotate(90f); undo.postScale(-1f, 1f) }
+                6 -> undo.setRotate(270f)
+                7 -> { undo.setRotate(270f); undo.postScale(-1f, 1f) }
+                8 -> undo.setRotate(90f)
+            }
+            val stored = Bitmap.createBitmap(source, 0, 0, source.width, source.height, undo, false)
+            val bytes = java.io.ByteArrayOutputStream().also { stored.compress(Bitmap.CompressFormat.JPEG, 92, it) }.toByteArray()
+            if (stored !== source) stored.recycle()
+            source.recycle()
+            val noted = File(dir, "held-$orientation.jpg")
+            noted.writeBytes(bytes.copyOfRange(0, 2) + notes(orientation) + bytes.copyOfRange(2, bytes.size))
+            val read = reader.read(Uri.fromFile(noted))
+            val what = "a photo stored with orientation $orientation"
+            assertEquals("$what: width", width, read.width)
+            assertEquals("$what: height", height, read.height)
+            assertTrue("$what: the middle is ink", inkAt(read, cx, cy))
+            assertTrue("$what: the stroke along the top is at the top left", inkAt(read, barX, barY))
+            assertFalse("$what: and nowhere else", inkAt(read, width - barX, barY) || inkAt(read, barX, height - barY) || inkAt(read, width - barX, height - barY))
+        }
+        assertTrue(jpeg.size > 1000)
+
+        // a picture with more pixels than are of any use is read smaller, in its own shape
+        val large = photoFile("large.jpg", bitmap = Bitmap.createScaledBitmap(signaturePhoto(), 3600, 2400, true))
+        val smaller = reader.read(Uri.fromFile(large))
+        assertTrue("read at ${smaller.width} x ${smaller.height}", maxOf(smaller.width, smaller.height) <= SignaturePicture.DECODE_SIDE)
+        assertTrue(smaller.width >= 900)
+        assertEquals(1.5f, smaller.width.toFloat() / smaller.height, 0.01f)
+
+        // a picture that is see-through keeps its colours as they are where it is half see-through
+        val soft = Bitmap.createBitmap(IntArray(40 * 20) { if (it % 40 < 20) 0x80D32F2F.toInt() else 0 }, 40, 20, Bitmap.Config.ARGB_8888)
+        val png = reader.read(Uri.fromFile(photoFile("soft.png", Bitmap.CompressFormat.PNG, soft)))
+        assertEquals(40, png.width)
+        val half = png.pixels[5 * 40 + 5]
+        assertEquals("opacity", 0x80, half ushr 24)
+        assertTrue("colour %08X".format(half), kotlin.math.abs(((half shr 16) and 0xFF) - 0xD3) <= 2 && kotlin.math.abs((half and 0xFF) - 0x2F) <= 2)
+        assertEquals(0, png.pixels[5 * 40 + 30] ushr 24)
+        assertTrue(SignaturePicture.hasTransparency(png))
+
+        // what is not a picture, or not there, is an error that can be told – never a crash
+        for (bad in listOf(File(dir, "not-a-picture.jpg").apply { writeText("no picture here") }, File(dir, "missing.png"))) {
+            try {
+                reader.read(Uri.fromFile(bad))
+                throw AssertionError("${bad.name} must be refused")
+            } catch (e: java.io.IOException) {
+                // expected
+            }
+        }
+        // a PDF is not a picture either
+        File(dir, "docs").mkdirs()
+        val pdf = other("basic.pdf")
+        try {
+            reader.read(Uri.fromFile(pdf))
+            throw AssertionError("a PDF must be refused")
+        } catch (e: java.io.IOException) {
+            // expected
+        }
+
+        // And the signature made of the photo: the paper is gone, in light and in shadow, and
+        // the ink is there in its own colour. This runs on the phone, so it must not take long.
+        val started = SystemClock.uptimeMillis()
+        val made = SignaturePicture.make(upright, removePaper = true)!!
+        val took = SystemClock.uptimeMillis() - started
+        // the largest a picture is read at, and square: the most there is ever to work on
+        val side = SignaturePicture.DECODE_SIDE
+        val big = reader.read(Uri.fromFile(photoFile("big.jpg", bitmap = Bitmap.createScaledBitmap(signaturePhoto(), side, side, true))))
+        assertEquals(side, big.width)
+        assertEquals(side, big.height)
+        val startedBig = SystemClock.uptimeMillis()
+        val madeBig = SignaturePicture.make(big, removePaper = true)!!
+        val tookBig = SystemClock.uptimeMillis() - startedBig
+        note(
+            "signature from a photo of 900 x 600: $took ms; of ${big.width} x ${big.height}: $tookBig ms (made ${madeBig.width} x ${madeBig.height}); " +
+                "the app may use ${Runtime.getRuntime().maxMemory() / (1024 * 1024)} MB",
+        )
+        // (an emulator without help from its host's processor is many times slower than a phone)
+        assertTrue("a photo as large as they are read took $tookBig ms", tookBig < 240_000)
+        assertTrue("no larger than a signature needs to be", maxOf(madeBig.width, madeBig.height) <= SignaturePicture.MAX_SIDE)
+        assertTrue("and no smaller than the photo allows: ${madeBig.width} x ${madeBig.height}", maxOf(madeBig.width, madeBig.height) > side / 2)
+        val expectedWidth = 2 * crossArm[0] + 2 * crossStroke + 2 * airAround(made)
+        assertEquals("cut down to the ink", expectedWidth, made.width.toFloat(), 8f)
+        var paperLeft = 0
+        var looked = 0
+        for (y in 0 until made.height) for (x in 0 until made.width) {
+            // far from every stroke: along the top on the right, and along the bottom on both
+            // sides – the right one where the shadow begins
+            val fx = x.toFloat() / made.width
+            val fy = y.toFloat() / made.height
+            val clear = (fx > 0.6f && fx < 0.8f && (fy < 0.06f || fy > 0.94f)) || (fx > 0.2f && fx < 0.4f && fy > 0.94f)
+            if (!clear) continue
+            looked++
+            if ((made.pixels[y * made.width + x] ushr 24) > 12) paperLeft++
+        }
+        assertTrue(looked > 5000)
+        assertEquals("paper that can still be seen", 0, paperLeft)
+        val middle = made.pixels[(made.height / 2) * made.width + made.width / 2]
+        assertTrue("the ink is solid: %08X".format(middle), (middle ushr 24) >= 235)
+        assertTrue("and has its own colour, not the light's: %08X".format(middle),
+            kotlin.math.abs(((middle shr 16) and 0xFF) - 0x1A) < 36 && kotlin.math.abs(((middle shr 8) and 0xFF) - 0x23) < 36 && kotlin.math.abs((middle and 0xFF) - 0x7E) < 36)
+    }
+
+    @Test
+    fun theSaveVerifierSeesAPlacedPictureAndRefusesOneThatDoesNotShowAsItShould() {
+        // No UI: the check every signature passes before it is saved, with this device's renderer.
+        File(dir, "docs").mkdirs()
+        val signature = SignaturePicture.make(stamp(signaturePhoto()), removePaper = true)!!
+        // a picture with nothing see-through in it: colours running across, in a dark frame
+        val photo = StampImage(120, 80, IntArray(120 * 80) { i ->
+            val x = i % 120
+            val y = i / 120
+            if (x < 4 || y < 4 || x >= 116 || y >= 76) 0xFF202020.toInt() else (0xFF shl 24) or ((255 * x / 119) shl 16) or ((255 * y / 79) shl 8) or 0x80
+        })
+        // A signature as a fine pen writes it: loops, a flourish under them and an upright
+        // stroke, three pixels wide in a picture as large as the app makes them. Placed small,
+        // such a line is a fraction of a pixel wide – the hardest thing to recognise again.
+        val fine = Bitmap.createBitmap(1200, 380, Bitmap.Config.ARGB_8888).let { sheet ->
+            val pen = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                style = android.graphics.Paint.Style.STROKE
+                strokeWidth = 3f
+                color = 0xFF10186E.toInt()
+                strokeCap = android.graphics.Paint.Cap.ROUND
+                strokeJoin = android.graphics.Paint.Join.ROUND
+            }
+            val line = android.graphics.Path()
+            line.moveTo(40f, 250f)
+            for (i in 1..400) {
+                val t = i / 400f
+                line.lineTo(40f + 1100f * t + 50f * kotlin.math.sin(t * 60f), 190f - 130f * kotlin.math.sin(t * 60f + 0.8f) * (1f - 0.6f * t))
+            }
+            line.moveTo(20f, 345f)
+            line.lineTo(1180f, 345f)
+            line.moveTo(110f, 12f)
+            line.lineTo(110f, 368f)
+            android.graphics.Canvas(sheet).drawPath(line, pen)
+            // as the app takes a picture that is see-through already: cut to the ink, and
+            // what cannot be seen given the colour of the ink beside it
+            SignaturePicture.make(stamp(sheet), removePaper = false)!!.also { sheet.recycle() }
+        }
+        // where in it the long stroke under the signature is: the row with the most ink
+        val strokeRow = (0 until fine.height).maxByOrNull { y -> (0 until fine.width).count { x -> (fine.pixels[y * fine.width + x] ushr 24) >= 128 } }!!
+        // Paper with lines printed on it, to sign on: the stroke under a signature runs along
+        // such a line – a hair above it in one place, and on it a pixel further down, where it
+        // adds nothing to the page at all.
+        val ruled = StampImage(400, 200, IntArray(400 * 200) { i -> if ((i / 400) % 5 == 0) 0xFF202020.toInt() else -1 })
+        var worst = 0f
+        var worstWhere = ""
+        var worstFine = 0f
+        var worstFineWhere = ""
+        var worstRuled = 0f
+        var worstRuledWhere = ""
+        var lookedAround = 0
+        var placed = 0
+        var took = 0L
+        var tookLongest = 0L
+        var tookChecking = 0L
+        // Places a picture through the check and returns how far off the device drew it where
+        // it was placed – before the check looked a pixel around, if it had to.
+        fun checked(session: PdfSession, page: Int, centre: PdfPoint, width: Float, image: StampImage, where: String): Float {
+            PlatformRasterizer.lastPictureError = Float.NaN
+            PlatformRasterizer.lastPictureErrorWherePlaced = Float.NaN
+            PlatformRasterizer.lastPictureDrawnFitted = null
+            val began = SystemClock.elapsedRealtime()
+            session.placeImage(page, centre, width, width * 0.45f, image)
+            val time = SystemClock.elapsedRealtime() - began
+            took += time
+            tookLongest = maxOf(tookLongest, time)
+            tookChecking += PlatformRasterizer.lastPictureCheckMillis
+            val off = PlatformRasterizer.lastPictureErrorWherePlaced
+            assertFalse("$where: the picture was looked at", off.isNaN() || PlatformRasterizer.lastPictureError.isNaN())
+            assertTrue("$where: accepted", PlatformRasterizer.lastPictureError <= RenderComparison.PICTURE_TOLERANCE)
+            if (off > RenderComparison.PICTURE_TOLERANCE) lookedAround++
+            placed++
+            return off
+        }
+        // Pages that are not whole points in size (A4 is 595.276 x 841.89) are drawn by some
+        // versions of Android's renderer fitted into the whole points it reports, by others
+        // true to size: in the far corner of the page that is most of a point apart, seven
+        // pixels of the check – far enough for the check to say in which of the two places
+        // it found the picture. Which of the two this device does, it must do every time.
+        val fitted = ArrayList<Boolean>()
+        val documents = listOf(
+            "basic.pdf", "rotated.pdf", "page_tree.pdf", "lo_letter.pdf", "chrome_article.pdf", "a4_turned.pdf", "scan.pdf", "layers.pdf", "form_pages.pdf",
+        )
+        for (name in documents) {
+            val original = other(name)
+            val session = PdfSession.open(context, original, File(dir, "sign-work-$name"), PlatformRasterizer.VERIFIER)
+            try {
+                for (page in 0 until minOf(session.pageCount, 6)) {
+                    val size = session.pageSize(page)
+                    val shorter = minOf(size.width, size.height)
+                    // in the middle, over whatever is there, and pushed into two corners; small, usual and large
+                    val spots = mutableListOf(
+                        Triple(PdfPoint(size.width / 2f, size.height / 2f), 0.24f, signature),
+                        Triple(PdfPoint(3f, 2f), 0.10f, signature),
+                        Triple(PdfPoint(size.width - 1f, size.height - 1f), 0.47f, signature),
+                        Triple(PdfPoint(size.width * 0.3f, size.height * 0.25f), 0.24f, photo),
+                    )
+                    // the fine pen in every size, on a page of whole points and on pages that are not, from three programs
+                    if (page == 0 && name in setOf("basic.pdf", "lo_letter.pdf", "chrome_article.pdf", "a4_turned.pdf")) {
+                        DocumentViewModel.SIGNATURE_SIZES.forEachIndexed { step, share ->
+                            spots.add(Triple(PdfPoint(size.width * (0.2f + 0.08f * step), size.height * (0.12f + 0.11f * step)), share, fine))
+                        }
+                    }
+                    // … and smallest in the bottom right corner of every page: where signatures
+                    // go, and where a page that is not whole points in size is furthest out
+                    spots.add(Triple(PdfPoint(size.width - 1f, size.height - 1f), DocumentViewModel.SIGNATURE_SIZES.first(), fine))
+                    val notWhole = kotlin.math.abs(size.width - Math.round(size.width)) > 0.05f || kotlin.math.abs(size.height - Math.round(size.height)) > 0.05f
+                    for ((centre, share, image) in spots) {
+                        val inCorner = image === fine && centre.x > size.width - 2f
+                        val where = "$name page ${page + 1} at ${"%.1f".format(share * 100)} %${if (inCorner) " in the corner" else ""}"
+                        val off = checked(session, page, centre, share * shorter, image, where)
+                        if (inCorner && notWhole) {
+                            val way = PlatformRasterizer.lastPictureDrawnFitted
+                            assertNotNull("$where: there are two places to look in", way)
+                            fitted.add(way == true)
+                        }
+                        if (image === fine) {
+                            if (off > worstFine) {
+                                worstFine = off
+                                worstFineWhere = where
+                            }
+                        } else if (off > worst) {
+                            worst = off
+                            worstWhere = "$where, ${if (image === photo) "photo" else "signature"}"
+                        }
+                    }
+                }
+            } finally {
+                session.close()
+            }
+        }
+        // The fine pen on ruled paper, twelve times. Each time the stroke under the signature
+        // is put a little further down across the upper edge of a printed line: from two
+        // pixels of the check above it to two pixels into it.
+        run {
+            val session = PdfSession.open(context, other("basic.pdf"), File(dir, "sign-work-ruled"), PlatformRasterizer.VERIFIER)
+            try {
+                val size = session.pageSize(1)
+                val centre = PdfPoint(size.width / 2f, size.height / 2f)
+                worstRuled = checked(session, 1, centre, size.width * 0.8f, ruled, "ruled paper")
+                worstRuledWhere = "the paper itself"
+                val sheet = session.imageBox(1, centre, size.width * 0.8f, size.width * 0.8f * 0.45f, ruled)
+                val between = (sheet.bottom - sheet.top) / 40f // from one printed line to the next: five pixels of two hundred
+                val width = 0.195f * minOf(size.width, size.height)
+                val height = width * fine.height / fine.width
+                val stroke = height * ((strokeRow + 0.5f) / fine.height - 0.5f) // how far below the middle that stroke is
+                for (i in 0 until 12) {
+                    val row = i / 3
+                    val column = i % 3
+                    val line = Math.round((28f + row * (sheet.bottom - sheet.top - 56f) / 3f + stroke) / between)
+                    val spot = PdfPoint(
+                        sheet.left + width * 0.55f + column * (sheet.right - sheet.left - width * 1.1f) / 2f,
+                        sheet.top + line * between + (i - 5.5f) * 0.06f - stroke,
+                    )
+                    val off = checked(session, 1, spot, width, fine, "ruled paper, signature ${i + 1}")
+                    if (off > worstRuled) {
+                        worstRuled = off
+                        worstRuledWhere = "signature ${i + 1} of 12"
+                    }
+                }
+            } finally {
+                session.close()
+            }
+        }
+        note(
+            "placed pictures as this device draws them: $placed checked, furthest off ${"%.1f".format(worst * 100)} % ($worstWhere); " +
+                "a fine pen ${"%.1f".format(worstFine * 100)} % ($worstFineWhere); a fine pen on ruled paper ${"%.1f".format(worstRuled * 100)} % " +
+                "($worstRuledWhere); $lookedAround had to be looked for a pixel around; refused above ${(RenderComparison.PICTURE_TOLERANCE * 100).toInt()} %; " +
+                "placing one took ${took / placed} ms on average and $tookLongest ms at most, of which looking whether it shows took ${tookChecking / placed} ms on average",
+        )
+        note(
+            "a page that is not whole points in size is drawn " +
+                (if (fitted.all { it }) "fitted into the whole points the renderer reports" else if (fitted.none { it }) "true to size" else "now one way, now the other: $fitted") +
+                " (${fitted.size} pages)",
+        )
+        assertTrue("$placed pictures placed", placed >= 150)
+        assertTrue("pages that are not whole points in size: ${fitted.size}", fitted.size >= 8)
+        assertTrue("a device draws its pages one way: $fitted", fitted.all { it } || fitted.none { it })
+        // Every one of them was accepted (see checked). On an ordinary page, with room to spare,
+        // where it was placed; on ruled paper, the hard case, a pixel around may be needed.
+        assertTrue("furthest off: $worst at $worstWhere", worst < RenderComparison.PICTURE_TOLERANCE * 0.75f)
+        assertTrue("a fine pen, furthest off: $worstFine at $worstFineWhere", worstFine < RenderComparison.PICTURE_TOLERANCE * 0.75f)
+
+        // Now pairs of files that are not what is claimed about them. The picture is one
+        // that is different in every corner: a red block top left, a green one bottom right,
+        // a stroke of ink from one to the other.
+        val flag = StampImage(120, 60, IntArray(120 * 60) { i ->
+            val x = i % 120
+            val y = i / 120
+            when {
+                x < 24 && y < 20 -> 0xFFD32F2F.toInt()
+                x >= 96 && y >= 40 -> 0xFF2E7D32.toInt()
+                kotlin.math.abs(y - (12f + x * 0.3f)) < 3f -> 0xFF1A237E.toInt()
+                else -> 0x001A237E
+            }
+        })
+        val original = other("basic.pdf")
+        val session = PdfSession.open(context, original, File(dir, "sign-work-claims"), PlatformRasterizer.VERIFIER)
+        val size = session.pageSize(0)
+        val box = session.placeImage(0, PdfPoint(300f, 500f), 180f, 90f, flag)
+        val signed = File(dir, "claims-signed.pdf")
+        session.copyTo(signed)
+        // on top of its left half, something that hides it: a white sheet
+        val sheet = StampImage(4, 4, IntArray(16) { -1 })
+        val half = Quad(box.left, box.top, (box.left + box.right) / 2f, box.top, (box.left + box.right) / 2f, box.bottom, box.left, box.bottom)
+        session.placeImage(0, PdfPoint((half.left + half.right) / 2f, (half.top + half.bottom) / 2f), half.right - half.left, half.bottom - half.top, sheet)
+        val covered = File(dir, "claims-covered.pdf")
+        session.copyTo(covered)
+        session.close()
+
+        fun claim(candidate: File, where: Quad, image: StampImage, alsoChanged: List<Quad> = emptyList()) =
+            SaveCheck(2, changes = listOf(PageChange(0, size, true, listOf(where) + alsoChanged, 1f, PlacedPicture(where, image)))).let { check ->
+                try {
+                    PlatformRasterizer.VERIFIER.verify(candidate, original, check)
+                    null
+                } catch (e: java.io.IOException) {
+                    e.message ?: "refused"
+                }
+            }
+        fun turned(image: StampImage, mirror: Boolean, upsideDown: Boolean) = StampImage(image.width, image.height, IntArray(image.width * image.height) { i ->
+            val x = if (mirror) image.width - 1 - i % image.width else i % image.width
+            val y = if (upsideDown) image.height - 1 - i / image.width else i / image.width
+            image.pixels[y * image.width + x]
+        })
+        assertNull("honestly described, it is accepted", claim(signed, box, flag))
+        val accepted = PlatformRasterizer.lastPictureError
+        val elsewhere = Quad(box.left - 150f, box.top - 200f, box.right - 150f, box.top - 200f, box.right - 150f, box.bottom - 200f, box.left - 150f, box.bottom - 200f)
+        val refusals = linkedMapOf(
+            "said to be somewhere it is not" to claim(signed, elsewhere, flag, alsoChanged = listOf(box)),
+            "said to be the same picture mirrored" to claim(signed, box, turned(flag, mirror = true, upsideDown = false)),
+            "said to be the same picture upside down" to claim(signed, box, turned(flag, mirror = false, upsideDown = true)),
+            "said to be another picture" to claim(signed, box, photo),
+            "not placed at all" to claim(original, box, flag),
+            "half hidden under something" to claim(covered, box, flag),
+        )
+        val measured = StringBuilder()
+        for ((what, answer) in refusals) {
+            assertNotNull("$what: must be refused", answer)
+            assertTrue("$what: $answer", answer!!.contains("would not show"))
+            measured.append("; ").append(what).append(' ').append(Regex("off by (\\d+)").find(answer)?.groupValues?.get(1)).append(" %")
+        }
+        note("a placed picture honestly described is off by ${"%.1f".format(accepted * 100)} %$measured")
+
+        // What this device draws on top of a page hides what is under it, and the check sees that.
+        val form = other("form_stamp.pdf")
+        val formBytes = form.readBytes()
+        val drawn = AnnotationProbe.drawnKinds(dir)
+        val onForm = PdfSession.open(context, form, File(dir, "sign-work-form"), PlatformRasterizer.VERIFIER)
+        try {
+            // the filled-in field with its pale blue box is at 72..292 x 350..372 as displayed
+            val inField = onForm.imageBox(0, PdfPoint(182f, 361f), 60f, 20f, signature)
+            assertEquals(setOf(AnnotationKind.FORM_FIELD), onForm.annotationKindsOver(0, inField))
+            val refused = try {
+                onForm.placeImage(0, PdfPoint(182f, 361f), 60f, 20f, signature)
+                null
+            } catch (e: PdfEditException) {
+                e
+            }
+            if (AnnotationKind.FORM_FIELD in drawn) {
+                assertNotNull("this device draws the field over the signature: it must not be placed there", refused)
+                assertEquals(PdfEditException.Reason.VERIFICATION_FAILED, refused!!.reason)
+                assertFalse(onForm.canUndo)
+                assertTrue("nothing was written", onForm.currentFile.readBytes().contentEquals(formBytes))
+                note("a signature under a form field this device draws: refused (off by ${"%.0f".format(PlatformRasterizer.lastPictureError * 100)} %)")
+            } else {
+                assertNull("this device does not draw the field: the signature shows and is placed", refused)
+                note("a signature under a form field this device does not draw: placed (off by ${"%.1f".format(PlatformRasterizer.lastPictureError * 100)} %)")
+            }
+            // beside the field it is placed on every device
+            onForm.placeImage(0, PdfPoint(300f, 600f), 147f, 66f, signature)
+        } finally {
+            onForm.close()
+        }
+    }
+
+    @Test
+    fun signPlacesTheSignatureWhereThePageIsTappedAndUndoTakesItAway() {
+        forgetSignature()
+        launch("basic.pdf")
+        val original = file.readBytes()
+        val photo = photoFile("signature.jpg")
+
+        // Sign, the first time: the app asks for a signature.
+        onView(withId(R.id.toolSign)).perform(click())
+        waitFor("the dialog") { onActivity { it.showingSignature } }
+        onView(withText(R.string.dialog_signature_title)).inRoot(isDialog()).check(matches(isDisplayed()))
+        onView(withId(R.id.signatureNone)).inRoot(isDialog()).check(matches(isDisplayed()))
+        onView(withText(R.string.action_use_signature)).inRoot(isDialog()).check(matches(not(isEnabled())))
+        screenshot("20-signature-none")
+
+        // "Choose picture…" leads to the system's file screen, where there is one.
+        if (deviceHasFileScreenFor(Intent.ACTION_OPEN_DOCUMENT, "image/png")) {
+            onView(withId(R.id.signatureChoose)).inRoot(isDialog()).perform(scrollTo(), click())
+            leaveSystemScreen()
+            waitFor("the dialog is still there") { onActivity { it.showingSignature } }
+        } else {
+            onView(withId(R.id.signatureChoose)).inRoot(isDialog()).perform(scrollTo(), click())
+            onView(withText(R.string.msg_no_app_for_action)).inRoot(isDialog()).check(matches(isDisplayed()))
+        }
+        // What comes back from that screen is the address of the picture that was chosen.
+        onActivity { viewModel(it).choosePicture(Uri.fromFile(photo)) }
+        waitFor("the signature was made") { onActivity { viewModel(it).signatureDraft.value }?.let { d -> !d.busy && d.image != null } == true }
+        val made = onActivity { viewModel(it).signatureDraft.value!!.image!! }
+        onView(withId(R.id.signaturePreview)).inRoot(isDialog()).check(matches(isDisplayed()))
+        onView(withId(R.id.signatureRemovePaper)).inRoot(isDialog()).check(matches(allOf(isDisplayed(), isChecked())))
+        onView(withText(R.string.action_use_signature)).inRoot(isDialog()).check(matches(isEnabled()))
+        screenshot("20-signature-made")
+        assertFalse("nothing is kept before it is accepted", File(context.filesDir, "signature.bin").exists())
+
+        // with its paper, and without again
+        onView(withId(R.id.signatureRemovePaper)).inRoot(isDialog()).perform(click())
+        waitFor("made again with its paper") { onActivity { viewModel(it).signatureDraft.value }?.let { d -> !d.busy && !d.removePaper && d.image?.width == 900 } == true }
+        screenshot("20-signature-with-paper")
+        onView(withId(R.id.signatureRemovePaper)).inRoot(isDialog()).perform(click())
+        waitFor("made again without") { onActivity { viewModel(it).signatureDraft.value }?.let { d -> !d.busy && d.removePaper && d.image?.width == made.width } == true }
+
+        onView(withText(R.string.action_use_signature)).inRoot(isDialog()).perform(click())
+        waitFor("signing") { state().signMode && !onActivity { it.showingSignature } }
+        assertTrue("kept on the device", File(context.filesDir, "signature.bin").isFile)
+        onView(withId(R.id.signBar)).check(matches(isDisplayed()))
+        onView(withId(R.id.toolBar)).check(matches(not(isDisplayed())))
+        onView(withText(context.getString(R.string.hint_sign, 5, 8))).check(matches(isDisplayed()))
+        onView(withId(R.id.signUndo)).check(matches(not(isEnabled())))
+        assertTrue("nothing has been written yet", file.readBytes().contentEquals(original))
+
+        // A tap on the page: the signature is there, its middle where the finger was.
+        val spot = floatArrayOf(300f, 420f)
+        assertTrue("paper before", isPaper(colourAt(0, spot)))
+        tap(0, spot)
+        waitFor("signature saved", 240_000) { !state().working && state().canUndo }
+        val first = file.readBytes()
+        assertTrue("added to the file as it was", first.size > original.size && first.copyOfRange(0, original.size).contentEquals(original))
+        var boxes = placedIn()
+        assertEquals(1, boxes.size)
+        // upright, about 5 cm wide at most and no higher than 0.45 of that, in the place tapped
+        assertEquals(0f, boxes[0][4], 0f)
+        assertEquals(0f, boxes[0][5], 0f)
+        val height = readFile { it.pageSize(0).height }
+        assertEquals("its middle is where the page was tapped", spot[0], boxes[0][0] + boxes[0][2] / 2f, 0.6f)
+        assertEquals(spot[1], height - (boxes[0][1] + boxes[0][3] / 2f), 0.6f)
+        assertEquals(66.1f, boxes[0][3], 0.2f)
+        assertEquals(made.width.toFloat() / made.height, boxes[0][2] / boxes[0][3], 0.01f)
+        SystemClock.sleep(2500) // the page is drawn again from the new file
+        fun look(box: FloatArray, what: String) {
+            val m = marks(made, box[0], height - box[1] - box[3], box[0] + box[2], height - box[1])
+            val seen = m.map { colourAt(0, it) }
+            val said = seen.joinToString { Integer.toHexString(it) }
+            assertTrue("$what: ink in the middle ($said)", inkNear(0, m[0]))
+            assertTrue("$what: the stroke along the top is on the left ($said)", inkNear(0, m[1]))
+            assertTrue("$what: paper where the signature has none ($said)", isPaper(seen[2]) && isPaper(seen[3]) && isPaper(seen[4]))
+            assertFalse("$what: and no ink near there either", inkNear(0, m[2]) || inkNear(0, m[3]) || inkNear(0, m[4]))
+        }
+        look(boxes[0], "as placed")
+        screenshot("21-signed")
+        onView(withId(R.id.signBar)).check(matches(isDisplayed()))
+        onView(withId(R.id.signUndo)).check(matches(isEnabled()))
+
+        // Signing goes on: a second tap places a second one. The picture is in the file once.
+        val second = floatArrayOf(190f, 560f)
+        tap(0, second)
+        waitFor("second signature saved", 240_000) { !state().working && placedIn().size == 2 }
+        assertEquals("the picture itself is stored once", 1, Regex("/Subtype\\s*/Image").findAll(bytesAsText(file)).count() - Regex("/SMask").findAll(bytesAsText(file)).count())
+
+        // Larger: the one placed last grows where it is; the first one stays as it is.
+        onView(withId(R.id.signLarger)).perform(click())
+        waitFor("placed again, larger", 240_000) { !state().working && state().signSize == 5 && placedIn().size == 2 && placedIn()[1][3] > 70f }
+        boxes = placedIn()
+        assertEquals(82.6f, boxes[1][3], 0.2f)
+        assertEquals("in the same place", second[0], boxes[1][0] + boxes[1][2] / 2f, 0.6f)
+        assertEquals(66.1f, boxes[0][3], 0.2f)
+        onView(withText(context.getString(R.string.hint_sign, 6, 8))).check(matches(isDisplayed()))
+        SystemClock.sleep(2500)
+        look(boxes[1], "larger")
+        look(boxes[0], "the first one")
+        screenshot("21-signed-twice-larger")
+        // Smaller, twice
+        onView(withId(R.id.signSmaller)).perform(click())
+        waitFor("smaller", 240_000) { !state().working && state().signSize == 4 && placedIn()[1][3] < 70f }
+        onView(withId(R.id.signSmaller)).perform(click())
+        waitFor("smaller still", 240_000) { !state().working && state().signSize == 3 && placedIn()[1][3] < 60f }
+        assertEquals(53.7f, placedIn()[1][3], 0.2f)
+        assertEquals(2, placedIn().size)
+        val twice = file.readBytes()
+
+        // two quick taps in one spot are one signature, not two
+        doubleTap(0, floatArrayOf(420f, 640f))
+        waitFor("one more", 240_000) { !state().working && placedIn().size == 3 }
+        SystemClock.sleep(800)
+        waitForIdleEngine()
+        assertEquals(3, placedIn().size)
+        onView(withId(R.id.signUndo)).perform(click())
+        waitFor("that one undone") { !state().working && placedIn().size == 2 }
+        assertTrue(file.readBytes().contentEquals(twice))
+        // After an Undo nothing on the page follows the size: Larger is for the next one only.
+        onView(withId(R.id.signLarger)).perform(click())
+        waitFor("a size for the next one") { state().signSize == 4 }
+        waitForIdleEngine()
+        assertTrue("what is on the page stays as it is", file.readBytes().contentEquals(twice))
+        onView(withText(context.getString(R.string.hint_sign, 5, 8))).check(matches(isDisplayed()))
+        onView(withId(R.id.signSmaller)).perform(click())
+        waitFor("the size it was") { state().signSize == 3 }
+        waitForIdleEngine()
+        assertTrue(file.readBytes().contentEquals(twice))
+
+        // The phone is turned: signing goes on where it was.
+        scenario!!.onActivity { it.requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE }
+        waitFor("turned") { onActivity { it.resources.configuration.orientation } == android.content.res.Configuration.ORIENTATION_LANDSCAPE }
+        waitFor("still signing") { state().signMode }
+        onView(withId(R.id.signBar)).check(matches(isDisplayed()))
+        screenshot("21-signing-landscape")
+        scenario!!.onActivity { it.requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT }
+        waitFor("turned back") { onActivity { it.resources.configuration.orientation } == android.content.res.Configuration.ORIENTATION_PORTRAIT }
+        onView(withId(R.id.signBar)).check(matches(isDisplayed()))
+
+        // Undo, twice: the signatures go one by one, and the file is what it was.
+        onView(withId(R.id.signUndo)).perform(click())
+        waitFor("second one gone") { !state().working && placedIn().size == 1 }
+        assertTrue("the file is what it was with one signature", file.readBytes().contentEquals(first))
+        waitForText(context.getString(R.string.msg_undone_signature))
+        onView(withId(R.id.signUndo)).perform(click())
+        waitFor("first one gone") { !state().working && !state().canUndo }
+        assertTrue("the file is exactly the file that was opened", file.readBytes().contentEquals(original))
+        SystemClock.sleep(2500)
+        assertTrue("paper again where the signature was", isPaper(colourAt(0, spot)))
+        onView(withId(R.id.signUndo)).check(matches(not(isEnabled())))
+
+        // Done: the usual tools are back, and a tap is just a tap again.
+        onView(withId(R.id.signDone)).perform(click())
+        waitFor("signing over") { !state().signMode }
+        onView(withId(R.id.toolBar)).check(matches(isDisplayed()))
+        onView(withId(R.id.signBar)).check(matches(not(isDisplayed())))
+        tap(0, spot)
+        waitForIdleEngine()
+        assertTrue(file.readBytes().contentEquals(original))
+
+        // Sign again: there is a signature now, so signing starts at once – also after Back.
+        onView(withId(R.id.toolSign)).perform(click())
+        waitFor("signing at once") { state().signMode }
+        assertFalse(onActivity { it.showingSignature })
+        UiDevice.getInstance(instrumentation).pressBack()
+        waitFor("Back leaves Sign") { !state().signMode }
+        assertEquals("and not the document", Phase.READY, state().phase)
+
+        // "Signature" in the bar shows the one that is kept; it can be removed from the device.
+        onView(withId(R.id.toolSign)).perform(click())
+        waitFor("signing") { state().signMode }
+        onView(withId(R.id.signPicture)).perform(click())
+        waitFor("the dialog") { onActivity { it.showingSignature } }
+        onView(withId(R.id.signaturePreview)).inRoot(isDialog()).check(matches(isDisplayed()))
+        screenshot("22-signature-kept")
+        onView(withId(R.id.signatureRemove)).inRoot(isDialog()).perform(scrollTo(), click())
+        waitFor("removed from the device") { !File(context.filesDir, "signature.bin").exists() && !state().signMode }
+        onView(withId(R.id.signatureNone)).inRoot(isDialog()).check(matches(isDisplayed()))
+        onView(withText(R.string.action_cancel)).inRoot(isDialog()).perform(click())
+        waitFor("dialog closed") { !onActivity { it.showingSignature } }
+        onView(withId(R.id.toolBar)).check(matches(isDisplayed()))
+    }
+
+    @Test
+    fun aSignatureIsUprightOnPagesThatAreShownTurnedAndIsKeptForTheNextTime() {
+        // a signature is kept on the device from an earlier time
+        forgetSignature()
+        val made = SignaturePicture.make(stamp(signaturePhoto()), removePaper = true)!!
+        io.github.legacylive88.simplepdfs.sign.SignatureStore(context).save(made)
+        context.getSharedPreferences("settings", android.content.Context.MODE_PRIVATE).edit().putInt("signature_size", 7).commit()
+
+        // Page 2 of this document is stored upright and shown turned by a quarter.
+        launch("rotated.pdf")
+        val original = file.readBytes()
+        waitFor("the size chosen last time") { state().signSize == 7 }
+        bringToTop(1)
+        onView(withId(R.id.toolSign)).perform(click())
+        waitFor("signing at once, with the signature that was kept") { state().signMode }
+        assertFalse(onActivity { it.showingSignature })
+        onView(withText(context.getString(R.string.hint_sign, 8, 8))).check(matches(isDisplayed()))
+        onView(withId(R.id.signLarger)).check(matches(not(isEnabled())))
+
+        val size = readFile { it.pageSize(1) }
+        assertEquals("shown lying on its side", 792f, size.width, 0.5f)
+        val spot = floatArrayOf(380f, 330f)
+        assertTrue("paper before", isPaper(colourAt(1, spot)))
+        tap(1, spot)
+        waitFor("signature saved", 240_000) { !state().working && state().canUndo }
+        assertTrue(file.length() > original.size)
+        SystemClock.sleep(2500)
+        // The largest size: 0.47 of the page's shorter side wide at most, and 0.45 of that high.
+        val boxHeight = 0.47f * 612f * 0.45f
+        val boxWidth = boxHeight * made.width / made.height
+        val m = marks(made, spot[0] - boxWidth / 2f, spot[1] - boxHeight / 2f, spot[0] + boxWidth / 2f, spot[1] + boxHeight / 2f)
+        val seen = m.map { colourAt(1, it) }
+        val said = seen.joinToString { Integer.toHexString(it) }
+        assertTrue("ink in the middle ($said)", inkNear(1, m[0]))
+        assertTrue("upright as the page is shown: the stroke along the top is at the top left ($said)", inkNear(1, m[1]))
+        assertTrue("and nowhere else ($said)", isPaper(seen[2]) && isPaper(seen[3]) && isPaper(seen[4]))
+        screenshot("23-signed-turned-page")
+        // the engine agrees with the screen about where it is
+        readFile { s ->
+            assertTrue(s.pageTextContent(1).contains("Rotated page text line one"))
+        }
+
+        // every other way of turning and cropping a page
+        for (page in 2 until state().pageCount) {
+            bringToTop(page)
+            val shown = readFile { it.pageSize(page) }
+            val at = floatArrayOf(shown.width * 0.45f, shown.height * 0.55f)
+            val before = file.length()
+            tap(page, at)
+            waitFor("signature saved on page ${page + 1}", 240_000) { !state().working && file.length() > before }
+            SystemClock.sleep(2500)
+            val h = 0.47f * minOf(shown.width, shown.height) * 0.45f
+            val w = h * made.width / made.height
+            val marksHere = marks(made, at[0] - w / 2f, at[1] - h / 2f, at[0] + w / 2f, at[1] + h / 2f)
+            val colours = marksHere.map { colourAt(page, it) }
+            val told = "page ${page + 1} (${shown.width.toInt()} x ${shown.height.toInt()}): " + colours.joinToString { Integer.toHexString(it) }
+            assertTrue("ink in the middle, $told", inkNear(page, marksHere[0]))
+            assertTrue("the stroke along the top is at the top left, $told", inkNear(page, marksHere[1]))
+            assertFalse("and not at the top right, $told", inkNear(page, marksHere[2]))
+            screenshot("23-signed-page-${page + 1}")
+        }
+    }
+
+    @Test
+    fun aSignatureUnderSomethingThisDeviceDoesNotShowComesWithAWarningOrIsNotPlaced() {
+        forgetSignature()
+        val made = SignaturePicture.make(stamp(signaturePhoto()), removePaper = true)!!
+        io.github.legacylive88.simplepdfs.sign.SignatureStore(context).save(made)
+        // the smallest size: it fits into the stamp, and almost into the form field
+        context.getSharedPreferences("settings", android.content.Context.MODE_PRIVATE).edit().putInt("signature_size", 0).commit()
+        launch("form_stamp.pdf")
+        val original = file.readBytes()
+        val drawn = AnnotationProbe.drawnKinds(dir)
+        SystemClock.sleep(6500) // the notice about what is not shown has gone
+        onView(withId(R.id.toolSign)).perform(click())
+        waitFor("signing") { state().signMode }
+
+        // On the stamp, which no version of Android draws: placed, with a warning that offers Undo.
+        val height = readFile { it.pageSize(0).height }
+        tap(0, floatArrayOf(415f, height - 431f))
+        waitFor("signature saved", 240_000) { !state().working && state().canUndo }
+        assertFalse("this device does not draw stamps", AnnotationKind.STAMP in drawn)
+        assertMessageWhole(context.getString(R.string.msg_sign_under, "a stamp"))
+        screenshot("24-signed-under-a-stamp")
+        waitFor("Undo offered with the warning", 10_000) {
+            try {
+                onView(allOf(withId(com.google.android.material.R.id.snackbar_action), withText(R.string.action_undo_short), isDisplayed())).perform(click())
+                true
+            } catch (_: Throwable) {
+                false
+            }
+        }
+        waitFor("taken back") { !state().working && !state().canUndo }
+        assertTrue(file.readBytes().contentEquals(original))
+        assertTrue("signing goes on", state().signMode)
+
+        // On the filled-in field: what happens depends on whether this device draws the field.
+        tap(0, floatArrayOf(250f, height - 431f))
+        if (AnnotationKind.FORM_FIELD in drawn) {
+            // It would be hidden under the field's box here, so it is not placed, and that is said.
+            assertMessageWhole(context.getString(R.string.msg_sign_hidden, "a form field"), 60_000)
+            waitForIdleEngine()
+            assertFalse(state().canUndo)
+            assertTrue("nothing was written", file.readBytes().contentEquals(original))
+            screenshot("24-not-signed-under-a-field")
+        } else {
+            waitFor("signature saved", 240_000) { !state().working && state().canUndo }
+            assertMessageWhole(context.getString(R.string.msg_sign_under, "a form field"))
+            assertTrue(file.length() > original.size)
+            screenshot("24-signed-under-a-field")
+        }
+    }
+
+    @Test
+    fun theToolsFitOnANarrowPhoneAndInAnotherTextSize() {
+        forgetSignature()
+        val made = SignaturePicture.make(stamp(signaturePhoto()), removePaper = true)!!
+        io.github.legacylive88.simplepdfs.sign.SignatureStore(context).save(made)
+        // A phone 360 dp wide, the narrowest that is common, and one of 320 dp; then large print.
+        val width = shell("wm size").let { Regex("(\\d+)x(\\d+)").findAll(it).last().groupValues[1].toInt() }
+        val layouts = listOf("360dp" to Pair(width * 160 / 360, 1.0f), "320dp" to Pair(width * 160 / 320, 1.0f), "360dp-large-print" to Pair(width * 160 / 360, 1.3f))
+        try {
+            for ((name, setting) in layouts) {
+                shell("wm density ${setting.first}")
+                shell("settings put system font_scale ${setting.second}")
+                SystemClock.sleep(1500)
+                launch("basic.pdf")
+                val dp = onActivity { it.resources.configuration.screenWidthDp }
+                assertTrue("$name: the screen is $dp dp wide", kotlin.math.abs(dp - name.substring(0, 3).toInt()) <= 2)
+
+                fun wholeLabels(bar: Int, what: String) = onActivity { activity ->
+                    val group = activity.findViewById<android.view.ViewGroup>(bar)
+                    assertTrue("$name: $what is shown", group.isShown)
+                    for (i in 0 until group.childCount) {
+                        val button = group.getChildAt(i) as android.widget.TextView
+                        val layout = button.layout!!
+                        val label = button.text.toString()
+                        assertTrue("$name: '$label' takes ${layout.lineCount} lines", layout.lineCount <= 2)
+                        for (line in 0 until layout.lineCount) {
+                            assertEquals("$name: '$label' is cut short", 0, layout.getEllipsisCount(line))
+                            // a second line begins with a new word, not in the middle of one
+                            if (line > 0) assertTrue("$name: '$label' is broken inside a word", label[layout.getLineStart(line) - 1].isWhitespace())
+                        }
+                        assertTrue("$name: all of '$label' is drawn", layout.getLineEnd(layout.lineCount - 1) == label.length)
+                        assertTrue("$name: '$label' fits its button (${layout.height} of ${button.height})", layout.height + button.totalPaddingTop <= button.height)
+                        assertTrue("$name: '$label' is large enough to touch", button.height >= (48 * activity.resources.displayMetrics.density).toInt())
+                    }
+                }
+                wholeLabels(R.id.toolBar, "the tools")
+                screenshot("25-tools-$name")
+                onView(withId(R.id.toolSign)).perform(click())
+                waitFor("signing") { state().signMode }
+                wholeLabels(R.id.signBar, "the tools for signing")
+                onActivity { activity ->
+                    val hint = activity.findViewById<android.widget.TextView>(R.id.hint)
+                    assertTrue("$name: the instructions are shown whole", hint.isShown && hint.layout.getEllipsisCount(hint.layout.lineCount - 1) == 0)
+                }
+                screenshot("25-sign-tools-$name")
+                onView(withId(R.id.signPicture)).perform(click())
+                waitFor("the dialog") { onActivity { it.showingSignature } }
+                onView(withId(R.id.signaturePreview)).inRoot(isDialog()).check(matches(isDisplayed()))
+                onView(withId(R.id.signatureRemove)).inRoot(isDialog()).perform(scrollTo()).check(matches(isDisplayed()))
+                screenshot("25-signature-dialog-$name")
+                onView(withText(R.string.action_cancel)).inRoot(isDialog()).perform(click())
+                waitFor("dialog closed") { !onActivity { it.showingSignature } }
+                scenario?.close()
+                scenario = null
+
+                // Messages are readable to their last word here as well: the notice a document
+                // with stamps opens with, and the longest warning there is, with its Undo button.
+                context.getSharedPreferences("settings", android.content.Context.MODE_PRIVATE).edit().putInt("signature_size", 0).commit()
+                launch("form_stamp.pdf")
+                val drawn = AnnotationProbe.drawnKinds(dir)
+                assertMessageWhole(
+                    context.getString(
+                        R.string.msg_annotations_not_shown,
+                        if (AnnotationKind.FORM_FIELD in drawn) "notes and stamps" else "filled-in form fields, notes and stamps",
+                    ),
+                )
+                screenshot("25-notice-$name")
+                onView(withId(R.id.toolSign)).perform(click())
+                waitFor("signing") { state().signMode }
+                val height = readFile { it.pageSize(0).height }
+                tap(0, floatArrayOf(415f, height - 431f))
+                waitFor("signature saved", 240_000) { !state().working && state().canUndo }
+                assertMessageWhole(context.getString(R.string.msg_sign_under, "a stamp"))
+                screenshot("25-warning-$name")
+                scenario?.close()
+                scenario = null
+            }
+        } finally {
+            shell("wm density reset")
+            shell("settings put system font_scale 1.0")
+            SystemClock.sleep(1500)
+        }
     }
 }
