@@ -337,10 +337,14 @@ keep more than three quarters (and not to gain any). It writes what it measures 
 
 | Emulator | Patch clear of the lines by (left, top, right, bottom) | Ink kept (top, bottom, left, right) |
 |---|---|---|
+| Android 7.0 (API 24) | 0.19, 0.21, 0.19, 0.20 pt | 96 %, 100 %, 97 %, 100 % |
 | Android 14 (API 34) | 0.19, 0.21, 0.21, 0.19 pt | 100 %, 94 %, 92 %, 100 % |
+| Android 16 (API 36) | 0.19, 0.21, 0.21, 0.19 pt | 100 %, 95 %, 92 %, 100 % |
 
-(Development build of 1.2; Android 7.0 and 16 follow with the release run.) Before the
-change the same box kept 61 % of its bottom line on that emulator.
+(Development build of 1.2.) Before the change the same box kept 61 % of its bottom line on
+the Android 14 emulator. Android 7.0 draws the page a fraction of a pixel differently from
+the other two – true to size, where they fit a page that does not measure whole points into
+whole points – and so it is other sides that lose a little there.
 
 This layer has found real defects that the engine's own tests could not see: a trailer `/Size`
 that shrank (PDFium then ignores objects), a cross-reference stream without its own entry,
@@ -471,8 +475,10 @@ Release 1.1.0 – the signed APK itself, not a debug build – on three emulator
 (`aBoxOnThePageIsTickedWithATapAndClearedAgain`,
 `boxesOnATurnedPageAndOnAScanAreTickedWhereTheyAreSeen`,
 `theTickBoxesOfAFormAreSwitchedInTheFormAndShownOnEveryDevice`,
-`theOfferForABoxFitsOnANarrowPhoneInLargePrint`) have been run on the Android 14 emulator
-only, against a debug build: 4 of 4. The whole suite on all three emulators, against the
+`theOfferForABoxFitsOnANarrowPhoneInLargePrint`) have been run on all three emulators,
+against a debug build: 4 of 4 on Android 7.0, 14 and 16. They show both ways a form's tick
+boxes reach the screen: Android 7.0 and 14 leave form fields out and the app draws the
+boxes, Android 16 draws them itself. The whole suite on all three emulators, against the
 signed APK, is part of releasing 1.2.0 and has not been done yet.
 
 It has **not** been run on a physical phone, and not on the versions in between. The runs on

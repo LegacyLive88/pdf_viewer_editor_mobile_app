@@ -1959,8 +1959,8 @@ Every step can be taken back with **Undo**.
 > rectangles (PDFium then leaves 58 % of a line instead of 83 %); app
 > `whatCameWithTheDocumentIsCoveredWithPaperAndTheBoxCanBeTickedAfterThat` (the clearance);
 > and on devices `aBoxOnThePageIsTickedWithATapAndClearedAgain`, where every line of the box
-> must keep more than three quarters of its ink beside the patch (Android 14 measured 100,
-> 94, 92 and 100 %).
+> must keep more than three quarters of its ink beside the patch (the lowest any side
+> measured was 96 % on Android 7.0 and 92 % on Android 14 and 16).
 
 ---
 
