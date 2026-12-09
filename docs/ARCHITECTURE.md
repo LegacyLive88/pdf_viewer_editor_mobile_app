@@ -23,6 +23,10 @@ that reads or changes the *content* of a PDF is done by an engine module that ha
 │ LayoutAnalyzer        glyphs → lines → words → paragraphs     │
 │ Markup                highlight annotations                   │
 │ ParagraphEditor       content-stream rewrite + typesetting    │
+│ ParagraphFlow, FlowSurvey, FlowPlanner, FlowWriter,           │
+│ TextSetter, AnnotationFlow                                    │
+│                       what is below an edited paragraph moves │
+│                       with it                                 │
 │ PageTree, PageRemoval taking pages out, and what pointed at   │
 │                       them                                    │
 │ GraphCopy, PageImport bringing in the pages of another PDF    │
@@ -202,6 +206,52 @@ This is a real edit, not white paint over old text.
 
 A bundled font is used because PDFs normally embed only the glyphs they use; the original font
 simply cannot draw newly typed characters.
+
+## Moving what is below an edited paragraph (`ParagraphFlow`)
+
+When the new text has more or fewer lines than the old, what is below the paragraph moves by
+the difference (FEATURES.md → 13 says what moves, what stays and when it is not done; the
+app does not switch this on yet). One edit goes through five small parts, each of which can
+be tested by itself:
+
+| Part | What it does |
+|---|---|
+| `GlyphExtractor` | reads, besides every glyph, every thing the page draws – lines, shapes, pictures, shadings – with its box, the operators that draw it and what it is clipped to (`Graphic`); notes what makes a page impossible to take apart (`immovable`) |
+| `FlowSurvey` | turns the page into boxes for the planner and looks at the pages beside it: which lines are running heads and page numbers, how far down text goes in this document, which form fields stand free |
+| `FlowPlanner` | pure geometry, no PDF: which boxes move, how far, which paths grow, what no longer fits – or a refusal with its reason |
+| `FlowWriter` | writes the content anew. Each glyph and each drawn thing is given a destination – stay, gone, or a move – and the content is drawn once per destination through a copy that leaves out everything else |
+| `TextSetter` | wraps and writes the new text (shared with `ParagraphEditor`) |
+| `AnnotationFlow` | moves what lies on moved content: `/Rect`, `/QuadPoints` and the points of drawings; a highlight across lines that part is pulled apart with them |
+
+**How content is moved.** Operators are not taken out and put back elsewhere: what an
+operator draws depends on everything before it. Instead the content stream is copied into
+form XObjects that each draw one part and skip the rest – text-showing operators become pen
+movements, painting operators are dropped, state changes stay – and the page becomes a row
+of such parts:
+
+```
+…what stays, as it was, minus what moves…
+/LSPFlow BMC q 1 0 0 1 0 -28 cm /LSPX7 Do Q EMC      what moves, 28 points down
+/LSPEdit BMC … the new text … EMC
+```
+
+A later edit on the same page treats a block as one more element of that row: what is in it
+and moves again is split off into a block of its own, so no block is ever drawn inside
+another and a page does not get deeper with every edit. Where a `Do` of the page is taken
+out, `/LSPGap MP` stands in its place.
+
+**Reading order.** Moved and edited text sits at the end of the content, but a reader
+expects the page in the order it had. Every glyph and drawn thing carries a `rank`: the
+count of operators before it in the content *as it was written*, with nothing inside this
+app's own blocks counted and a block of moved content carrying the count it was cut out at.
+`LayoutAnalyzer` orders by it and then puts edited paragraphs back between their
+neighbours, also beside the other cells of a row.
+
+**Checked twice**, as an edit in place is: `ParagraphFlow.verify` reads the page again and
+asks for every glyph and every drawn thing at the place the plan gave it – a failure takes
+the step back and the paragraph is then changed in place; and the engine reports where
+things were and where they are now (`PageChange.area`), for the app's comparison of the page
+as drawn before and after.
 
 ## Removing pages (`PageTree`, `PageRemoval`)
 

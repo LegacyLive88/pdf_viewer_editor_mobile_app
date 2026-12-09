@@ -260,7 +260,7 @@ internal object LayoutAnalyzer {
         val all = ArrayList<Glyph>()
         for (r in group) all.addAll(r.glyphs)
         // Reading order along the baseline; stream order breaks ties (stacked glyphs).
-        val sorted = all.sortedWith(compareBy<Glyph> { frame.u(it.ox, it.oy) }.thenBy { it.streamIndex })
+        val sorted = all.sortedWith(compareBy<Glyph> { frame.u(it.ox, it.oy) }.thenBy { it.rank })
         val line = TextLine(sorted, frame, group[0].bucket)
 
         line.size = dominantSize(sorted)
@@ -277,7 +277,7 @@ internal object LayoutAnalyzer {
             u1 = max(u1, gu + g.width)
             top = min(top, gv - g.asc)
             bottom = max(bottom, gv - g.desc)
-            first = min(first, g.streamIndex)
+            first = min(first, g.rank)
         }
         line.u0 = u0
         line.u1 = u1
@@ -480,11 +480,29 @@ internal object LayoutAnalyzer {
                     }
                 }
             }
-            when {
-                useBefore -> result.add(before, m)
-                after >= 0 -> result.add(after + 1, m)
-                else -> result.add(m)
+            var at = when {
+                useBefore -> before
+                after >= 0 -> after + 1
+                else -> result.size
             }
+            // The neighbour above or below says which row the paragraph follows or precedes –
+            // and a row may be more than that neighbour: the other cells of a row of a table,
+            // the label beside a text. A paragraph is read after the whole row above it and
+            // before the whole row below it …
+            fun level(a: List<TextLine>, b: List<TextLine>): Boolean =
+                a[0].bucket == b[0].bucket && min(a[0].bottom, b[0].bottom) - max(a[0].top, b[0].top) > 0.5f * min(a[0].size, b[0].size)
+            if (useBefore) {
+                val row = result[before]
+                while (at > 0 && level(result[at - 1], row) && top(result[at - 1]) >= bottom(m) - slack) at--
+            } else if (after >= 0) {
+                val row = result[after]
+                while (at < result.size && level(result[at], row) && bottom(result[at]) <= top(m) + slack) at++
+            }
+            // … and within its own row after what stands to its left and before what stands
+            // to its right.
+            while (at < result.size && level(result[at], m) && right(result[at]) <= left(m) + slack) at++
+            while (at > 0 && level(result[at - 1], m) && left(result[at - 1]) >= right(m) - slack) at--
+            result.add(at, m)
         }
         return result
     }

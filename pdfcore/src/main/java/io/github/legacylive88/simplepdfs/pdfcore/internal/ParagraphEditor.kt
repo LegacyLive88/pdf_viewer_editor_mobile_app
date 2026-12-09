@@ -1,25 +1,15 @@
 package io.github.legacylive88.simplepdfs.pdfcore.internal
 
 import com.tom_roush.pdfbox.contentstream.operator.Operator
-import com.tom_roush.pdfbox.cos.COSArray
-import com.tom_roush.pdfbox.cos.COSBase
 import com.tom_roush.pdfbox.cos.COSDictionary
 import com.tom_roush.pdfbox.cos.COSFloat
-import com.tom_roush.pdfbox.cos.COSInteger
 import com.tom_roush.pdfbox.cos.COSName
-import com.tom_roush.pdfbox.cos.COSNumber
 import com.tom_roush.pdfbox.cos.COSStream
-import com.tom_roush.pdfbox.cos.COSString
-import com.tom_roush.pdfbox.pdfparser.PDFStreamParser
-import com.tom_roush.pdfbox.pdfwriter.ContentStreamWriter
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.pdmodel.PDPage
 import com.tom_roush.pdfbox.pdmodel.PDResources
 import com.tom_roush.pdfbox.pdmodel.font.PDFont
-import com.tom_roush.pdfbox.pdmodel.font.PDType0Font
 import io.github.legacylive88.simplepdfs.pdfcore.PdfEditException
-import java.io.ByteArrayInputStream
-import java.io.ByteArrayOutputStream
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -108,7 +98,7 @@ internal class ParagraphEditor(
             gaps.sort()
             gaps[gaps.size / 2]
         } else {
-            1.2f * fontSize
+            leadingOfThePage(p, fontSize) ?: (1.2f * fontSize)
         }
 
         // Everything else on the page that is written in the same direction.
@@ -139,7 +129,38 @@ internal class ParagraphEditor(
                 obstacleLeft = max(obstacleLeft, o.u1)
             }
         }
-        val gapKeep = 0.6f * fontSize
+        // More than the gap at which two pieces of text on one line are read as one (see
+        // LayoutAnalyzer.joins): the new text must not grow into the cell beside it.
+        val gapKeep = 0.85f * fontSize
+
+        // What is drawn beside the line limits it as well: the lines down a table, the frame
+        // or panel the paragraph stands in, a picture. Inside a frame the text keeps as much
+        // distance from the far side as it has from the near one.
+        var wallRight = Float.MAX_VALUE
+        var wallLeft = -Float.MAX_VALUE
+        if (lines.size == 1 && FlowSurvey.upright(first)) {
+            val least = 0.3f * fontSize
+            for (g in pt.graphics) {
+                // only what stands beside the line for most of its height: not an underline, not a rule between rows
+                if (min(g.bottom, paraBottom) - max(g.top, paraTop) <= max(least, 0.6f * (paraBottom - paraTop))) continue
+                val keep = if (g.kind == Graphic.PATH) 0f else 0.6f * fontSize
+                when {
+                    g.left <= paraLeft - 0.5f && g.right >= paraRight + 0.5f -> if (g.kind == Graphic.PATH) {
+                        // around the text or behind it
+                        wallLeft = max(wallLeft, g.left)
+                        wallRight = min(wallRight, g.right)
+                    }
+                    g.left >= paraRight - 0.1f * fontSize -> wallRight = min(wallRight, g.left - keep)
+                    g.right <= paraLeft + 0.1f * fontSize -> wallLeft = max(wallLeft, g.right + keep)
+                }
+            }
+        }
+        val usual = 0.35f * fontSize
+        val padLeft = if (wallLeft > -Float.MAX_VALUE && paraLeft - wallLeft <= 2f * fontSize) max(paraLeft - wallLeft, 0.2f * fontSize) else -1f
+        val padRight = if (wallRight < Float.MAX_VALUE && wallRight - paraRight <= 2f * fontSize) max(wallRight - paraRight, 0.2f * fontSize) else -1f
+        // how far the text may go towards a wall: as near as it is to the wall on its other side, where it is near one
+        val roomRightTo = if (wallRight < Float.MAX_VALUE) wallRight - (if (padLeft >= 0f) padLeft else usual) else Float.MAX_VALUE
+        val roomLeftFrom = if (wallLeft > -Float.MAX_VALUE) wallLeft + (if (padRight >= 0f) padRight else usual) else -Float.MAX_VALUE
 
         var right = paraRight
         var leftLimit = paraLeft
@@ -149,15 +170,15 @@ internal class ParagraphEditor(
             Alignment.LEFT, Alignment.JUSTIFIED -> {
                 // A multi-line paragraph shows its own wrap width. A single line does not, so let
                 // it run as far as the text column goes.
-                if (lines.size == 1) right = max(paraRight, min(pageRight, obstacleRight - gapKeep))
+                if (lines.size == 1) right = max(paraRight, min(min(pageRight, obstacleRight - gapKeep), roomRightTo))
             }
             Alignment.RIGHT -> {
-                leftLimit = if (lines.size == 1) min(paraLeft, max(pageLeft, obstacleLeft + gapKeep)) else paraLeft
+                leftLimit = if (lines.size == 1) min(paraLeft, max(max(pageLeft, obstacleLeft + gapKeep), roomLeftFrom)) else paraLeft
             }
             Alignment.CENTER -> {
                 centre = if (lines.size == 1) first.centre else lines.map { it.centre }.sorted()[lines.size / 2]
-                val roomRight = min(pageRight, obstacleRight - gapKeep) - centre
-                val roomLeft = centre - max(pageLeft, obstacleLeft + gapKeep)
+                val roomRight = min(min(pageRight, obstacleRight - gapKeep), if (wallRight < Float.MAX_VALUE) wallRight - usual else Float.MAX_VALUE) - centre
+                val roomLeft = centre - max(max(pageLeft, obstacleLeft + gapKeep), if (wallLeft > -Float.MAX_VALUE) wallLeft + usual else -Float.MAX_VALUE)
                 halfWidth = max(halfWidth, min(roomLeft, roomRight))
             }
         }
@@ -200,6 +221,46 @@ internal class ParagraphEditor(
             bottomLimit = bottomLimit,
             descent = descent,
         )
+    }
+
+    /**
+     * A single line does not show how far apart its lines would be set. The rest of the page
+     * does: the distance that other paragraphs of the same size keep is the one a second line
+     * of this paragraph would have had. A paragraph close by says more than one far away – a
+     * cell of a table is set like the cell beside it, whatever the text under the table does –
+     * so the nearest one is asked first, and what is usual on the page otherwise. Null when
+     * the page has no such paragraph.
+     */
+    private fun leadingOfThePage(p: TextParagraph, size: Float): Float? {
+        val all = ArrayList<Float>()
+        var nearest = Float.NaN
+        var nearestDistance = NEARBY * size
+        for (q in pt.layout.paragraphs) {
+            if (q === p || q.bucket != p.bucket) continue
+            val gaps = ArrayList<Float>()
+            for (i in 1 until q.lines.size) {
+                val a = q.lines[i - 1]
+                val b = q.lines[i]
+                if (abs(a.size - size) > 0.03f * size || abs(b.size - size) > 0.03f * size) continue
+                gaps.add(b.v - a.v)
+            }
+            if (gaps.isEmpty()) continue
+            all.addAll(gaps)
+            gaps.sort()
+            val own = gaps[gaps.size / 2]
+            if (own < 0.9f * size || own > 2.5f * size) continue
+            // how far away it is: down or up the page first, sideways for what is level
+            val distance = max(0f, max(q.top - p.bottom, p.top - q.bottom)) + 0.01f * max(0f, max(q.left - p.right, p.left - q.right))
+            if (distance < nearestDistance) {
+                nearestDistance = distance
+                nearest = own
+            }
+        }
+        if (!nearest.isNaN()) return nearest
+        if (all.isEmpty()) return null
+        all.sort()
+        val usual = all[all.size / 2]
+        return if (usual >= 0.9f * size && usual <= 2.5f * size) usual else null
     }
 
     private fun detectAlignment(
@@ -271,10 +332,8 @@ internal class ParagraphEditor(
 
         // 2. Rewrite the page stream (and, through it, any nested forms).
         val pageResources = ResourceEditor(page.resources?.cosObject)
-        val parser = PDFStreamParser(page)
-        parser.parse()
         val state = TokenState()
-        val out = dropEmptyEditBlocks(rewriteTokens(0, parser.tokens, pageResources, state))
+        val out = ContentTokens.dropEmptyBlocks(rewriteTokens(0, ContentTokens.parse(page), pageResources, state))
         val originalOperatorCount = out.count { it is Operator }
 
         // 3. Close whatever the original content left open, so the new text starts clean.
@@ -284,13 +343,11 @@ internal class ParagraphEditor(
         // 4. Typeset the new text.
         val typeset = if (text.isEmpty()) null else typeset(plan, text, pageResources, out)
 
-        // 5. Drop fonts added by earlier edits that are no longer referenced.
-        pruneUnusedFonts(pageResources, out)
+        // 5. Drop what earlier edits added to the page's resources and nothing refers to any more.
+        ContentTokens.pruneOwn(pageResources, out)
 
         // 6. Install the new content and resources.
-        val stream = doc.document.createCOSStream()
-        stream.createOutputStream(COSName.FLATE_DECODE).use { ContentStreamWriter(it).writeTokens(out) }
-        page.cosObject.setItem(COSName.CONTENTS, stream)
+        page.cosObject.setItem(COSName.CONTENTS, ContentTokens.stream(doc, out))
         if (pageResources.modified) page.setResources(PDResources(pageResources.dict))
 
         return Outcome(
@@ -307,7 +364,7 @@ internal class ParagraphEditor(
         var operatorCount = 0
     }
 
-    private fun op(name: String): Operator = Operator.getOperator(name)
+    private fun op(name: String): Operator = ContentTokens.op(name)
 
     private fun rewriteTokens(
         ctxId: Int, tokens: List<Any>, resources: ResourceEditor, state: TokenState?,
@@ -341,7 +398,7 @@ internal class ParagraphEditor(
                 while (out.size > operandStart) out.removeAt(out.size - 1)
                 val font = ctx.fontByOp[opIndex]
                     ?: throw PdfEditException(PdfEditException.Reason.FAILED, "Lost track of a text operator")
-                out.addAll(rewriteTextOperator(name, operands, remove, font, tok))
+                out.addAll(ContentTokens.rewriteTextOperator(name, operands, remove, font, tok))
             } else if (child != null && child in needsRewrite) {
                 val newForm = rewriteForm(child)
                 val newName = resources.add(COSName.XOBJECT, XOBJECT_PREFIX, newForm)
@@ -361,110 +418,11 @@ internal class ParagraphEditor(
     private fun rewriteForm(ctxId: Int): COSStream {
         val ctx = pt.contexts[ctxId]
         val old = ctx.stream ?: throw PdfEditException(PdfEditException.Reason.FAILED, "Form stream missing")
-        val parser = PDFStreamParser(old.createInputStream().use { it.readBytes() })
-        parser.parse()
         val resources = ResourceEditor(ctx.resources?.cosObject)
-        val tokens = rewriteTokens(ctxId, parser.tokens, resources, null)
-
-        val copy = doc.document.createCOSStream()
-        for ((k, v) in old.entrySet()) {
-            if (k == COSName.LENGTH || k == COSName.FILTER || k == COSName.DECODE_PARMS ||
-                k == COSName.F || k == COSName.F_FILTER || k == COSName.F_DECODE_PARMS || k == COSName.DL
-            ) continue
-            copy.setItem(k, v)
-        }
+        val tokens = rewriteTokens(ctxId, ContentTokens.parse(old), resources, null)
+        val copy = ContentTokens.copyForm(doc, old, tokens)
         if (resources.modified) copy.setItem(COSName.RESOURCES, resources.dict)
-        copy.createOutputStream(COSName.FLATE_DECODE).use { ContentStreamWriter(it).writeTokens(tokens) }
         return copy
-    }
-
-    /**
-     * Rewrites one text-showing operator so that the glyphs in [remove] are no longer drawn but
-     * the pen ends up exactly where it did before.
-     */
-    private fun rewriteTextOperator(
-        name: String, operands: List<Any>, remove: Map<Int, Float>, font: PDFont, original: Operator,
-    ): List<Any> {
-        val result = ArrayList<Any>()
-        val elements: List<COSBase>
-        when (name) {
-            "TJ" -> {
-                val arr = operands.firstOrNull() as? COSArray ?: return operands + original
-                elements = (0 until arr.size()).map { arr.getObject(it) }
-            }
-            "Tj" -> {
-                val s = operands.firstOrNull() as? COSString ?: return operands + original
-                elements = listOf(s)
-            }
-            "'" -> {
-                val s = operands.firstOrNull() as? COSString ?: return operands + original
-                result.add(op("T*"))
-                elements = listOf(s)
-            }
-            else -> { // "
-                if (operands.size < 3) return operands + original
-                val s = operands[2] as? COSString ?: return operands + original
-                result.add(operands[0]); result.add(op("Tw"))
-                result.add(operands[1]); result.add(op("Tc"))
-                result.add(op("T*"))
-                elements = listOf(s)
-            }
-        }
-
-        val array = COSArray()
-        val pendingBytes = ByteArrayOutputStream()
-        var pendingAdjust = 0f
-        var ordinal = 0
-
-        fun flushBytes() {
-            if (pendingBytes.size() > 0) {
-                array.add(COSString(pendingBytes.toByteArray()))
-                pendingBytes.reset()
-            }
-        }
-
-        fun flushAdjust() {
-            if (pendingAdjust != 0f) {
-                array.add(COSFloat(pendingAdjust))
-                pendingAdjust = 0f
-            }
-        }
-
-        for (el in elements) {
-            when (el) {
-                is COSNumber -> {
-                    flushBytes()
-                    pendingAdjust += el.floatValue()
-                }
-                is COSString -> {
-                    val bytes = el.bytes
-                    val input = ByteArrayInputStream(bytes)
-                    while (input.available() > 0) {
-                        val before = input.available()
-                        font.readCode(input)
-                        val length = before - input.available()
-                        val start = bytes.size - before
-                        val adjust = remove[ordinal]
-                        if (adjust != null) {
-                            flushBytes()
-                            pendingAdjust += adjust
-                        } else {
-                            flushAdjust()
-                            pendingBytes.write(bytes, start, length)
-                        }
-                        ordinal++
-                    }
-                }
-                else -> {} // the interpreter ignores anything else inside a TJ array as well
-            }
-        }
-        flushBytes()
-        flushAdjust()
-        if (array.size() > 0) {
-            result.add(array)
-            result.add(op("TJ"))
-        }
-        return result
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -473,29 +431,8 @@ internal class ParagraphEditor(
 
     private class Typeset(val scale: Float, val overflowed: Boolean, val lineCount: Int)
 
-    /** A font being embedded for this edit, plus per-character advance widths at size 1. */
-    private inner class EmbeddedFont(val asset: String) {
-        var pdFont: PDType0Font? = null
-        var resourceName: COSName? = null
-        fun font(): PDType0Font = pdFont ?: fonts.open(asset).use { PDType0Font.load(doc, it, true) }.also { pdFont = it }
-    }
-
     private fun typeset(plan: Plan, text: String, resources: ResourceEditor, out: ArrayList<Any>): Typeset {
-        val primary = EmbeddedFont(plan.style.asset)
-        val fallback = EmbeddedFont(FontBook.FALLBACK_ASSET)
-        fun fontFor(cp: Int): EmbeddedFont =
-            if (cp == ' '.code || fonts.hasGlyph(primary.asset, cp)) primary else fallback
-
-        val widthCache = HashMap<Int, Float>()
-        val measure: (Int) -> Float = { cp ->
-            widthCache.getOrPut(cp) {
-                try {
-                    fontFor(cp).font().getStringWidth(String(Character.toChars(cp))) / 1000f
-                } catch (_: Exception) {
-                    0.5f
-                }
-            }
-        }
+        val setter = TextSetter(doc, fonts, plan.style)
 
         // Find the largest size (down to MIN_SCALE) at which the text fits the room available.
         var scale = 1f
@@ -503,7 +440,7 @@ internal class ParagraphEditor(
         var overflowed = false
         while (true) {
             val size = plan.fontSize * scale
-            lines = wrapFor(plan, text, size, measure)
+            lines = setter.wrap(plan, text, size)
             val lastBaseline = plan.firstBaseline + (lines.size - 1) * plan.leading * scale
             val bottom = lastBaseline - plan.descent * scale
             if (bottom <= plan.bottomLimit + 0.5f) break
@@ -516,16 +453,13 @@ internal class ParagraphEditor(
         val size = plan.fontSize * scale
         val leading = plan.leading * scale
 
-        // Tag the block as ours so it can be given back its place in reading order when read.
-        out.add(COSName.getPDFName(GlyphExtractor.EDIT_TAG))
-        out.add(op("BMC"))
         // Graphics state: back to default user space, default transparency, then the text.
-        out.add(op("q"))
+        val preamble = ArrayList<Any>()
         val base = pt.endState.baseCtm
         if (!base.isIdentity()) {
             val inv = base.inverse()
-            for (v in doubleArrayOf(inv.a, inv.b, inv.c, inv.d, inv.e, inv.f)) out.add(COSFloat(v.toFloat()))
-            out.add(op("cm"))
+            for (v in doubleArrayOf(inv.a, inv.b, inv.c, inv.d, inv.e, inv.f)) preamble.add(COSFloat(v.toFloat()))
+            preamble.add(op("cm"))
         }
         if (pt.endState.needsGraphicsStateReset) {
             val gs = COSDictionary()
@@ -535,207 +469,19 @@ internal class ParagraphEditor(
             gs.setItem(COSName.getPDFName("BM"), COSName.getPDFName("Normal"))
             gs.setItem(COSName.getPDFName("SMask"), COSName.getPDFName("None"))
             gs.isDirect = true
-            out.add(resources.add(COSName.EXT_G_STATE, GSTATE_PREFIX, gs))
-            out.add(op("gs"))
+            preamble.add(resources.add(COSName.EXT_G_STATE, GSTATE_PREFIX, gs))
+            preamble.add(op("gs"))
         }
-        out.add(op("BT"))
-        out.add(COSInteger.ZERO); out.add(op("Tc"))
-        out.add(COSInteger.ZERO); out.add(op("Tw"))
-        out.add(COSInteger.get(100)); out.add(op("Tz"))
-        out.add(COSInteger.ZERO); out.add(op("Ts"))
-        out.add(COSInteger.ZERO); out.add(op("Tr"))
-        out.add(COSFloat(((plan.color shr 16) and 0xFF) / 255f))
-        out.add(COSFloat(((plan.color shr 8) and 0xFF) / 255f))
-        out.add(COSFloat((plan.color and 0xFF) / 255f))
-        out.add(op("rg"))
-
-        // Text axes in user space: along the baseline, and "up" from it.
-        val d2u = pt.geom.displayToUser
-        val f = plan.frame
-        val ax = d2u.vx(f.dirX.toDouble(), f.dirY.toDouble())
-        val ay = d2u.vy(f.dirX.toDouble(), f.dirY.toDouble())
-        val bx = d2u.vx(f.dirY.toDouble(), -f.dirX.toDouble())
-        val by = d2u.vy(f.dirY.toDouble(), -f.dirX.toDouble())
-
-        var current: EmbeddedFont? = null
-        for ((index, line) in lines.withIndex()) {
-            if (line.words.isEmpty()) continue
-            val natural = line.width * size
-            val avail = lineWidth(plan, index)
-            val start = when (plan.alignment) {
-                Alignment.LEFT, Alignment.JUSTIFIED -> if (index == 0) plan.firstLeft else plan.bodyLeft
-                Alignment.RIGHT -> plan.right - natural
-                Alignment.CENTER -> plan.centre - natural / 2f
-            }
-            val v = plan.firstBaseline + index * leading
-            val dx = f.x(start, v).toDouble()
-            val dy = f.y(start, v).toDouble()
-            out.add(COSFloat(ax.toFloat())); out.add(COSFloat(ay.toFloat()))
-            out.add(COSFloat(bx.toFloat())); out.add(COSFloat(by.toFloat()))
-            out.add(COSFloat(d2u.x(dx, dy).toFloat())); out.add(COSFloat(d2u.y(dx, dy).toFloat()))
-            out.add(op("Tm"))
-
-            // Justified text: share the slack between the word spaces (never on a last line, and
-            // not when it would tear the line apart).
-            var extraPerSpace = 0f
-            if (plan.alignment == Alignment.JUSTIFIED && !line.last && line.spaces > 0) {
-                val slack = avail - natural
-                val each = slack / line.spaces
-                if (each > 0f && each <= MAX_JUSTIFY_STRETCH * size) extraPerSpace = each
-            }
-            val adjustment = -extraPerSpace * 1000f / size
-
-            val s = line.text
-            var array = COSArray()
-            val run = StringBuilder()
-            var runFont: EmbeddedFont? = null
-
-            fun flushRun() {
-                if (run.isEmpty()) return
-                val ef = runFont!!
-                val pd = ef.font()
-                var i = 0
-                while (i < run.length) {
-                    val cp = run.codePointAt(i)
-                    pd.addToSubset(cp)
-                    i += Character.charCount(cp)
-                }
-                array.add(COSString(pd.encode(run.toString())))
-                run.setLength(0)
-            }
-
-            fun flushArray() {
-                flushRun()
-                if (array.size() > 0) {
-                    out.add(array)
-                    out.add(op("TJ"))
-                    array = COSArray()
-                }
-            }
-
-            var i = 0
-            while (i < s.length) {
-                val cp = s.codePointAt(i)
-                i += Character.charCount(cp)
-                val ef = fontFor(cp)
-                if (ef !== runFont) {
-                    flushArray()
-                    runFont = ef
-                    if (ef !== current) {
-                        if (ef.resourceName == null) {
-                            ef.resourceName = resources.add(COSName.FONT, FONT_PREFIX, ef.font().cosObject)
-                        }
-                        out.add(ef.resourceName!!)
-                        out.add(COSFloat(size))
-                        out.add(op("Tf"))
-                        current = ef
-                    }
-                }
-                run.appendCodePoint(cp)
-                if (cp == ' '.code && adjustment != 0f) {
-                    flushRun()
-                    array.add(COSFloat(adjustment))
-                }
-            }
-            flushArray()
-        }
-        out.add(op("ET"))
-        out.add(op("Q"))
-        out.add(op("EMC"))
-
+        setter.write(out, resources, pt.geom, plan, lines, 0, lines.size, size, { plan.firstBaseline + it * leading }, preamble)
         // Build the subset font programs now that every character is known.
-        for (ef in arrayOf(primary, fallback)) {
-            val pd = ef.pdFont ?: continue
-            if (ef.resourceName != null) pd.subset()
-        }
+        setter.finish()
         return Typeset(scale, overflowed, lines.size)
     }
 
-    private fun lineWidth(plan: Plan, index: Int): Float = when (plan.alignment) {
-        Alignment.LEFT, Alignment.JUSTIFIED -> plan.right - (if (index == 0) plan.firstLeft else plan.bodyLeft)
-        Alignment.RIGHT -> plan.right - plan.leftLimit
-        Alignment.CENTER -> 2f * plan.halfWidth
-    }
-
-    private fun wrapFor(plan: Plan, text: String, size: Float, measure: (Int) -> Float): List<TextLayout.Line> {
-        // A hair of tolerance so text that fitted before the edit still fits after rounding.
-        val slack = 0.02f * size
-        val first = max(lineWidth(plan, 0) + slack, size) / size
-        val other = max(lineWidth(plan, 1) + slack, size) / size
-        return TextLayout.wrap(text, first, other, measure)
-    }
-
-    /**
-     * Removes blocks written by earlier edits (`/LSPEdit BMC … EMC`) that no longer draw any
-     * text because their paragraph has just been edited again. Without this every re-edit would
-     * leave an empty shell, and its font, behind.
-     */
-    private fun dropEmptyEditBlocks(tokens: ArrayList<Any>): ArrayList<Any> {
-        val out = ArrayList<Any>(tokens.size)
-        var i = 0
-        while (i < tokens.size) {
-            val tok = tokens[i]
-            val next = tokens.getOrNull(i + 1)
-            if (tok is COSName && tok.name == GlyphExtractor.EDIT_TAG && next is Operator && next.name == "BMC") {
-                // find the matching EMC
-                var depth = 0
-                var end = -1
-                var drawsText = false
-                var j = i + 1
-                while (j < tokens.size) {
-                    val t = tokens[j]
-                    if (t is Operator) {
-                        when (t.name) {
-                            "BMC", "BDC" -> depth++
-                            "EMC" -> {
-                                depth--
-                                if (depth == 0) end = j
-                            }
-                            // An operator whose glyphs were all removed is left as pure pen
-                            // movement (`[-1234] TJ`); only actual strings draw something.
-                            "Tj", "TJ", "'", "\"" -> if (showsGlyphs(tokens[j - 1])) drawsText = true
-                        }
-                    }
-                    if (end >= 0) break
-                    j++
-                }
-                if (end >= 0 && !drawsText) {
-                    i = end + 1
-                    continue
-                }
-            }
-            out.add(tok)
-            i++
-        }
-        return out
-    }
-
-    private fun showsGlyphs(operand: Any?): Boolean = when (operand) {
-        is COSString -> operand.bytes.isNotEmpty()
-        is COSArray -> (0 until operand.size()).any { (operand.getObject(it) as? COSString)?.bytes?.isNotEmpty() == true }
-        else -> false
-    }
-
-    /** Removes `/LSPFn` font resources that no `Tf` in the page stream refers to any more. */
-    private fun pruneUnusedFonts(resources: ResourceEditor, tokens: List<Any>) {
-        val existing = resources.dict.getDictionaryObject(COSName.FONT) as? COSDictionary ?: return
-        val ours = existing.keySet().filter { it.name.startsWith(FONT_PREFIX) }
-        if (ours.isEmpty()) return
-        val used = HashSet<COSName>()
-        var prev: Any? = null
-        var prev2: Any? = null
-        for (tok in tokens) {
-            if (tok is Operator && tok.name == "Tf" && prev2 is COSName) used.add(prev2)
-            prev2 = prev
-            prev = tok
-        }
-        val stale = ours.filter { it !in used }
-        if (stale.isEmpty()) return
-        val fontsDict = resources.sub(COSName.FONT)
-        for (name in stale) fontsDict.removeItem(name)
-    }
-
     companion object {
+        /** How far from a single line, in its sizes, a paragraph may stand to be asked how lines are spaced. */
+        private const val NEARBY = 5f
+
         const val FONT_PREFIX = "LSPF"
         const val XOBJECT_PREFIX = "LSPX"
         const val GSTATE_PREFIX = "LSPG"

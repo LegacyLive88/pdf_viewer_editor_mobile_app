@@ -12,6 +12,9 @@ import com.tom_roush.pdfbox.pdmodel.font.PDType1Font
 import io.github.legacylive88.simplepdfs.pdfcore.internal.BoxMark
 import io.github.legacylive88.simplepdfs.pdfcore.internal.BundledFontMapper
 import io.github.legacylive88.simplepdfs.pdfcore.internal.Exporter
+import io.github.legacylive88.simplepdfs.pdfcore.internal.FlowRefusal
+import io.github.legacylive88.simplepdfs.pdfcore.internal.FlowRefused
+import io.github.legacylive88.simplepdfs.pdfcore.internal.FlowSurvey
 import io.github.legacylive88.simplepdfs.pdfcore.internal.FontBook
 import io.github.legacylive88.simplepdfs.pdfcore.internal.FormBoxes
 import io.github.legacylive88.simplepdfs.pdfcore.internal.Glyph
@@ -21,9 +24,11 @@ import io.github.legacylive88.simplepdfs.pdfcore.internal.Markup
 import io.github.legacylive88.simplepdfs.pdfcore.internal.PageGeometry
 import io.github.legacylive88.simplepdfs.pdfcore.internal.PageImport
 import io.github.legacylive88.simplepdfs.pdfcore.internal.PageRemoval
+import io.github.legacylive88.simplepdfs.pdfcore.internal.PageSummary
 import io.github.legacylive88.simplepdfs.pdfcore.internal.PageText
 import io.github.legacylive88.simplepdfs.pdfcore.internal.PageTree
 import io.github.legacylive88.simplepdfs.pdfcore.internal.ParagraphEditor
+import io.github.legacylive88.simplepdfs.pdfcore.internal.ParagraphFlow
 import java.io.BufferedOutputStream
 import java.io.Closeable
 import java.io.File
@@ -81,6 +86,12 @@ class PdfSession private constructor(
     private val textCache = object : LinkedHashMap<Int, PageText>(8, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, PageText>?): Boolean = size > TEXT_CACHE_PAGES
     }
+
+    /**
+     * What moving text needs to know of the pages around the one being edited, by page and the
+     * revision it was read at. Holds no part of the document, so it outlives a save.
+     */
+    private val summaries = HashMap<Int, Pair<Int, PageSummary>>()
     private var closed = false
 
     /**
@@ -174,6 +185,27 @@ class PdfSession private constructor(
         return fresh
     }
 
+    /** The lines of a page and where they are, for comparing pages with each other; null for a page that cannot be read. */
+    private fun summaryOf(pageIndex: Int): PageSummary? {
+        val revision = revisions[pageIndex]
+        summaries[pageIndex]?.let { if (it.first == revision) return it.second }
+        val cached = textCache[pageIndex]
+        val pt = if (cached != null && cached.revision == revision) {
+            cached
+        } else {
+            // Not through pageText: that would push pages the user is looking at out of its small cache.
+            try {
+                PageText.extract(doc.getPage(pageIndex), pageIndex, revision)
+            } catch (e: Exception) {
+                return null
+            }
+        }
+        val summary = FlowSurvey.summarise(pt)
+        if (summaries.size >= SUMMARY_CACHE_PAGES) summaries.clear()
+        summaries[pageIndex] = revision to summary
+        return summary
+    }
+
     /** True when the page has text that can be selected. */
     fun hasText(pageIndex: Int): Boolean {
         checkOpen(); checkPage(pageIndex)
@@ -197,6 +229,16 @@ class PdfSession private constructor(
             out.add(w.text to line.frame.quad(line.glyphU(a), line.glyphU(b) + b.width, line.top, line.bottom))
         }
         return out
+    }
+
+    /**
+     * Everything a page draws that is not text – lines and shapes, pictures, shadings – as
+     * `[kind, left, top, right, bottom]` in display space, in the order it is drawn. Used by
+     * the tests.
+     */
+    internal fun graphicBoxes(pageIndex: Int): List<FloatArray> {
+        checkOpen(); checkPage(pageIndex)
+        return pageText(pageIndex).graphics.map { floatArrayOf(it.kind.toFloat(), it.left, it.top, it.right, it.bottom) }
     }
 
     /** Paragraph texts of a page in reading order. Used by the tests. */
@@ -381,16 +423,35 @@ class PdfSession private constructor(
     }
 
     /**
+     * Why the last call of [replaceParagraph] left the text below the paragraph where it was,
+     * in the engine's own words; null when it moved it or had no reason to. Meant for logs
+     * and tests – what to tell the user is in [ParagraphEditResult.flowObstacle].
+     */
+    var lastFlowNote: String? = null
+        private set
+
+    /**
      * Replaces the text of a paragraph and saves.
      *
      * The paragraph's glyphs are removed from the page content and [newText] is typeset in
      * their place: wrapped to the paragraph's width, in the bundled font named by
      * [ParagraphInfo.replacementFontName], with the original size, colour, alignment and line
-     * spacing. Text that is too long is first scaled down (to 60 % at most) and only then
-     * allowed to run over what follows; the result reports both.
+     * spacing.
+     *
+     * When the new text takes up more or fewer lines than the old, what is below the paragraph
+     * is moved down or up by the difference, as a word processor would do it
+     * ([TextFlow.MOVED]): text, lines, pictures, the rows and frames of a table, and the
+     * highlights, links and form fields that lie on them. What belongs to the page rather than
+     * to its text stays where it is: running heads and feet, page numbers, backgrounds, a
+     * column beside the one that was edited.
+     *
+     * That is only done where it can be done well. Where it cannot ([FlowObstacle] says why),
+     * or when [reflow] is false, the paragraph is changed in the room it has
+     * ([TextFlow.LEFT_IN_PLACE]): text that is too long is then first scaled down (to 60 % at
+     * most) and only then allowed to run over what follows; the result reports both.
      */
     @Throws(PdfEditException::class)
-    fun replaceParagraph(paragraph: ParagraphInfo, newText: String): ParagraphEditResult {
+    fun replaceParagraph(paragraph: ParagraphInfo, newText: String, reflow: Boolean = true): ParagraphEditResult {
         checkOpen()
         requireAllowed(capabilities.canEditContent)
         requireFresh(paragraph.pageIndex, paragraph.pageRevision)
@@ -398,12 +459,13 @@ class PdfSession private constructor(
             throw PdfEditException(PdfEditException.Reason.NOT_EDITABLE, "This paragraph cannot be edited")
         }
         val pageIndex = paragraph.pageIndex
-        val before = pageText(pageIndex)
-        val p = before.layout.paragraphs.getOrNull(paragraph.paragraphIndex)
+        var before = pageText(pageIndex)
+        var p = before.layout.paragraphs.getOrNull(paragraph.paragraphIndex)
             ?: throw PdfEditException(PdfEditException.Reason.STALE, "The page has changed")
+        lastFlowNote = null
         if (normalise(newText) == normalise(p.text)) return ParagraphEditResult(false, 1f, false, p.lines.size)
 
-        val editor = ParagraphEditor(doc, doc.getPage(pageIndex), before, fonts)
+        var editor = ParagraphEditor(doc, doc.getPage(pageIndex), before, fonts)
         // Checked up front so this common user error never costs a rollback.
         val missing = fonts.unsupported(editor.plan(p).style, newText)
         if (missing.isNotEmpty()) {
@@ -413,27 +475,95 @@ class PdfSession private constructor(
             )
         }
 
-        val oldArea = before.lineQuads(p)
+        var flow = TextFlow.NOT_NEEDED
+        var obstacle: FlowObstacle? = null
+        if (!reflow) {
+            flow = TextFlow.LEFT_IN_PLACE
+            obstacle = FlowObstacle.SWITCHED_OFF
+        } else {
+            val mover = ParagraphFlow(doc, before, p, fonts, pageCount, ::summaryOf)
+            // Thinking it through changes nothing, so a "no" at this point costs nothing.
+            val prepared = try {
+                mover.prepare(newText)
+            } catch (e: FlowRefused) {
+                obstacle = obstacleOf(e.why)
+                lastFlowNote = e.message
+                null
+            } catch (e: Exception) {
+                obstacle = FlowObstacle.FAILED
+                lastFlowNote = e.toString()
+                null
+            }
+            if (prepared != null) {
+                try {
+                    return transact(EditKind.PARAGRAPH_EDITED, pageIndex) {
+                        val also = mover.apply(prepared)
+                        val page = doc.getPage(pageIndex)
+                        dirty.add(page.cosObject)
+                        dirty.addAll(also)
+                        revisions[pageIndex]++
+                        textCache.remove(pageIndex)
+                        // Not through pageText: a page that cannot be read now must not pass for an empty one.
+                        val after = PageText.extract(page, pageIndex, revisions[pageIndex])
+                        val written = mover.verify(prepared, after)
+                        textCache[pageIndex] = after
+                        onPage(
+                            ParagraphEditResult(
+                                true, 1f, false, prepared.lines.size,
+                                if (prepared.flow.nothingMoves) TextFlow.NOT_NEEDED else TextFlow.MOVED,
+                                null, if (prepared.flow.nothingMoves) 0f else prepared.flow.shift,
+                            ),
+                            PageChange(
+                                pageIndex, pageSize(pageIndex), true, mover.area(prepared, written),
+                                PageChange.overhangFor(mover.largestType(prepared)),
+                            ),
+                        )
+                    }
+                } catch (e: PdfEditException) {
+                    // Taken back already, and with it every handle. The paragraph itself can
+                    // still be changed the plain way; if that fails too, that is what is reported.
+                    obstacle = FlowObstacle.FAILED
+                    lastFlowNote = e.message ?: e.toString()
+                    before = pageText(pageIndex)
+                    p = before.layout.paragraphs.getOrNull(paragraph.paragraphIndex) ?: throw e
+                    editor = ParagraphEditor(doc, doc.getPage(pageIndex), before, fonts)
+                }
+            }
+            if (obstacle != null) flow = TextFlow.LEFT_IN_PLACE
+        }
+
+        val edited = p
+        val oldArea = before.lineQuads(edited)
         return transact(EditKind.PARAGRAPH_EDITED, pageIndex) {
-            val outcome = editor.replace(p, newText)
+            val outcome = editor.replace(edited, newText)
             val page = doc.getPage(pageIndex)
             dirty.add(page.cosObject)
             revisions[pageIndex]++
             textCache.remove(pageIndex)
             val after = pageText(pageIndex)
-            verifyUntouchedText(before, p, after, outcome.originalOperatorCount)
+            verifyUntouchedText(before, edited, after, outcome.originalOperatorCount)
             val area = ArrayList(oldArea)
             val written = after.glyphs.filter { it.ctx == 0 && it.op >= outcome.originalOperatorCount }
             boundsOf(written)?.let { area.add(it) }
             val largestType = maxOf(
-                p.lines.maxOf { line -> line.glyphs.maxOfOrNull { it.size } ?: 0f },
+                edited.lines.maxOf { line -> line.glyphs.maxOfOrNull { it.size } ?: 0f },
                 written.maxOfOrNull { it.size } ?: 0f,
             )
             onPage(
-                ParagraphEditResult(true, outcome.fontScale, outcome.overflowed, outcome.lineCount),
+                ParagraphEditResult(true, outcome.fontScale, outcome.overflowed, outcome.lineCount, flow, obstacle),
                 PageChange(pageIndex, pageSize(pageIndex), true, area, PageChange.overhangFor(largestType)),
             )
         }
+    }
+
+    private fun obstacleOf(why: FlowRefusal): FlowObstacle = when (why) {
+        FlowRefusal.NOT_BODY_TEXT -> FlowObstacle.NOT_BODY_TEXT
+        FlowRefusal.ENTANGLED -> FlowObstacle.ENTANGLED
+        FlowRefusal.COLUMN_FULL -> FlowObstacle.COLUMN_FULL
+        FlowRefusal.FRAME_FULL -> FlowObstacle.FRAME_FULL
+        FlowRefusal.PAGE_FULL -> FlowObstacle.PAGE_FULL
+        FlowRefusal.IMMOVABLE -> FlowObstacle.PAGE_LAYOUT
+        FlowRefusal.TOO_FAR -> FlowObstacle.TOO_FAR
     }
 
     /**
@@ -695,9 +825,11 @@ class PdfSession private constructor(
     /**
      * Clears a box that is drawn on a page, and saves.
      *
-     * A tick that [tickBox] drew into the box is taken off the page again. Anything else in
-     * the box is covered with a patch of the colour [paperRgb] (`0xRRGGBB`): what came with
-     * the document cannot be told from the rest of the page reliably enough to remove it.
+     * A tick that [tickBox] drew into the box is taken off the page again – also when the
+     * box and its tick have since been moved by an edit of the text above them. Anything
+     * else in the box is covered with a patch of the colour [paperRgb] (`0xRRGGBB`): what
+     * came with the document cannot be told from the rest of the page reliably enough to
+     * remove it.
      *
      * @param box the inside of the box, in display space
      * @param cornerRadius how far the corners of the box are rounded, in points; the patch is
@@ -712,7 +844,7 @@ class PdfSession private constructor(
         return transact(EditKind.BOX_CLEARED, pageIndex) {
             val page = doc.getPage(pageIndex)
             val geom = PageGeometry.of(page)
-            val own = BoxMark.ownTick(page, geom, box)
+            val own = BoxMark.ownTick(page, geom, box, before)
             val change: PageChange
             val how: BoxCleared
             if (own != null) {
@@ -1161,6 +1293,7 @@ class PdfSession private constructor(
 
     companion object {
         private const val TEXT_CACHE_PAGES = 6
+        private const val SUMMARY_CACHE_PAGES = 32
 
         /** How many pages of a kind (copied, moved) a verifier is asked to compare at most. */
         private const val MAX_PAGE_CHECKS = 8

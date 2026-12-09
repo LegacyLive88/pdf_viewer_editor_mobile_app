@@ -5,7 +5,7 @@ tested, and what is tested today. Test names are given so they can be found with
 How to run the tests is in [TESTING.md](TESTING.md).
 
 Features 1 to 6 are the original specification (see the README). Those from 7 on were asked for
-afterwards: 7 to 11 came with version 1.1, 12 with version 1.2.
+afterwards: 7 to 11 came with version 1.1, 12 and 13 with version 1.2.
 
 Test locations:
 
@@ -1961,6 +1961,177 @@ Every step can be taken back with **Undo**.
 > and on devices `aBoxOnThePageIsTickedWithATapAndClearedAgain`, where every line of the box
 > must keep more than three quarters of its ink beside the patch (the lowest any side
 > measured was 96 % on Android 7.0 and 92 % on Android 14 and 16).
+
+---
+
+## 13. A longer or shorter paragraph moves what is below it
+
+> **Where this stands.** The engine does everything described here, and every test named
+> below runs against it. The app does not use it yet: it still asks the engine to change a
+> paragraph in the room it has (`reflow = false`, feature 6 as it was). It is switched on in
+> the app together with the next step – text that no longer fits on its page goes on to the
+> next one – and with the device tests for both.
+
+**What it does.** When the new text of a paragraph takes up more lines than the old, what is
+below it on the page goes down by the difference; when it takes up fewer, what is below comes
+up. That is what a word processor does without being asked, and what a PDF has no notion of:
+a page of a PDF is a set of things at fixed places, and nothing in it says that one line
+follows another.
+
+What moves: text, rules, shapes, pictures, the rows of a table, and what lies *on* them – the
+highlight on a line, the link on a word, the tick in a box, the field of a form beside its
+label. A frame around the text and the lines that run down a table are not moved but made
+longer or shorter. What does not move: what every page has (running heads and feet, page
+numbers and the rules beside them), what is as large as the page (a ground, a border), text
+that runs up the margin, a column beside the one that was edited, a picture the text runs
+beside.
+
+`PdfSession.replaceParagraph` reports what happened in `ParagraphEditResult.flow`:
+`MOVED` (with `movedBy`, in points, down when positive), `NOT_NEEDED` (as many lines as
+before, or nothing below the paragraph) or `LEFT_IN_PLACE` with the reason in
+`flowObstacle`.
+
+**Decisions**
+- **Nothing is redrawn; things are drawn elsewhere.** The content of a page is a program:
+  what an operator draws depends on everything before it – fonts, colours, transforms,
+  clipping. Taking operators out and putting them back somewhere else breaks that in more
+  ways than can be listed. So the content is kept as it is and drawn twice, through two
+  copies that each leave things out: one draws what stays, the other draws what moves and is
+  placed lower or higher by the distance (`FlowWriter`; the copy is a form XObject inside an
+  `/LSPFlow` block). Every letter and line is drawn by the operators that drew it before, in
+  the state they were in. The page stays one level deep however often it is edited: a moved
+  block is never drawn inside another.
+- **The order of reading is kept.** New text is written at the end of the content, as
+  before, but the page is read in the order it had: the reader of the engine counts the
+  operators that were there (`rank`) and puts edited and moved text back where it stood
+  (`LayoutAnalyzer.restoreEditedOrder`), also beside the other cells of its row.
+- **"Below" is found from where things are** (`FlowPlanner`, which knows nothing of PDF and
+  is tested with boxes):
+  - a line of text is below when its baseline is below the paragraph's last one; a rule or
+    picture when its top is – so the rule under a row moves and the underline of the last
+    line does not;
+  - **a paragraph is never pulled apart.** Where the cut would run through other text, that
+    text is either a taller cell of the same row (then the cut moves down to its end, and
+    what is below moves only by as much as the edited cell outgrows it), or another column
+    (then only what is below the paragraph in its own column moves). The two are told apart
+    by what lies beside what: the cells of a row begin level, the paragraphs of a
+    neighbouring column begin wherever the one before ended;
+  - **everything that moves, moves by the same distance.** Spacing stays as it was.
+- **A row of a table gets no lower than its tallest cell**, and a cell that grows into room
+  its row already has moves nothing. A move of less than a tenth of the type size is not
+  made.
+- **In columns**, what stands under both – a rule, a note across the page – makes room only
+  when the growing column reaches it, and does not come up while the other column is as
+  long as it was. Nothing that moves is brought nearer to something that stays than it was
+  to what stood above it before.
+- **A deleted paragraph** (empty text) is closed up by the paragraph and the smaller of the
+  two spaces it stood between: between paragraphs set alike the next one takes its place; a
+  heading that follows keeps the distance it had. What was set well apart from the
+  paragraph – more than three empty lines – comes up by the height of the paragraph and no
+  more: a line at the foot of a form is not drawn up to the top of the page.
+- **What every page has is found by looking at the pages beside it** (`FlowSurvey`): a line
+  in the top or bottom 15 % of the page that stands at the same place on a neighbouring
+  page, the same but for numbers ("Page 3 of 12"). That goes for whole paragraphs only – the
+  first lines of a list that carries on are text. A lone page number at the very foot is
+  known without a second page. Such lines are edited in the room they have
+  (`NOT_BODY_TEXT`).
+- **How far down a page goes** is taken from the document: where two of its pages end on
+  the same line, in the lower 30 % of the page, pages are full there. Otherwise a margin as
+  wide as the one at the top is kept at the foot, and never less than the page has already.
+- **A field of a form that stands free on the page** – a button, a line to write on, with
+  nothing drawn under it – is a thing on the page like a picture: it moves when it is below
+  the paragraph, is in the way when it is not, and counts when the page is full. A field in
+  the bottom margin stays there. (Fields that lie on something – a box drawn for them, a
+  label – go with that.)
+- **When it is not done.** Moving is only done where it can be done well; otherwise the
+  paragraph is changed in the room it has, exactly as feature 6 describes, and the caller is
+  told why:
+
+  | `flowObstacle` | When |
+  |---|---|
+  | `SWITCHED_OFF` | the caller asked for it (`reflow = false`) |
+  | `NOT_BODY_TEXT` | the paragraph is a running head or page number, or does not run straight across the page |
+  | `ENTANGLED` | other text or a picture lies across the paragraph's last line, or something that stays is where moved things would go |
+  | `COLUMN_FULL` | the text is in columns and this one has no room |
+  | `FRAME_FULL` | a frame around the text would have to grow out of the part of the page that is in use, or out of what it is clipped to |
+  | `PAGE_FULL` | what is below would pass the last line the page has room for |
+  | `PAGE_LAYOUT` | the page is written in a way that does not allow drawing part of it elsewhere (text used as a clipping path that is never closed, content that cannot be read to its end) |
+  | `FAILED` | the move was made, did not pass its own check and was taken back (see below) |
+
+- **Checked before it is kept.** After writing, the page is read again and compared with the
+  plan: every letter and every line, shape and picture that was there is there now, where
+  it was or where it was sent; nothing else is there but the new text, on the lines planned
+  for it (`ParagraphFlow.verify`). If not, the whole step is taken back and the paragraph
+  is changed in place instead.
+- **One step for Undo**, like every edit; and a copy handed on holds nothing of the old
+  text.
+- **A paragraph that keeps its number of lines moves nothing** and is edited as before,
+  without the page being taken apart.
+
+**Assumptions**
+- What is told from geometry alone can be wrong. The rules are chosen so that a wrong
+  reading leaves things where they are rather than moving the wrong ones.
+- A page's own way of spacing lines is the best guide for a line that becomes two: the
+  spacing is taken from the nearest paragraph of the same size, then from the page.
+- Readers of PDF other than this app read text in the order of the content, where edited
+  text comes last. Only this app restores the order. (Selecting and copying in other apps
+  is affected; how the page looks is not.)
+
+**Known limits**
+- **A full page.** Until the next step is in, text that would pass the foot of the page is
+  not taken to the next page: the paragraph is changed in the room it has, scaled down to
+  60 % at most and then allowed to run over what follows, as in version 1.1 – and the
+  result says so (`overflowed`).
+- Frames and tables are not split between pages, and a column that is full is not carried
+  over into the next column.
+- When a column gets shorter, what stands under both columns stays where it is.
+- Marks on the edited paragraph itself (a highlight on its words) stay where they were; the
+  words under them are new.
+- Something that stays and was drawn *after* text that moves (a stamp laid over it) is drawn
+  before it afterwards. On pages where things do not lie on each other – nearly all – that
+  changes nothing.
+- How lines are grouped into paragraphs is worked out anew whenever a page is read. Text
+  whose line spacing is unusual for its page may be grouped differently after an edit
+  elsewhere on the page changed what is usual (the totals of an invoice, set wider than its
+  rows, are read as three lines after a cell above them was edited). Nothing moves by this;
+  a later double tap offers a different stretch of text.
+- Cells of a table without any lines that are centred on their rows may be read as columns;
+  columns whose paragraphs happen to begin level are read as rows.
+- Text is never brought back from a later page when a paragraph gets shorter.
+
+**Should be tested**
+- The rules of the planner one by one, on made-up pages: growth, shrinking, deletion, rows
+  and columns, frames, pictures, what stays, refusals.
+- Real pages of each kind: running text with heads and feet, a table with rules, a tinted
+  panel, two columns, text beside a picture, labels with text beside them, forms drawn
+  twice, pictures written into the content, shadings, a turned page, a page that cannot be
+  taken apart.
+- That *everything* else on the page is where it was or lower by exactly the distance, in
+  the order it was read in, and that other pages are untouched – not only that the things
+  expected to move did.
+- What lies on the page: links, highlights (also across rows that are pulled apart), ticks,
+  form fields.
+- Edits one after another on the same page, undo of each, text that was moved being found,
+  selected, highlighted and edited again.
+- That other PDF software draws moved things at the new place exactly as it drew them at
+  the old one.
+- Every paragraph of every test document, made longer, shorter and empty.
+
+**Tested today**
+
+| Test | Where | Covers |
+|---|---|---|
+| `FlowPlannerTest` (44) | engine | the rules, with boxes: `everythingBelowTheParagraphMovesByAsMuchAsItGrows`, `inATableTheRowsBelowMoveAndTheCellsOfTheSameRowStay`, `aRowGetsNoLowerThanItsTallestCell`, `inColumnsOnlyTheColumnOfTheParagraphMoves`, `twoLanguagesSideBySideAreRowsAlthoughBothSidesAreRunningText`, `whatLiesAcrossBothColumnsBelowThemMakesRoomOnlyWhenItHasTo`, `aThinRuleBelowBothColumnsIsNotPulledUpThroughTheOtherColumn`, `textBesideAPictureMovesAndThePictureStays`, `aFrameWithRoundedCornersGrowsBetweenItsCornersOnly`, `aHeadingThatFollowsADeletedParagraphKeepsTheDistanceItHad`, `whatIsSetWellApartFromADeletedParagraphComesUpByTheParagraphAndNoMore`, `whatStandsBesideALineAndReachesALittleBelowItKeepsTheRowAsItIs`, `aFullColumnIsRefused`, `otherTextAcrossTheLastLineOfTheParagraphIsRefused` and thirty more |
+| `FlowSurveyTest` (5) | engine | `runningHeadsAndPageNumbersAreKnownByStandingOnTheNextPageToo`, `aPageNumberAtTheFootIsKnownWithoutAnotherPageToCompare`, `aLongParagraphThatBeginsAlikeOnEveryPageIsText`, `aPageIsFullWhereThePagesOfTheDocumentEnd`, `textUpTheMarginAndAGroundBelongToThePage` |
+| `GraphicsTest` (9) | engine | lines, shapes, pictures, forms and shadings are read where they are drawn, on plain and turned pages; curves and slanted lines; what is clipped away; `textThatIsAlsoAClippingPathMakesAPageImmovable` |
+| `ParagraphFlowTest` (13) | engine | a report of four pages with heads and feet: `aShorterParagraphPullsUpWhatIsBelowIt`, `aLongerParagraphPushesDownWhatIsBelowItAndALinkGoesWithItsText`, `emptyingAParagraphLetsWhatFollowedItTakeItsPlace`, `theLastParagraphOfAPageGrowsIntoTheRoomBelowIt`, `onAFullPageTheParagraphIsEditedInTheRoomItHas`, `whatEveryPageHasIsEditedWhereItIs`, `withMovingSwitchedOffEverythingStaysWhereItIs`, `aParagraphOfAsManyLinesAsBeforeMovesNothing`, `editsCanFollowEachOtherAndEachCanBeUndone`, `movedTextCanBeFoundSelectedHighlightedAndEdited`, `highlightsGoWithTheTextTheyAreOn`, `aSavedCopyHoldsNothingOfWhatWasRemoved`, `whenMovingGoesWrongTheParagraphIsEditedInPlace` |
+| `FlowLayoutsTest` (25) | engine | pages that are not one column of text. An invoice: `aRowOfATableGrowsAndTheRowsBelowMakeRoom`, `aRowOfATableShrinksAndTheRowsBelowCloseUp`, `aCellGrowsIntoTheRoomItsRowHasAndStaysBetweenTheLinesOfItsColumn`, `aCellThatOutgrowsItsRowMakesTheRowHigher`, `aPanelGrowsWithTheTextInIt`, `anAddressGrowsByTheLinesThatAreTyped`, `aHighlightAcrossRowsIsPulledApartWithThem`, `aTickGoesWithItsBoxAndCanBeTakenOffAgain`, `aTickThatWasAllThatMovedLeavesNothingBehindWhenItIsTakenOff`. Two columns: `inTwoColumnsOnlyTheColumnOfTheParagraphMovesAndWhatIsBelowBothMakesRoom`, `aShorterParagraphInAColumnPullsUpItsColumnOnly`, `theOtherColumnMovesJustTheSame`, `theLastParagraphOfAColumnGrowsIntoTheRoomBelowIt`, `aColumnThatWouldRunOffThePageStaysAsItIs`, `inAnArticleOfTwoColumnsTheOtherColumnIsNotTouched`. Beside a picture: `textBesideAPictureGoesDownAndThePictureStays`, `comingUpBesideAPictureTheTextBelowThePictureStaysWhereItIs`. Labels: `rowsOfLabelsAndTextMoveTogether`, `aRowOfLabelAndTextShrinksAndTheRowsBelowComeUp`, `aLabelGrowsWithoutMovingAnythingAndKeepsToItsSide`. Unusual pages: `formsDrawnTwicePicturesInTheContentAndShadingsMoveAndTextInTheMarginStays`, `onATurnedPageDownIsWhereTheReaderSeesIt`, `aPageThatCannotBeTakenApartIsEditedInPlace`, `aFormThatIsDrawnOnTwoPagesIsChangedOnTheEditedPageOnly`. Forms: `theFieldsOfAFormGoDownWithTheirLabels` |
+| `FlowSweepTest` (1) | engine | `everyParagraphOfEveryDocumentCanBeMadeLongerShorterAndEmptyAndThePageStaysInOrder`: in each of 33 test documents, up to five paragraphs on each of four pages are made longer, shorter and (two of them) empty – about 570 edits. After each one every other word and every drawn thing of the page is where it was or lower by exactly `movedBy`, in the order it was read in; the neighbouring pages are untouched; no moved block is drawn inside another; undo gives back the page as it was; no edit ends as `FAILED`. What each edit came to is written to `pdfcore/build/flow-sweep-edits.txt` |
+| `ParagraphEditTest` | engine | the edits in place of feature 6, unchanged; `embeddedUnicodeAndType3FontsCanBeEdited` now also sees a line in a font of the document's own come up |
+| cross-check | script | for 19 parts of pages that the tests say were moved, PDFium, MuPDF and Poppler each draw the part at its new place pixel for pixel as they drew it at the old one in the document before the edit; outside the edited paragraph and the moved parts the pages are pixel-identical to the original, and the pages beside them altogether |
+
+Not tested yet, because not built yet: the app (messages, the page comparison after a save)
+and devices; text that goes on to the next page.
 
 ---
 

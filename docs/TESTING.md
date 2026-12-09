@@ -4,13 +4,13 @@ There are four layers. Each catches things the others cannot.
 
 | Layer | What it proves | Command | Needs |
 |---|---|---|---|
-| Engine tests | The PDF engine reads, selects, highlights, edits, removes and adds pages, places pictures, ticks and clears boxes, undoes, and writes clean copies correctly, on a corpus from many PDF producers | `./gradlew :pdfcore:testDebugUnitTest` | JDK 21 |
+| Engine tests | The PDF engine reads, selects, highlights, edits, moves what is below an edited paragraph, removes and adds pages, places pictures, ticks and clears boxes, undoes, and writes clean copies correctly, on a corpus from many PDF producers | `./gradlew :pdfcore:testDebugUnitTest` | JDK 21 |
 | App tests | The app's behaviour (every feature, saving back) with the real engine and real files | `./gradlew :app:testDebugUnitTest` | JDK 21 |
 | Cross-check | Files the engine wrote are valid and say the same thing to *other* PDF software | `python3 tools/cross_validate.py` | Python packages below |
 | Device tests | The real app on real Android: platform renderer, touch input, the file on disk | `./gradlew :app:connectedDebugAndroidTest` | emulator or phone |
 
 Everything except the device tests runs on any machine with a JDK, in a few minutes:
-194 engine tests and 230 app tests.
+291 engine tests and 230 app tests.
 
 ```bash
 ./gradlew :pdfcore:testDebugUnitTest :app:testDebugUnitTest
@@ -30,6 +30,12 @@ JVM tests using Robolectric, because PdfBox-Android needs Android classes.
 | `SelectionTest` | 11 | two-point selection, word snapping, reading order, columns, hyphenation, search |
 | `HighlightTest` | 11 | writing, trimming and deleting highlights; foreign highlights; rollback |
 | `ParagraphEditTest` | 25 | replacing paragraphs: operators, forms, transforms, rotation, alignment, fitting, fonts, repeated edits, file structures, rollback |
+| `FlowPlannerTest` | 44 | what moves when a paragraph gets longer or shorter, on pages made of boxes (no PDF involved): rows and columns, tables, frames that grow, pictures, what stays, deleted paragraphs, full pages and columns, refusals |
+| `FlowSurveyTest` | 5 | what a page is seen to be beside its neighbours: running heads and page numbers, a long paragraph that only looks like one, how far down text goes, text up the margin |
+| `GraphicsTest` | 9 | what a page draws besides text – lines, shapes, pictures, forms, shadings – read where it is drawn, on plain and turned pages; what is clipped away; pages that cannot be taken apart |
+| `ParagraphFlowTest` | 13 | editing a paragraph of a report with running heads and feet: what is below goes down or comes up, links and highlights go along, edits follow each other and are undone, moved text is found, selected, highlighted and edited again; full pages, furniture, the switch; a failed move falls back to an edit in place |
+| `FlowLayoutsTest` | 25 | the same on an invoice (rows, cells, a panel, an address, a highlight across rows, a tick in a box), in two columns, beside a picture, in rows of labels, on pages with forms drawn twice, pictures in the content and shadings, on a turned page, on a page that cannot be taken apart, and in older fixtures (two columns, a form drawn on two pages, the fields of a fillable form) |
+| `FlowSweepTest` | 1 | every test document: paragraphs made longer, shorter and empty, about 570 edits, each checked against everything else on its page and undone; writes `build/flow-sweep.txt` and `build/flow-sweep-edits.txt` |
 | `UndoTest` | 6 | every edit taken back to exactly the earlier bytes; editing on after an undo; stale handles; failed edits; edits of earlier sessions; file structures |
 | `PageOperationsTest` | 10 | deleting pages anywhere in the page tree; bookmarks, links, form fields and page numbering that referred to them; refusals and rollback; file structures; a large document |
 | `PageInsertTest` | 18 | adding the pages of another PDF: where they go, every kind of file on both sides, a long document, a document added to itself, a page listed twice, a place that sets rotation or crop for its pages; what comes along (links, form fields, layers) and what stays behind (bookmarks, attachments, structure, signatures); refusals and rollback |
@@ -64,6 +70,9 @@ each has its own habits:
 | `layers` | hand-written | content on a layer that is switched off and on one that is switched on, with a "print only" rule; says its PDF version in the catalog only |
 | `signed` | hand-written | a signature field holding something built like a digital signature (it would not verify): must be left exactly alone in a copy, left out when its pages are added elsewhere |
 | `boxes` | hand-written | boxes to tick that are only drawn. Page 1 (A4): a box of four lines, one of four thin bars, one ticked and one crossed by the sender, one that is a character of a symbol font, one with rounded corners, a faint one, a white one on a tinted band, the cells of a table, a box in the far corner of the page – and next to them what is *not* a box: letters and circles, a solid block, a field for a line of text, a large frame, a tiny square. Page 2 is displayed turned and has an empty and a ticked box. Page 3 is a scan (a picture, grey paper, grain) with three boxes, one ticked on paper |
+| `flow` | hand-written | a report of four pages as a word processor would print it: a running head with a rule and "Page N of 4" at the foot of every page, paragraphs of 11 on 14 points, a picture with a caption, a heading with a rule, bullets, a link on a word, a first and a last page that are full to the last line and a second that is half empty |
+| `flow_table` | hand-written | four pages that are not one column of text: an invoice (a table with rules and lines down it, cells of one and two lines, totals, a tinted panel with text, a box to tick, a line to sign on, a footer), an article in two columns with a rule and a note under both, text beside a picture, and rows of labels with text beside them |
+| `flow_odd` | hand-written | pages written in unusual ways: a form drawn twice, a picture written into the content, a shading, text running up the margin; a page displayed turned; a page that draws through a clipping path in the shape of letters which is never closed |
 | `form_boxes`, `form_xfa` | hand-written | a fillable form of two pages: tick boxes off and on, a group of options one of which must stay chosen and one that can be left empty, a box the form locks, a box without pictures of its states, a box shown on both pages, and – to be left alone – a button to press and a field with a name typed into it. `form_xfa` is the same form with a second description of itself in XFA |
 
 Regenerate with `python3 tools/make_fixtures.py` (needs reportlab, pikepdf, fpdf2, matplotlib,
@@ -137,6 +146,11 @@ implementations that share no code with the engine:
   when the page is rendered the box is tinted while the text in it is still dark;
 - rendered by **PDFium**, an edited page is pixel-identical to the original everywhere outside
   the edited paragraph, and pages that were not edited are identical altogether;
+- where an edit **moved what is below the paragraph**, **PDFium, MuPDF and Poppler** each draw
+  the moved part at its new place pixel for pixel as they drew it at the old place in the
+  document before the edit (`moved_areas`; the pages are drawn two pixels to the point, so
+  the distance has to be a whole number of pixels – the tests that hand a move over use
+  line spacings that are);
 - after a page was deleted, every remaining page is drawn by **PDFium** pixel for pixel like
   the page it was before, and has the size it had (PDFium and MuPDF);
 - after pages were added, every earlier page is drawn pixel for pixel as before and **every
@@ -544,6 +558,11 @@ above its title bar – empty in the screenshots, where a phone shows the clock.
 - Very large files (hundreds of MB) and memory pressure.
 - Real-world PDFs beyond the fixture corpus. The corpus is broad but synthetic; paragraph
   detection in particular is heuristic and will meet layouts it gets wrong.
+- Moving what is below an edited paragraph, on real documents. The rules were worked out on
+  pages made for the purpose and swept over every fixture, and they prefer leaving things
+  where they are to moving the wrong ones; real layouts will still be read wrongly now and
+  then (FEATURES.md → 13 lists what is known). On a device it is not tested at all yet: the
+  app does not switch it on.
 - Real forms. The finder of boxes to tick is tuned on one page of boxes drawn in the ways
   that came to mind, and on made-up pictures; real documents will have boxes it does not
   see and things it takes for boxes (FEATURES.md → Tick boxes lists the known ones). It

@@ -9,6 +9,7 @@ import com.tom_roush.pdfbox.pdfparser.PDFStreamParser
 import com.tom_roush.pdfbox.pdfwriter.ContentStreamWriter
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.pdmodel.PDPage
+import io.github.legacylive88.simplepdfs.pdfcore.PdfEditException
 import io.github.legacylive88.simplepdfs.pdfcore.Quad
 import io.github.legacylive88.simplepdfs.pdfcore.StampImage
 import kotlin.math.max
@@ -158,8 +159,14 @@ internal object BoxMark {
      * @property stream the content stream that draws it and nothing else; null when it has
      *   become part of a longer stream (an edit of the page's text writes the content anew,
      *   as one stream), where it is the tokens [from] to [to] of the page's content
+     * @property block the block of moved content it is in, when an edit of the text above
+     *   moved it along with its box (see `FlowWriter`); [from] and [to] are then tokens of
+     *   [form], the form that block draws
      */
-    class OwnTick(val square: Quad, val stream: COSStream?, val from: Int, val to: Int)
+    class OwnTick(
+        val square: Quad, val stream: COSStream?, val from: Int, val to: Int,
+        val block: FlowBlock? = null, val form: COSStream? = null,
+    )
 
     /**
      * The tick this app drew into [box] last, if there is one.
@@ -167,8 +174,11 @@ internal object BoxMark {
      * Being "one of ours" is not taken on trust from the tag: a tick qualifies only if it
      * says, operator for operator, what [tick] writes and nothing else. Then taking it off
      * the page takes away a tick and nothing but a tick.
+     *
+     * @param pt the page as it was read, for the blocks of moved content it has; without it
+     *   a tick that was moved with its box is not found
      */
-    fun ownTick(page: PDPage, geom: PageGeometry, box: Quad): OwnTick? {
+    fun ownTick(page: PDPage, geom: PageGeometry, box: Quad, pt: PageText? = null): OwnTick? {
         // 1. A stream of its own, as it is written: the usual case, and the cheap one.
         val streams = ContentAppend.streams(page)
         for (i in streams.indices.reversed()) {
@@ -192,7 +202,33 @@ internal object BoxMark {
         } catch (_: Exception) {
             return null
         }
-        var found: OwnTick? = null
+        lastTickIn(tokens, geom, box, 0.0, 0.0)?.let { return OwnTick(it.first, null, it.second, it.third) }
+        // 3. In content that an edit of the page's text moved – the box went down or up the
+        // page, and its tick with it. There the tick stands in the form that a block of
+        // moved content draws, worded as it was written, and is drawn as far from where it
+        // was written as the block says.
+        if (pt == null || pt.flows.isEmpty() || !ContentEnd.of(page).clean) return null
+        for (block in pt.flows.sortedByDescending { it.markOp }) {
+            val form = pt.contexts.getOrNull(block.ctx)?.stream ?: continue
+            if (form.getItem(COSName.MATRIX) != null) continue
+            val inner = try {
+                ContentTokens.parse(form)
+            } catch (_: Exception) {
+                continue
+            }
+            val hit = lastTickIn(inner, geom, box, block.tx.toDouble(), block.ty.toDouble()) ?: continue
+            return OwnTick(hit.first, null, hit.second, hit.third, block, form)
+        }
+        return null
+    }
+
+    /**
+     * The last tick of this app among [tokens] that is in [box], when what the tokens draw
+     * is drawn moved by ([tx], [ty]) in the page's own coordinates: its square, and its
+     * first and last token.
+     */
+    private fun lastTickIn(tokens: List<Any>, geom: PageGeometry, box: Quad, tx: Double, ty: Double): Triple<Quad, Int, Int>? {
+        var found: Triple<Quad, Int, Int>? = null
         // Whether the coordinates in force may be other than the page's own: a tick of this
         // app is always written in those, so one that is found elsewhere is not one.
         var moved = false
@@ -209,7 +245,12 @@ internal object BoxMark {
             } else if (token is COSName && token.name == TICK_TAG && !moved) {
                 val match = matchTick(tokens, i)
                 if (match != null) {
-                    squareOf(match.first, geom, box)?.let { found = OwnTick(it, null, i, match.second) }
+                    val points = match.first
+                    for (k in 0 until 3) {
+                        points[2 * k] += tx
+                        points[2 * k + 1] += ty
+                    }
+                    squareOf(points, geom, box)?.let { found = Triple(it, i, match.second) }
                     i = match.second
                 }
             }
@@ -222,6 +263,33 @@ internal object BoxMark {
     fun removeTick(doc: PDDocument, page: PDPage, tick: OwnTick) {
         if (tick.stream != null) {
             ContentAppend.remove(page, tick.stream)
+            return
+        }
+        val block = tick.block
+        if (block != null) {
+            // The form of the block is drawn by this page only, but it is part of what was
+            // saved before: it is left as it is, and the block is given a copy without the tick.
+            val form = tick.form ?: throw PdfEditException(PdfEditException.Reason.FAILED, "Form stream missing")
+            val inner = ContentTokens.parse(form)
+            val rest = ArrayList<Any>(inner.size)
+            for (i in inner.indices) if (i < tick.from || i > tick.to) rest.add(inner[i])
+            val tokens = ArrayList<Any>(ContentTokens.parse(page))
+            val opAt = ArrayList<Int>()
+            for ((i, token) in tokens.withIndex()) if (token is Operator) opAt.add(i)
+            val name = opAt.getOrNull(block.doOp)?.let { it - 1 } ?: -1
+            val first = opAt.getOrNull(block.markOp)?.let { it - 1 } ?: -1
+            val last = opAt.getOrNull(block.endOp) ?: -1
+            if (first < 0 || name <= first || last <= name || tokens[name] !is COSName) {
+                throw PdfEditException(PdfEditException.Reason.FAILED, "The content of the page is not as it was read")
+            }
+            val resources = ResourceEditor(page.resources?.cosObject)
+            if (ContentTokens.draws(rest)) {
+                tokens[name] = resources.add(COSName.XOBJECT, ParagraphEditor.XOBJECT_PREFIX, ContentTokens.copyForm(doc, form, rest))
+            } else {
+                // the tick was all the block drew
+                for (i in last downTo first) tokens.removeAt(i)
+            }
+            PageContent(doc, page, tokens, resources).install()
             return
         }
         val tokens = PDFStreamParser(page).also { it.parse() }.tokens

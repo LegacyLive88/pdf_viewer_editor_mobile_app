@@ -6,7 +6,9 @@ The engine has to cope with PDFs written by many different programs, each with i
 builds a small corpus from several independent producers plus hand-written edge cases.
 
 Usage:
-    python3 tools/make_fixtures.py [output-dir]
+    python3 tools/make_fixtures.py [output-dir [name ...]]
+
+With names, only those are written: "flow" calls make_flow(), "boxes" make_boxes(), and so on.
 
 Requirements (dev machine only, nothing here ships in the app):
     pip install reportlab pypdf pikepdf fpdf2 matplotlib playwright
@@ -1298,8 +1300,432 @@ def make_form_boxes(name="form_boxes.pdf", xfa=False):
     pdf.write(out(name), catalog)
 
 
+# --------------------------------------------------------------------------------------------
+# Documents for moving the text below an edited paragraph ("flow")
+# --------------------------------------------------------------------------------------------
+FLOW_SENTENCES = [
+    "The club had a busy year on the water and an even busier one on land.",
+    "Membership grew for the third season in a row, helped by the open days in spring.",
+    "The boathouse roof was repaired before the winter rains, slightly under budget.",
+    "Two new coaching launches were bought with the help of a grant from the city.",
+    "Junior crews trained four mornings a week and brought home medals from three regattas.",
+    "The committee met eleven times and every meeting had enough members present to decide.",
+    "Costs for fuel and insurance rose, while income from hiring out the hall fell a little.",
+    "A survey showed that most members want longer opening hours at the weekend.",
+    "Volunteers gave more than two thousand hours, which the club could never have paid for.",
+    "Next year the slipway has to be rebuilt, and the plans are with the harbour office.",
+]
+
+A4 = "[0 0 595 842]"
+
+
+def flow_wrap(text, width, font="Helvetica", size=11):
+    """Breaks text into lines no wider than width, by the font's real widths."""
+    from reportlab.pdfbase.pdfmetrics import stringWidth
+    lines, cur = [], ""
+    for word in text.split():
+        trial = word if not cur else cur + " " + word
+        if stringWidth(trial, font, size) <= width or not cur:
+            cur = trial
+        else:
+            lines.append(cur)
+            cur = word
+    if cur:
+        lines.append(cur)
+    return lines
+
+
+def flow_text(marker, sentences, start=0):
+    """A paragraph that begins with a word no other paragraph has, so that tests can find it."""
+    picked = [FLOW_SENTENCES[(start + i) % len(FLOW_SENTENCES)] for i in range(sentences)]
+    return marker + ": " + " ".join(picked)
+
+
+def flow_lines(lines, x, y, size=11, leading=14, font="F1"):
+    """Lines of text from the baseline y downwards; returns (content, baseline below the last line)."""
+    return para_stream(lines, x, y, size=size, leading=leading, font=font), y - leading * len(lines)
+
+
+def flow_image(pdf, width=40, height=20):
+    """A small picture: a blue-to-green gradient with a darker frame."""
+    rows = bytearray()
+    for yy in range(height):
+        for xx in range(width):
+            edge = xx in (0, width - 1) or yy in (0, height - 1)
+            if edge:
+                rows += bytes((40, 60, 90))
+            else:
+                rows += bytes((90, 120 + 3 * yy, 235 - 4 * xx))
+    return pdf.stream(bytes(rows), extra=" /Type /XObject /Subtype /Image /Width %d /Height %d"
+                      " /ColorSpace /DeviceRGB /BitsPerComponent 8" % (width, height), compress=True)
+
+
+def make_flow():
+    """
+    flow.pdf: a report of four A4 pages with a running head and page numbers.
+
+      page 1   full to the last line; its last paragraph runs on to page 2
+      page 2   begins with the rest of that paragraph and ends half way down; a link
+      page 3   begins with a heading ("Appendix") and is short
+      page 4   full to the last line, and nothing follows it
+
+    Body text is Helvetica 11 on 14, from x = 72 to 523; first baseline 770, last 70.
+    Every paragraph begins with a word of its own (Alpha:, Bravo:, ...).
+    """
+    try:
+        import reportlab  # noqa: F401  (widths for breaking lines)
+    except ImportError:
+        warn("reportlab not available: flow.pdf, flow_table.pdf, flow_odd.pdf")
+        return
+    width = 451
+    first, last, lead = 770, 70, 14
+    image_holder = {}
+
+    def resources(pdf, f1, f2, f3):
+        if "id" not in image_holder:
+            image_holder["id"] = flow_image(pdf)
+        return "<< /Font << /F1 %d 0 R /F2 %d 0 R /F3 %d 0 R >> /XObject << /Im1 %d 0 R >> >>" % (
+            f1, f2, f3, image_holder["id"])
+
+    def furniture(number):
+        from reportlab.pdfbase.pdfmetrics import stringWidth
+        foot = "Page %d of 4" % number
+        x = (595 - stringWidth(foot, "Helvetica", 9)) / 2
+        return ("BT /F1 9 Tf 72 806 Td (Riverside Rowing Club - annual report) Tj ET\n"
+                "0.5 w 72 798 m 523 798 l S\n"
+                "BT /F1 9 Tf %.2f 36 Td (%s) Tj ET\n" % (x, foot))
+
+    # ---- page 1 ----
+    c = [furniture(1)]
+    y = first
+    c.append("BT /F2 18 Tf 72 %d Td (Annual report) Tj ET\n" % y)
+    y -= 30
+    for marker, n, start in (("Alpha", 4, 0), ("Bravo", 3, 4)):
+        part, y = flow_lines(flow_wrap(flow_text(marker, n, start), width), 72, y)
+        c.append(part)
+        y -= 8
+    # a picture with a frame around it and a caption under it
+    y -= 4
+    c.append("q 120 0 0 60 72 %d cm /Im1 Do Q\n" % (y - 50))
+    c.append("0.3 G 0.75 w 70 %d 124 64 re S 0 G\n" % (y - 52))
+    y -= 66
+    c.append("BT /F1 9 Tf 72 %d Td (Figure 1: the boathouse seen from the river) Tj ET\n" % y)
+    y -= 22
+    part, y = flow_lines(flow_wrap(flow_text("Charlie", 5, 7), width), 72, y)
+    c.append(part)
+    y -= 12
+    # a heading with a line under it
+    c.append("BT /F2 12 Tf 72 %d Td (Membership) Tj ET\n" % y)
+    c.append("0.75 w 72 %g m 141 %g l S\n" % (y - 2.5, y - 2.5))
+    y -= 20
+    part, y = flow_lines(flow_wrap(flow_text("Delta", 4, 2), width), 72, y)
+    c.append(part)
+    y -= 8
+    part, y = flow_lines(["\x95 Renew the lease of the boathouse", "\x95 Order six new oars",
+                          "\x95 Paint the clubroom"], 86, y)
+    c.append(part)
+    y -= 8
+    part, y = flow_lines(flow_wrap(flow_text("Echo", 6, 5), width), 72, y)
+    c.append(part)
+    y -= 8
+    # the paragraph that fills the page and runs on
+    fox = flow_wrap(flow_text("Foxtrot", 40, 1), width)
+    room = (y - last) // lead + 1
+    y = last + lead * (room - 1)  # so that the last line stands exactly on the last baseline
+    part, y = flow_lines(fox[:room], 72, y)
+    c.append(part)
+    assert y + lead == last, (y, last)
+    page1 = "".join(c)
+
+    # ---- page 2 ----
+    c = [furniture(2)]
+    y = first
+    rest = fox[room:room + 3]
+    part, y = flow_lines(rest, 72, y)
+    c.append(part)
+    y -= 8
+    part, y = flow_lines(flow_wrap(flow_text("Golf", 4, 3), width), 72, y)
+    c.append(part)
+    y -= 8
+    hotel = flow_wrap(flow_text("Hotel", 4, 6), width)
+    hotel_y = y
+    part, y = flow_lines(hotel, 72, y)
+    c.append(part)
+    page2 = "".join(c)
+    # a link over the first words of the Hotel paragraph
+    link = ("/Annots [<< /Type /Annot /Subtype /Link /Rect [72 %d 150 %d] /Border [0 0 0]"
+            " /A << /S /URI /URI (https://example.org/hotel) >> >>]" % (hotel_y - 3, hotel_y + 9))
+
+    # ---- page 3 ----
+    c = [furniture(3)]
+    y = first
+    c.append("BT /F2 16 Tf 72 %d Td (Appendix) Tj ET\n" % y)
+    y -= 28
+    part, y = flow_lines(flow_wrap(flow_text("India", 3, 8), width), 72, y)
+    c.append(part)
+    page3 = "".join(c)
+
+    # ---- page 4 ----
+    c = [furniture(4)]
+    y = first
+    part, y = flow_lines(flow_wrap(flow_text("Juliet", 5, 9), width), 72, y)
+    c.append(part)
+    y -= 8
+    kilo = flow_wrap(flow_text("Kilo", 60, 2), width)
+    room = (y - last) // lead + 1
+    y = last + lead * (room - 1)
+    part, y = flow_lines(kilo[:room], 72, y)
+    c.append(part)
+    assert y + lead == last, (y, last)
+    page4 = "".join(c)
+
+    raw_document([
+        {"content": page1, "mediabox": A4, "resources_fn": resources},
+        {"content": page2, "mediabox": A4, "resources_fn": resources, "extra": link},
+        {"content": page3, "mediabox": A4, "resources_fn": resources},
+        {"content": page4, "mediabox": A4, "resources_fn": resources},
+    ], out("flow.pdf"))
+    make_flow_table()
+    make_flow_odd()
+
+
+def make_flow_table():
+    """
+    flow_table.pdf: pages where what is below a paragraph is not simply more text.
+
+      page 1   an invoice: a table with lines down its whole height, totals, a tinted panel
+               with two paragraphs in it, a box to tick, a line to sign on, a footer
+      page 2   an article in two columns with a note across the page under them; the
+               paragraphs of one column do not begin where those of the other do
+      page 3   text beside a picture and across the page below it
+      page 4   years on the left and what happened in them on the right, as in a CV: rows of
+               a table that has no lines
+    """
+    holder = {}
+
+    def resources(pdf, f1, f2, f3):
+        if "id" not in holder:
+            holder["id"] = flow_image(pdf)
+        return "<< /Font << /F1 %d 0 R /F2 %d 0 R /F3 %d 0 R >> /XObject << /Im1 %d 0 R >> >>" % (
+            f1, f2, f3, holder["id"])
+
+    def text(x, y, s, size=11, font="F1"):
+        return "BT /%s %g Tf %g %g Td (%s) Tj ET\n" % (font, size, x, y, esc(s))
+
+    def right(x, y, s, size=11, font="F1"):
+        from reportlab.pdfbase.pdfmetrics import stringWidth
+        name = {"F1": "Helvetica", "F2": "Helvetica-Bold"}[font]
+        return text(x - stringWidth(s, name, size), y, s, size, font)
+
+    # ---- page 1: invoice ----
+    c = []
+    c.append(text(72, 770, "Invoice 2026-0042", 16, "F2"))
+    c.append(right(523, 770, "9 December 2026"))
+    c.append(para_stream(["Legacy Trading (Pty) Ltd", "14 Harbour Road", "Bloemfontein 9301"], 72, 740, 11, 14))
+    # the table: a tinted head, five rows, a line under each, lines down its whole height
+    top = 690
+    c.append("0.88 g 72 %d 451 20 re f 0 g\n" % (top - 20))
+    c.append(text(78, top - 14, "Description", 11, "F2") + text(336, top - 14, "Qty", 11, "F2")
+             + text(406, top - 14, "Unit price", 11, "F2") + text(476, top - 14, "Amount", 11, "F2"))
+    rows = [
+        (["Oars, carbon, pair"], "6", "1 450.00", "8 700.00"),
+        (["Varnish for the wooden boats,", "two coats each"], "12", "185.00", "2 220.00"),
+        (["Life jackets, adult"], "10", "640.00", "6 400.00"),
+        (["Launch fuel"], "1", "2 310.50", "2 310.50"),
+        (["Repairs to the slipway winch"], "1", "4 875.00", "4 875.00"),
+    ]
+    y = top - 20
+    lines = []
+    for desc, qty, unit, amount in rows:
+        base = y - 15
+        c.append(para_stream(desc, 78, base, 11, 13))
+        c.append(text(336, base, qty) + text(406, base, unit) + text(476, base, amount))
+        y = base - 13 * (len(desc) - 1) - 7
+        lines.append("72 %g m 523 %g l S\n" % (y, y))
+    bottom = y
+    c.append("0.5 w 0.4 G\n" + "".join(lines))
+    for x in (72, 330, 400, 470, 523):
+        c.append("%d %g m %d %g l S\n" % (x, top, x, bottom))
+    c.append("72 %d m 523 %d l S 0 G\n" % (top, top))
+    y = bottom - 20
+    for label, value in (("Subtotal", "24 505.50"), ("VAT 15 %", "3 675.83"), ("Total due", "28 181.33")):
+        font = "F2" if label.startswith("Total") else "F1"
+        c.append(right(460, y, label, 11, font) + right(517, y, value, 11, font))
+        y -= 16
+    # a tinted panel with a frame, two paragraphs in it
+    y -= 14
+    panel_top = y + 14
+    terms = flow_wrap("Payment terms: please pay within thirty days of the date of this invoice, "
+                      "quoting the invoice number.", 427)
+    part = para_stream(terms, 84, y, 11, 14)
+    y -= 14 * len(terms) + 6
+    part += text(84, y, "Bank: First Harbour Bank, account 62 0042 7781")
+    panel_bottom = y - 10
+    c.append("1 0.97 0.8 rg 0.6 0.5 0.2 RG 0.75 w 72 %g 451 %g re B 0 g 0 G\n" % (panel_bottom, panel_top - panel_bottom))
+    c.append(part)
+    # a box to tick, and a line to sign on
+    y = panel_bottom - 30
+    c.append("0.8 w 72 %g 11 11 re S\n" % (y - 1.5))
+    c.append(text(90, y, "Paid in full"))
+    y -= 50
+    c.append("0.5 w 72 %g m 250 %g l S\n" % (y, y))
+    c.append(text(72, y - 12, "Signature", 9))
+    c.append(text(72, 40, "Thank you for your business.", 8))
+    invoice = "".join(c)
+
+    # ---- page 2: two columns ----
+    c = [text(72, 770, "Two columns", 16, "F2")]
+    col = 213
+
+    def column(x, paragraphs, y):
+        parts = []
+        for marker, n, start in paragraphs:
+            lines_ = flow_wrap(flow_text(marker, n, start), col, size=10)
+            parts.append(para_stream(lines_, x, y, 10, 13))
+            y -= 13 * len(lines_) + 7
+        return "".join(parts), y
+
+    left, left_end = column(72, (("Lima", 3, 0), ("Mike", 4, 3), ("November", 4, 7), ("Oscar", 3, 1)), 740)
+    rightc, right_end = column(310, (("Papa", 4, 5), ("Quebec", 2, 9), ("Romeo", 4, 2), ("Sierra", 2, 6)), 740)
+    c.append(left + rightc)
+    note_y = min(left_end, right_end) - 12
+    c.append("0.5 w 72 %g m 523 %g l S\n" % (note_y + 12, note_y + 12))
+    c.append(text(72, note_y, "Note: both columns were written for this test and say nothing of importance.", 9))
+    columns = "".join(c)
+
+    # ---- page 3: text beside a picture ----
+    c = [text(72, 770, "Beside a picture", 16, "F2")]
+    c.append("q 160 0 0 180 363 540 cm /Im1 Do Q\n")
+    y = 740
+    for marker, n, start in (("Tango", 3, 4), ("Uniform", 4, 8), ("Victor", 3, 1)):
+        lines_ = flow_wrap(flow_text(marker, n, start), 270)
+        c.append(para_stream(lines_, 72, y, 11, 14))
+        y -= 14 * len(lines_) + 8
+    y = min(y, 520)
+    for marker, n, start in (("Whiskey", 4, 3), ("Xray", 3, 6)):
+        lines_ = flow_wrap(flow_text(marker, n, start), 451)
+        c.append(para_stream(lines_, 72, y, 11, 14))
+        y -= 14 * len(lines_) + 8
+    beside = "".join(c)
+
+    # ---- page 4: side by side ----
+    c = [text(72, 770, "Side by side", 16, "F2")]
+    y = 740
+    for years, marker, n, start in (("2019 - 2023", "Hazel", 3, 2), ("2015 - 2019", "Ivy", 2, 6),
+                                    ("2012 - 2015", "Jasmine", 3, 9)):
+        lines_ = flow_wrap(flow_text(marker, n, start), 343)
+        c.append(text(72, y, years))
+        c.append(para_stream(lines_, 180, y, 11, 14))
+        y -= 14 * len(lines_) + 10
+    c.append(text(72, y - 6, "Records: kept by the club secretary."))
+    side = "".join(c)
+
+    raw_document([
+        {"content": invoice, "mediabox": A4, "resources_fn": resources},
+        {"content": columns, "mediabox": A4, "resources_fn": resources},
+        {"content": beside, "mediabox": A4, "resources_fn": resources},
+        {"content": side, "mediabox": A4, "resources_fn": resources},
+    ], out("flow_table.pdf"))
+
+
+def make_flow_odd():
+    """
+    flow_odd.pdf: content that is written in ways that make moving it harder.
+
+      page 1   the page turns its coordinates upside down at the start and never turns them
+               back, leaves a `q` open, and below its first paragraph draws: text inside a
+               clipping rectangle, a form that holds text and a line (used twice), a picture
+               written into the content itself, a shading, and text that runs up the margin
+      page 2   a page displayed turned by 90 degrees, three paragraphs
+      page 3   a word that is used as a clipping path (cannot be moved)
+    """
+    pdf = RawPdf()
+    catalog = pdf.reserve()
+    pages_id = pdf.reserve()
+    f1 = pdf.add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>")
+    f2 = pdf.add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>")
+    form = pdf.stream(
+        "0.9 0.95 1 rg 0 0 220 34 re f 0 g\n"
+        "BT /F1 10 Tf 6 20 Td (Stamp: checked by the treasurer) Tj 0 -13 Td (and filed under 2026) Tj ET\n"
+        "0.5 w 0 0 m 220 0 l S\n",
+        extra=" /Type /XObject /Subtype /Form /BBox [0 0 220 34] /Resources << /Font << /F1 %d 0 R >> >>" % f1)
+    shading = ("<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 120 0] /Extend [true true]"
+               " /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0.85 0.5] /C1 [0.5 0.75 1] /N 1 >> >>")
+    res = ("<< /Font << /F1 %d 0 R /F2 %d 0 R >> /XObject << /Fm1 %d 0 R >> /Shading << /Sh1 %s >> >>"
+           % (f1, f2, form, shading))
+
+    # Everything on page 1 is written with y running down, as Chrome and Skia write it.
+    def flipped(lines, x, y, size=11, leading=14, font="F1"):
+        parts = ["BT", "/%s %g Tf" % (font, size)]
+        for i, line in enumerate(lines):
+            parts.append("1 0 0 -1 %g %g Tm (%s) Tj" % (x, y + i * leading, esc(line)))
+        parts.append("ET")
+        return "\n".join(parts) + "\n"
+
+    c = ["1 0 0 -1 0 842 cm\n"]
+    c.append(flipped(["Odd page"], 72, 72, 16, 20, "F2"))
+    y = 104
+    lines = flow_wrap(flow_text("Yankee", 3, 2), 451)
+    c.append(flipped(lines, 72, y))
+    y += 14 * len(lines) + 10
+    # text inside a clipping rectangle (the way Skia writes every run of text)
+    lines = flow_wrap(flow_text("Zulu", 2, 5), 451)
+    c.append("q 70 %g 455 %g re W n\n" % (y - 12, 14 * len(lines) + 6) + flipped(lines, 72, y) + "Q\n")
+    y += 14 * len(lines) + 14
+    # the form, twice, the right way up again
+    for x in (72, 303):
+        c.append("q 1 0 0 -1 %d %g cm /Fm1 Do Q\n" % (x, y + 34))
+    y += 54
+    # a picture that is part of the content, and a shading in a clipped strip
+    c.append("q 36 0 0 -36 72 %g cm BI /W 2 /H 2 /CS /G /BPC 8 ID \x20\x70\xb0\xf0 EI Q\n" % (y + 36))
+    c.append("q 130 %g 120 36 re W n 1 0 0 1 130 0 cm /Sh1 sh Q\n" % y)
+    y += 56
+    c.append("q\n")  # never closed
+    lines = flow_wrap(flow_text("Amber", 3, 0), 451)
+    c.append(flipped(lines, 72, y))
+    # text that runs up the left margin
+    c.append("BT /F1 8 Tf 0 -1 -1 0 40 600 Tm (Printed for the members of the club) Tj ET\n")
+    odd = pdf.stream("".join(c))
+
+    # Page 2 is displayed turned by 90 degrees, so what reads upright on the screen is written
+    # running up the sheet: a line that is displayed at the height v begins at x = v.
+    def upright_when_turned(lines, v, size=11, leading=14):
+        parts = ["BT", "/F1 %g Tf" % size]
+        for i, line in enumerate(lines):
+            parts.append("0 1 -1 0 %g 72 Tm (%s) Tj" % (v + i * leading, esc(line)))
+        parts.append("ET")
+        return "\n".join(parts) + "\n"
+
+    turned = pdf.stream(
+        upright_when_turned(flow_wrap(flow_text("Birch", 3, 1), 620), 90)
+        + upright_when_turned(flow_wrap(flow_text("Cedar", 2, 4), 620), 150)
+        + "0.5 w 196 72 m 196 692 l S\n"
+        + upright_when_turned(flow_wrap(flow_text("Dogwood", 2, 7), 620), 220))
+
+    clip = pdf.stream(
+        para_stream(flow_wrap(flow_text("Elder", 2, 3), 451), 72, 770, 11, 14)
+        + "q BT /F2 40 Tf 7 Tr 72 660 Td (WINDOW) Tj ET 0.5 0.7 1 rg 60 640 300 60 re f Q\n"
+        + para_stream(flow_wrap(flow_text("Fig", 2, 6), 451), 72, 600, 11, 14))
+
+    kids = []
+    for content, extra, box in ((odd, "", A4), (turned, "/Rotate 90", "[0 0 595 842]"), (clip, "", A4)):
+        kids.append(pdf.add("<< /Type /Page /Parent %d 0 R /MediaBox %s /Resources %s /Contents %d 0 R %s >>" % (
+            pages_id, box, res, content, extra)))
+    pdf.set(pages_id, "<< /Type /Pages /Count %d /Kids [%s] >>" % (len(kids), " ".join("%d 0 R" % k for k in kids)))
+    pdf.set(catalog, "<< /Type /Catalog /Pages %d 0 R >>" % pages_id)
+    pdf.write(out("flow_odd.pdf"), catalog)
+
+
+
 def main():
     print("Writing fixtures to", OUT)
+    # "python3 tools/make_fixtures.py <dir> flow" writes only the fixtures named: the ones of
+    # other producers come out a little differently on every machine and need not be rewritten
+    only = sys.argv[2:]
+    if only:
+        for name in only:
+            globals()["make_" + name]()
+        return
     make_reportlab()
     make_raw()
     make_page_tree()
@@ -1311,6 +1737,7 @@ def main():
     make_boxes()
     make_form_boxes()
     make_form_boxes("form_xfa.pdf", xfa=True)
+    make_flow()
     if make_libreoffice():
         make_cairo()
     make_chromium()

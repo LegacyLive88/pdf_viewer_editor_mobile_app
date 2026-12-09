@@ -114,6 +114,9 @@ abstract class PdfTestBase {
      * @param untouchedPrefixOf if set, the artifact must start with exactly this file's bytes
      * @param changedAreas `page:left,top,right,bottom` boxes (display space) where an edit put or
      *   removed text; rendered, the page must be identical to the original everywhere else
+     * @param movedAreas `page:left,top,right,bottom:down` boxes (display space, as the page was)
+     *   whose content an edit moved down by `down` points (up when negative): rendered, the
+     *   box must look at its new place as it looked at its old one
      * @param unchangedPages pages that must render identically to the original
      * @param samePages page of this file to the page of the earlier document it must look like,
      *   for pages that moved; the earlier document is [comparedWith], or [untouchedPrefixOf]
@@ -151,6 +154,7 @@ abstract class PdfTestBase {
         highlightCount: Map<Int, Int> = emptyMap(),
         untouchedPrefixOf: File? = null,
         changedAreas: List<String> = emptyList(),
+        movedAreas: List<String> = emptyList(),
         unchangedPages: List<Int> = emptyList(),
         samePages: Map<Int, Int> = emptyMap(),
         comparedWith: File? = null,
@@ -202,6 +206,7 @@ abstract class PdfTestBase {
             append(",\"highlights\":" + highlights.joinToString(",", "[", "]") { "\"${esc(it)}\"" })
             append(",\"highlight_count\":" + highlightCount.entries.joinToString(",", "{", "}") { "\"${it.key}\":${it.value}" })
             append(",\"changed_areas\":" + changedAreas.joinToString(",", "[", "]") { "\"${esc(it)}\"" })
+            if (movedAreas.isNotEmpty()) append(",\"moved_areas\":" + movedAreas.joinToString(",", "[", "]") { "\"${esc(it)}\"" })
             append(",\"unchanged_pages\":" + unchangedPages.joinToString(",", "[", "]"))
             if (untouchedPrefixOf != null) append(",\"original\":\"${esc("$label.original.pdf")}\"")
             if (comparedWith != null) append(",\"reference\":\"${esc("$label.reference.pdf")}\"")
@@ -444,6 +449,19 @@ abstract class PdfTestBase {
     protected fun paragraphWith(session: PdfSession, page: Int, word: String, occurrence: Int = 0): ParagraphInfo =
         session.paragraphAt(page, pointOf(session, page, word, occurrence))
             ?: throw AssertionError("no paragraph at '$word'")
+
+    /** Word boxes of everything except the paragraphs whose text starts with one of [except]. */
+    protected fun otherWords(s: PdfSession, page: Int, vararg except: String): List<Pair<String, Quad>> {
+        val out = ArrayList<Pair<String, Quad>>()
+        val found = HashSet<String>()
+        for ((w, q) in s.wordBoxes(page)) {
+            val info = s.paragraphAt(page, PdfPoint((q.left + q.right) / 2, (q.top + q.bottom) / 2))
+            val prefix = except.firstOrNull { info != null && info.text.startsWith(it) }
+            if (prefix != null) found.add(prefix) else out.add(w to q)
+        }
+        for (e in except) org.junit.Assert.assertTrue("no paragraph starts with '$e' on page $page: ${s.paragraphTexts(page)}", e in found)
+        return out
+    }
 
     /** The line boxes of paragraphs as `page:left,top,right,bottom` strings, for [publish]. */
     protected fun areasOf(vararg paragraphs: ParagraphInfo): List<String> =

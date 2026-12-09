@@ -228,8 +228,17 @@ internal object Markup {
         }
     }
 
+    /** True for a highlight (and not for the other kinds of text markup). */
+    fun isHighlight(dict: COSDictionary): Boolean = kindOf(dict) == MarkupKind.HIGHLIGHT
+
+    /** Gives a highlight other boxes to cover ([quads], display space), with an appearance to match. */
+    fun requad(doc: PDDocument, annot: COSDictionary, geom: PageGeometry, quads: List<Quad>) {
+        applyQuads(doc, annot, geom, quads)
+        annot.setItem(COSName.M, COSString(pdfDate()))
+    }
+
     /** The annotation's quads in display space; falls back to `/Rect` when there are none. */
-    private fun displayQuads(dict: COSDictionary, geom: PageGeometry): List<Quad> {
+    fun displayQuads(dict: COSDictionary, geom: PageGeometry): List<Quad> {
         val out = ArrayList<Quad>()
         val u2d = geom.userToDisplay
         val qp = dict.getDictionaryObject(QUADPOINTS) as? COSArray

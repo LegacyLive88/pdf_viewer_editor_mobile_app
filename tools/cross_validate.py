@@ -20,6 +20,9 @@ PdfTestBase.publish) that states what must be true:
     highlight_count    number of highlight annotations per page
     original           file whose bytes the artifact must start with (incremental save)
     changed_areas      boxes "page:left,top,right,bottom" where an edit removed or put text
+    moved_areas        boxes "page:left,top,right,bottom:down" (display space, as the page was):
+                       what was in the box is now `down` points lower (higher when negative),
+                       because the paragraph above it became longer or shorter
     unchanged_pages    pages that must look exactly like the original
     same_pages         page of the artifact -> page of the earlier document it must look like
                        (pages that moved because others were deleted or added)
@@ -58,6 +61,8 @@ Checks per artifact:
   * rendered with PDFium, each highlight box is actually tinted and the text in it is still dark
   * rendered with PDFium, an edited page is pixel-identical to the original everywhere outside
     the edited area, and pages listed as unchanged are identical altogether
+  * rendered with PDFium, MuPDF and Poppler, what an edit moved looks at its new place exactly
+    as it looked at its old one
   * pages that moved, or were copied from another file, look and read exactly like the page
     they came from (PDFium), and page labels, page sizes and bookmarks are what the test
     expects according to both PDFium and MuPDF
@@ -172,6 +177,7 @@ outline_kept = {}
 outline_kept_fine = {}
 outline_kept_as_rectangles = {}
 outlines_checked = 0
+moves_checked = 0
 
 
 def norm(s):
@@ -827,9 +833,18 @@ def check(json_path):
     for item in spec.get("changed_areas", []):
         page_s, box_s = item.split(":")
         areas.setdefault(int(page_s), []).append(tuple(float(v) for v in box_s.split(",")))
-    compare = sorted(set(areas) | set(spec.get("unchanged_pages", [])))
+    moved = {}
+    for item in spec.get("moved_areas", []):
+        page_s, box_s, down_s = item.split(":")
+        moved.setdefault(int(page_s), []).append((tuple(float(v) for v in box_s.split(",")), float(down_s)))
+    if moved and "original" not in spec:
+        fail(name, "moved_areas given without the document as it was")
+    compare = sorted(set(areas) | set(moved) | set(spec.get("unchanged_pages", [])))
     if compare and "original" in spec:
-        before_doc = pdfium.PdfDocument(os.path.join(folder, spec["original"]))
+        global moves_checked
+        original_path = os.path.join(folder, spec["original"])
+        before_doc = pdfium.PdfDocument(original_path)
+        before_mu = pymupdf.open(original_path) if moved else None
         for i in compare:
             before = render(before_doc, i, False)[:, :, :3].astype(np.int32)
             after = render(doc, i, False)[:, :, :3].astype(np.int32)
@@ -838,10 +853,48 @@ def check(json_path):
                 continue
             different = np.abs(before - after).max(axis=2) > 40
             margin = 6 * SCALE
+            edited = np.zeros(different.shape, dtype=bool)
             for (l, t, r, b) in areas.get(i, []):
                 y0, y1 = max(int(t * SCALE - margin), 0), int(b * SCALE + margin) + 1
                 x0, x1 = max(int(l * SCALE - margin), 0), int(r * SCALE + margin) + 1
                 different[y0:y1, x0:x1] = False
+                edited[y0:y1, x0:x1] = True
+            # What moved: where it was and where it is now the page does not look as it did,
+            # but what it shows there now has to be what it showed there before, by every
+            # renderer's own account. Where the edited paragraph itself now stands is left out.
+            if moved.get(i):
+                views = [("PDFium", before, after), ("MuPDF", render_mupdf(before_mu, i).astype(np.int32), render_mupdf(mu, i).astype(np.int32))]
+                if PDFTOPPM:
+                    views.append(("Poppler", render_poppler(original_path, i).astype(np.int32), render_poppler(path, i).astype(np.int32)))
+                height, width = different.shape
+                for (l, t, r, b), down in moved[i]:
+                    step = int(round(down * SCALE))
+                    if abs(down * SCALE - step) > 0.01:
+                        fail(name, "page %d: a move of %g points is not a whole number of pixels and cannot be compared" % (i, down))
+                        continue
+                    x0, x1 = max(int(math.floor(l * SCALE)), 0), min(int(math.ceil(r * SCALE)), width)
+                    y0, y1 = max(int(math.floor(t * SCALE)), 0, -step), min(int(math.ceil(b * SCALE)), height, height - step)
+                    if x1 <= x0 or y1 <= y0:
+                        fail(name, "page %d: moved area %s is not on the page" % (i, (l, t, r, b)))
+                        continue
+                    for renderer, was, now in views:
+                        if was.shape != now.shape or was.shape[:2] != (height, width):
+                            fail(name, "page %d: %s draws the page in another size than PDFium" % (i, renderer))
+                            continue
+                        there = np.abs(was[y0:y1, x0:x1] - now[y0 + step:y1 + step, x0:x1]).max(axis=2) > 40
+                        there &= ~edited[y0 + step:y1 + step, x0:x1]
+                        ink = (was[y0:y1, x0:x1].min(axis=2) < 200).sum()
+                        if ink == 0:
+                            fail(name, "page %d: nothing is drawn in the moved area %s" % (i, (l, t, r, b)))
+                        count = int(there.sum())
+                        if count > max(24, there.size // 4000):
+                            ys, xs = np.nonzero(there)
+                            fail(name, "page %d: %s shows %d pixels of what moved by %g differently at its new place, around (%.0f..%.0f, %.0f..%.0f) pt" % (
+                                i, renderer, count, down, (xs.min() + x0) / SCALE, (xs.max() + x0) / SCALE,
+                                (ys.min() + y0 + step) / SCALE, (ys.max() + y0 + step) / SCALE))
+                    different[y0:y1, x0:x1] = False
+                    different[y0 + step:y1 + step, x0:x1] = False
+                    moves_checked += 1
             count = int(different.sum())
             allowed = max(24, different.size // 4000)
             if count > allowed:
@@ -849,6 +902,8 @@ def check(json_path):
                 fail(name, "page %d: %d pixels differ from the original outside the edited area, around (%.0f..%.0f, %.0f..%.0f) pt" % (
                     i, count, xs.min() / SCALE, xs.max() / SCALE, ys.min() / SCALE, ys.max() / SCALE))
         before_doc.close()
+        if before_mu is not None:
+            before_mu.close()
 
     # --- pictures that were put on pages --------------------------------------------------------
     pictures = spec.get("pictures", [])
@@ -1229,6 +1284,9 @@ def main():
         except Exception as e:  # noqa: BLE001
             fail(os.path.relpath(s, ROOT), "validator crashed: %r" % e)
     print("Cross-validated %d files with qpdf, PDFium, MuPDF%s." % (checked, " and Poppler" if PDFTOTEXT else ""))
+    if moves_checked:
+        print("Moved parts of pages compared with where they were: %d, each with PDFium, MuPDF%s."
+              % (moves_checked, " and Poppler" if PDFTOPPM else ""))
     if pictures_checked:
         print("%d placed pictures looked at as the app looks at a signature (refused above %.0f%%); furthest off where placed: %s; "
               "looked for a pixel around: %s." % (

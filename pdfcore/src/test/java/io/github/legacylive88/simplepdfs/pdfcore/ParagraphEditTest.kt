@@ -12,26 +12,22 @@ import org.robolectric.RobolectricTestRunner
 import java.io.File
 import kotlin.math.abs
 
-/** Feature 6: replacing the text of a paragraph and saving over the same file. */
+/**
+ * Feature 6: replacing the text of a paragraph and saving over the same file.
+ *
+ * Seven of these tests switch off the moving of what is below the paragraph (`reflow = false`):
+ * they are about the paragraph itself – its font, its width, its alignment, its place in the
+ * content – and say so by demanding that everything else on the page is exactly where it was.
+ * That way of editing stays in use wherever moving is refused. What moves, and when, is the
+ * subject of [ParagraphFlowTest], [FlowLayoutsTest] and [FlowSweepTest], which edit the same
+ * documents again with moving switched on.
+ */
 @RunWith(RobolectricTestRunner::class)
 class ParagraphEditTest : PdfTestBase() {
 
     private val firstParagraph = "The first paragraph of this document talks about revenue for the third quarter. Sales grew " +
         "steadily in every region, and the team expects the trend to continue into the next financial " +
         "year without any major surprises."
-
-    /** Word boxes of everything except the paragraphs whose text starts with one of [except]. */
-    private fun otherWords(s: PdfSession, page: Int, vararg except: String): List<Pair<String, Quad>> {
-        val out = ArrayList<Pair<String, Quad>>()
-        val found = HashSet<String>()
-        for ((w, q) in s.wordBoxes(page)) {
-            val info = s.paragraphAt(page, PdfPoint((q.left + q.right) / 2, (q.top + q.bottom) / 2))
-            val prefix = except.firstOrNull { info != null && info.text.startsWith(it) }
-            if (prefix != null) found.add(prefix) else out.add(w to q)
-        }
-        for (e in except) assertTrue("no paragraph starts with '$e' on page $page: ${s.paragraphTexts(page)}", e in found)
-        return out
-    }
 
     /** True when the page contains [text], ignoring how it is broken into lines and paragraphs. */
     private fun pageHas(s: PdfSession, page: Int, text: String): Boolean =
@@ -72,7 +68,7 @@ class ParagraphEditTest : PdfTestBase() {
         val before = otherWords(s, 0, "The first paragraph")
 
         val newText = "This paragraph was rewritten in the app. It is a little shorter than the one it replaces."
-        val result = s.replaceParagraph(para, newText)
+        val result = s.replaceParagraph(para, newText, reflow = false)
         assertTrue(result.changed)
         assertEquals(1f, result.fontScale, 0.001f)
         assertFalse(result.overflowed)
@@ -231,7 +227,7 @@ class ParagraphEditTest : PdfTestBase() {
         val s = open(original)
         val before = otherWords(s, 0, "The first paragraph")
         val para = paragraphWith(s, 0, "Sales")
-        val result = s.replaceParagraph(para, "   ")
+        val result = s.replaceParagraph(para, "   ", reflow = false)
         assertTrue(result.changed)
         assertEquals(0, result.lineCount)
         assertSameWords(before, s.wordBoxes(0))
@@ -265,7 +261,7 @@ class ParagraphEditTest : PdfTestBase() {
         val newText = "This justified paragraph has been edited. The replacement is long enough to need at least " +
             "three lines at this column width, so that the lines before the last one can be stretched to the " +
             "right margin exactly like the original paragraph was."
-        val result = s.replaceParagraph(para, newText)
+        val result = s.replaceParagraph(para, newText, reflow = false)
         assertTrue(result.lineCount >= 3)
         val now = paragraphWith(s, 0, "edited.")
         assertEquals(newText, now.text)
@@ -288,7 +284,7 @@ class ParagraphEditTest : PdfTestBase() {
         val s = open(original)
         val right = otherWords(s, 0, "The left column")
         val old = paragraphWith(s, 0, "apples,")
-        s.replaceParagraph(old, "The left column now talks about oranges and lemons, which grow in warm places and are picked in winter.")
+        s.replaceParagraph(old, "The left column now talks about oranges and lemons, which grow in warm places and are picked in winter.", reflow = false)
         assertSameWords(right, otherWords(s, 0, "The left column now"))
         val now = paragraphWith(s, 0, "oranges")
         assertTrue("stays in the left column: ${now.right}", now.right < 300f)
@@ -308,7 +304,7 @@ class ParagraphEditTest : PdfTestBase() {
         val others = otherWords(s, 0, "Text inside a nested")
         val para = paragraphWith(s, 0, "nested")
         assertEquals("Text inside a nested form object that is drawn on more than one page.", para.text)
-        s.replaceParagraph(para, "Edited on the first page only.")
+        s.replaceParagraph(para, "Edited on the first page only.", reflow = false)
 
         assertTrue(s.paragraphTexts(0).contains("Edited on the first page only."))
         assertFalse(s.pageTextContent(0).contains("nested form"))
@@ -429,7 +425,7 @@ class ParagraphEditTest : PdfTestBase() {
             val para = paragraphWith(s, page, word)
             val marker = if (page == 5) emptyList() else otherWords(s, page, para.text.take(10))
             val text = "Edited text on page ${page + 1} with a second line that follows it."
-            s.replaceParagraph(para, text)
+            s.replaceParagraph(para, text, reflow = false)
             val now = paragraphWith(s, page, "Edited")
             assertEquals("page $page", text, now.text)
             // same corner, same orientation
@@ -519,7 +515,7 @@ class ParagraphEditTest : PdfTestBase() {
             val others = otherWords(s, 0, "The annual meeting")
             val text = "The annual meeting was short this year. Only the essential items were discussed, and " +
                 "everybody went home early because of the weather."
-            val result = s.replaceParagraph(para, text)
+            val result = s.replaceParagraph(para, text, reflow = false)
             assertTrue(name, result.changed)
             assertEquals(name, text, paragraphWith(s, 0, "weather.").text)
             assertSameWords(others, otherWords(s, 0, "The annual meeting was short"))
@@ -546,13 +542,20 @@ class ParagraphEditTest : PdfTestBase() {
             val original = fixture("fpdf_unicode.pdf")
             val s = open(original)
             val para = paragraphWith(s, 0, "embedded")
+            val below = paragraphWith(s, 0, "мир.")
             val text = "Replaced: élève and über are still fine after editing."
-            s.replaceParagraph(para, text)
+            val result = s.replaceParagraph(para, text)
             assertTrue(s.paragraphTexts(0).contains(text))
             assertTrue(s.pageTextContent(0).contains("привет мир"))
+            // one line instead of two: the line below, in a font of the document's own, came up
+            assertEquals(TextFlow.MOVED, result.flow)
+            val belowNow = paragraphWith(s, 0, "мир.")
+            assertEquals(below.text, belowNow.text)
+            assertEquals(below.top + result.movedBy, belowNow.top, 0.05f)
+            assertTrue("it came up by a line: ${result.movedBy}", result.movedBy < -10f && result.movedBy > -20f)
             publish("fpdf", s.currentFile, pages = 1, mustContain = mapOf(0 to listOf(text, "привет мир")),
                 mustNotContain = mapOf(0 to listOf("TrueType")), untouchedPrefixOf = original,
-                changedAreas = areasOf(para, paragraphWith(s, 0, "Replaced:")))
+                changedAreas = areasOf(para, paragraphWith(s, 0, "Replaced:"), below, belowNow))
         }
         run {
             val original = fixture("matplotlib_type3.pdf")

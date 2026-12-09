@@ -884,7 +884,10 @@ class DocumentViewModel(
             if (missing.isNotEmpty()) {
                 throw PdfEditException(PdfEditException.Reason.UNSUPPORTED_CHARACTERS, missing)
             }
-            val result = session.replaceParagraph(paragraph, text)
+            // The engine can move what is below the paragraph when it gets longer or shorter.
+            // That is switched on here together with the screens and device tests for it;
+            // until then a paragraph is changed in the room it has, as before.
+            val result = session.replaceParagraph(paragraph, text, reflow = false)
             when {
                 !result.changed -> {}
                 result.overflowed -> message(R.string.msg_paragraph_saved_overflow, long = true)

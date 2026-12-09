@@ -1,0 +1,672 @@
+package io.github.legacylive88.simplepdfs.pdfcore
+
+import io.github.legacylive88.simplepdfs.pdfcore.internal.FlowItem
+import io.github.legacylive88.simplepdfs.pdfcore.internal.FlowPage
+import io.github.legacylive88.simplepdfs.pdfcore.internal.FlowPlan
+import io.github.legacylive88.simplepdfs.pdfcore.internal.FlowPlanner
+import io.github.legacylive88.simplepdfs.pdfcore.internal.FlowRefusal
+import io.github.legacylive88.simplepdfs.pdfcore.internal.FlowRefused
+import io.github.legacylive88.simplepdfs.pdfcore.internal.FlowRequest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Test
+
+/**
+ * The rules by which the text below an edited paragraph moves, tried on pages made of a
+ * handful of boxes. No PDF is involved: the planner sees only where things are.
+ *
+ * A page here is A4 (595 × 842), measured from its top; text is 11 point on 14.
+ */
+class FlowPlannerTest {
+
+    private val items = ArrayList<FlowItem>()
+    private val names = HashMap<FlowItem, String>()
+
+    private fun line(name: String, paragraph: Int, baseline: Float, left: Float = 72f, right: Float = 523f, size: Float = 11f): FlowItem {
+        val item = FlowItem(baseline, left, baseline - 0.72f * size, right, baseline + 0.21f * size, size, paragraph)
+        items.add(item)
+        names[item] = name
+        return item
+    }
+
+    /** A paragraph of [count] lines; its lines are called `name1`, `name2`, … */
+    private fun paragraph(name: String, id: Int, first: Float, count: Int, left: Float = 72f, right: Float = 523f): List<FlowItem> =
+        (0 until count).map { line("$name${it + 1}", id, first + 14f * it, left, right) }
+
+    private fun box(name: String, left: Float, top: Float, right: Float, bottom: Float, path: Boolean = true, slanted: FloatArray? = null): FlowItem {
+        val item = FlowItem(bottom, left, top, right, bottom, 0f, -1, path, slanted)
+        items.add(item)
+        names[item] = name
+        return item
+    }
+
+    private fun picture(name: String, left: Float, top: Float, right: Float, bottom: Float) = box(name, left, top, right, bottom, path = false)
+
+    private fun page(lastBaseline: Float = 772f, lowestEdge: Float = 780f) = FlowPage(595f, 842f, ArrayList(items), lastBaseline, lowestEdge)
+
+    /** The paragraph [id] is to have [lines] lines (0: it is deleted). */
+    private fun request(id: Int, lines: Int): FlowRequest {
+        val own = items.filter { it.paragraph == id }
+        val first = own.minOf { it.baseline }
+        return FlowRequest(
+            id, own.minOf { it.left }, own.minOf { it.top }, own.maxOf { it.right }, first, own.maxOf { it.baseline }, own[0].size,
+            if (lines == 0) null else first + 14f * (lines - 1),
+        )
+    }
+
+    private fun plan(id: Int, lines: Int, page: FlowPage = page()): FlowPlan = FlowPlanner.plan(page, request(id, lines))
+
+    private fun refusal(id: Int, lines: Int, page: FlowPage = page()): FlowRefusal = try {
+        FlowPlanner.plan(page, request(id, lines))
+        fail("the plan should have been refused")
+        throw IllegalStateException()
+    } catch (e: FlowRefused) {
+        e.why
+    }
+
+    private fun moved(plan: FlowPlan): Set<String> = plan.moved.map { names[it]!! }.toSet()
+    private fun stretched(plan: FlowPlan): Set<String> = plan.stretched.map { names[it]!! }.toSet()
+    private fun overflow(plan: FlowPlan): Set<String> = plan.overflow.map { names[it]!! }.toSet()
+
+    // ---------------------------------------------------------------------------------------------
+    // One column
+    // ---------------------------------------------------------------------------------------------
+
+    private fun letter() {
+        line("heading", 0, 80f, 72f, 200f, 18f)
+        paragraph("a", 1, 110f, 3)
+        paragraph("b", 2, 160f, 2)
+        box("rule", 72f, 192f, 523f, 192.5f)
+        paragraph("c", 3, 214f, 4)
+    }
+
+    @Test
+    fun everythingBelowTheParagraphMovesByAsMuchAsItGrows() {
+        letter()
+        val plan = plan(1, 5)
+        assertEquals(28f, plan.shift, 0.001f)
+        assertEquals(setOf("b1", "b2", "rule", "c1", "c2", "c3", "c4"), moved(plan))
+        assertFalse(plan.columns)
+        assertTrue(plan.stretched.isEmpty())
+        assertTrue(plan.overflow.isEmpty())
+        // in the order of the page
+        assertEquals(listOf("b1", "b2", "rule", "c1", "c2", "c3", "c4"), plan.moved.map { names[it] })
+    }
+
+    @Test
+    fun whenTheParagraphGetsShorterWhatIsBelowComesUp() {
+        letter()
+        val plan = plan(1, 1)
+        assertEquals(-28f, plan.shift, 0.001f)
+        assertEquals(setOf("b1", "b2", "rule", "c1", "c2", "c3", "c4"), moved(plan))
+    }
+
+    @Test
+    fun aParagraphOfTheSameHeightMovesNothing() {
+        letter()
+        val plan = plan(2, 2)
+        assertEquals(0f, plan.shift, 0f)
+        assertTrue(plan.nothingMoves)
+    }
+
+    @Test
+    fun whenTheParagraphIsDeletedWhatFollowedItTakesItsPlace() {
+        letter()
+        val plan = plan(1, 0)
+        // "b" began at 160 and now begins where "a" began, at 110
+        assertEquals(-50f, plan.shift, 0.001f)
+        assertEquals(setOf("b1", "b2", "rule", "c1", "c2", "c3", "c4"), moved(plan))
+    }
+
+    @Test
+    fun aHeadingThatFollowsADeletedParagraphKeepsTheDistanceItHad() {
+        line("caption", 1, 100f, 72f, 250f, 9f)
+        paragraph("a", 2, 114f, 5)                  // 114 … 170
+        line("heading", 3, 196f, 72f, 200f, 12f)   // set well apart from the paragraph before it
+        paragraph("b", 4, 214f, 3)
+        val plan = plan(2, 0)
+        // the heading stood 26 points under the paragraph and now stands 26 under the caption –
+        // not 14, where the paragraph began
+        assertEquals(100f - 170f, plan.shift, 0.001f)
+        assertEquals(setOf("heading", "b1", "b2", "b3"), moved(plan))
+    }
+
+    @Test
+    fun theParagraphUnderAHeadingIsDeletedAndTheNextOneTakesItsPlace() {
+        line("heading", 1, 100f, 72f, 200f, 12f)
+        paragraph("a", 2, 118f, 3)                  // 118 … 146, close under its heading
+        paragraph("b", 3, 172f, 3)                  // 26 points further down
+        val plan = plan(2, 0)
+        // the smaller of the two spaces is closed: the next paragraph stands 26 under the
+        // heading, as far as it stood under the paragraph – it is not drawn up to 18
+        assertEquals(100f - 146f, plan.shift, 0.001f)
+        assertEquals(setOf("b1", "b2", "b3"), moved(plan))
+    }
+
+    @Test
+    fun theFirstThingOnAPageIsDeletedAndWhatFollowsTakesItsPlace() {
+        paragraph("a", 1, 110f, 3)                  // 110 … 138
+        paragraph("b", 2, 164f, 3)
+        val plan = plan(1, 0)
+        assertEquals(110f - 164f, plan.shift, 0.001f)
+        assertEquals(setOf("b1", "b2", "b3"), moved(plan))
+    }
+
+    @Test
+    fun whatIsSetWellApartFromADeletedParagraphComesUpByTheParagraphAndNoMore() {
+        val a = paragraph("a", 1, 110f, 3)          // 110 … 138
+        line("marker", 2, 700f)                     // at the foot of the page
+        val plan = plan(1, 0)
+        // not by the 590 points to where the paragraph began
+        assertEquals(a.minOf { it.top } - a.maxOf { it.bottom }, plan.shift, 0.001f)
+        assertEquals(setOf("marker"), moved(plan))
+
+        // and with something above the paragraph it is no different
+        items.clear()
+        names.clear()
+        line("title", 1, 80f)
+        val b = paragraph("b", 2, 300f, 3)
+        line("marker", 3, 700f)
+        val second = plan(2, 0)
+        assertEquals(b.minOf { it.top } - b.maxOf { it.bottom }, second.shift, 0.001f)
+        assertEquals(setOf("marker"), moved(second))
+    }
+
+    @Test
+    fun whenTheLastParagraphGrowsNothingElseMoves() {
+        letter()
+        val plan = plan(3, 6)
+        assertTrue(plan.moved.isEmpty())
+        assertTrue(plan.overflow.isEmpty())
+    }
+
+    @Test
+    fun theUnderlineOfTheLastLineStaysAndARuleBelowItMoves() {
+        line("title", 0, 100f, 72f, 180f, 12f)
+        box("underline", 72f, 101.5f, 180f, 102.25f)
+        box("rule", 72f, 108f, 523f, 108.5f)
+        paragraph("a", 1, 130f, 2)
+        val plan = plan(0, 2)
+        assertEquals(setOf("rule", "a1", "a2"), moved(plan))
+    }
+
+    @Test
+    fun whatEveryPageHasAndWhatIsAsLargeAsThePageStays() {
+        line("head", 9, 36f, 72f, 250f, 9f).furniture = true
+        box("head rule", 72f, 44f, 523f, 44.5f).furniture = true
+        letter()
+        line("page number", 8, 806f, 280f, 315f, 9f).furniture = true
+        box("frame", 20f, 20f, 575f, 822f).pageLevel = true
+        val plan = plan(1, 4)
+        assertEquals(setOf("b1", "b2", "rule", "c1", "c2", "c3", "c4"), moved(plan))
+        assertTrue("the frame of the page is not made longer", plan.stretched.isEmpty())
+    }
+
+    @Test
+    fun whatPassesTheLowestLineOfTextLeavesThePageFromThereDown() {
+        letter()
+        paragraph("d", 4, 730f, 4) // 730, 744, 758, 772: the page is full
+        val plan = plan(1, 4)
+        assertEquals(14f, plan.shift, 0.001f)
+        assertEquals("only the last line no longer fits", setOf("d4"), overflow(plan))
+        val two = plan(1, 5)
+        assertEquals(setOf("d3", "d4"), overflow(two))
+        assertTrue(two.moved.containsAll(two.overflow))
+    }
+
+    @Test
+    fun whatStandsBesideTheFirstThingThatLeavesLeavesWithIt() {
+        letter()
+        paragraph("d", 4, 744f, 3, 72f, 300f)
+        line("price", 5, 772f, 400f, 523f)
+        box("picture", 320f, 735f, 380f, 778f)
+        val plan = plan(1, 4)
+        // d3 (772) and the price beside it pass the last line; the picture's lower edge passes
+        // where content ends, and it begins above them: everything from its top goes
+        assertEquals(setOf("picture", "d1", "d2", "d3", "price"), overflow(plan))
+    }
+
+    @Test
+    fun aLineThatBeginsAboveTheFirstThingThatLeavesStays() {
+        letter()
+        paragraph("d", 4, 744f, 3, 72f, 300f)
+        // the picture begins a little below the top of the line beside it
+        box("picture", 320f, 740f, 380f, 778f)
+        val plan = plan(1, 4)
+        assertEquals(setOf("picture", "d2", "d3"), overflow(plan))
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Tables
+    // ---------------------------------------------------------------------------------------------
+
+    /** Three rows of three cells with a rule under each row and lines down the whole table. */
+    private fun table(secondRowLinesInFirstCell: Int = 1, secondRowLinesInSecondCell: Int = 1) {
+        // row 1
+        line("r1c1", 10, 100f, 78f, 180f); line("r1c2", 11, 100f, 336f, 380f); line("r1c3", 12, 100f, 476f, 517f)
+        box("rule1", 72f, 106f, 523f, 106.5f)
+        // row 2
+        paragraph("r2c1_", 20, 121f, secondRowLinesInFirstCell, 78f, 250f)
+        paragraph("r2c2_", 21, 121f, secondRowLinesInSecondCell, 336f, 390f)
+        line("r2c3", 22, 121f, 476f, 517f)
+        val height = 14f * (maxOf(secondRowLinesInFirstCell, secondRowLinesInSecondCell) - 1)
+        box("rule2", 72f, 127f + height, 523f, 127.5f + height)
+        // row 3
+        line("r3c1", 30, 142f + height, 78f, 200f); line("r3c2", 31, 142f + height, 336f, 350f); line("r3c3", 32, 142f + height, 476f, 517f)
+        box("rule3", 72f, 148f + height, 523f, 148.5f + height)
+        for ((i, x) in floatArrayOf(72f, 330f, 470f, 523f).withIndex()) box("down$i", x - 0.25f, 85f, x + 0.25f, 148.5f + height)
+        line("total", 40, 170f + height, 440f, 517f)
+    }
+
+    @Test
+    fun inATableTheRowsBelowMoveAndTheCellsOfTheSameRowStay() {
+        table()
+        val plan = plan(20, 2)
+        assertEquals(14f, plan.shift, 0.001f)
+        assertEquals(setOf("rule2", "r3c1", "r3c2", "r3c3", "rule3", "total"), moved(plan))
+        assertFalse(plan.columns)
+        assertEquals("the lines down the table grow with it", setOf("down0", "down1", "down2", "down3"), stretched(plan))
+        // points of those lines below this height move, the ones above stay
+        assertTrue(plan.cut > 121f && plan.cut < 127f)
+    }
+
+    @Test
+    fun aCellGrowsIntoTheRoomItsRowAlreadyHas() {
+        table(secondRowLinesInFirstCell = 1, secondRowLinesInSecondCell = 3)
+        // the first cell has one line beside a cell of three: two more lines fit without moving anything
+        assertTrue(plan(20, 2).nothingMoves)
+        assertTrue(plan(20, 3).nothingMoves)
+        // a fourth line is one more than the row has room for
+        val plan = plan(20, 4)
+        assertEquals(14f, plan.shift, 0.001f)
+        assertEquals(setOf("rule2", "r3c1", "r3c2", "r3c3", "rule3", "total"), moved(plan))
+        assertEquals(setOf("down0", "down1", "down2", "down3"), stretched(plan))
+    }
+
+    @Test
+    fun aMoveTooSmallToBeSeenIsNotMade() {
+        table(secondRowLinesInFirstCell = 1, secondRowLinesInSecondCell = 2)
+        // the cell beside has its second line at 135; this one's second line would stand a
+        // fifth of a point lower, because its lines are spaced a little wider
+        fun request(newLast: Float): FlowRequest {
+            val own = items.filter { it.paragraph == 20 }
+            return FlowRequest(20, own.minOf { it.left }, own.minOf { it.top }, own.maxOf { it.right }, 121f, 121f, 11f, newLast)
+        }
+        assertTrue(FlowPlanner.plan(page(), request(135.2f)).nothingMoves)
+        // two points are worth moving for
+        val plan = FlowPlanner.plan(page(), request(137f))
+        assertEquals(2f, plan.shift, 0.001f)
+        assertTrue("rule2" in moved(plan))
+    }
+
+    @Test
+    fun whatStandsBesideALineAndReachesALittleBelowItKeepsTheRowAsItIs() {
+        // A box to tick beside its label, as tall as the line and a point more; a button below.
+        line("label", 1, 269f, 96f, 261f)
+        picture("box", 72f, 259f, 85f, 272f)
+        picture("button", 72f, 296f, 132f, 312f)
+        // the label is deleted: its box stays, and so the button has nowhere to come up to
+        assertTrue(plan(1, 0).nothingMoves)
+
+        // and a cell whose second line stands two points lower than the edited cell's does the same
+        items.clear()
+        names.clear()
+        paragraph("a", 1, 110f, 2, 72f, 250f)                    // 110, 124
+        line("b1", 2, 110f, 300f, 523f)
+        line("b2", 2, 126f, 300f, 523f)
+        paragraph("next", 3, 150f, 2)
+        assertTrue(plan(1, 1).nothingMoves)
+    }
+
+    @Test
+    fun aRowGetsNoLowerThanItsTallestCell() {
+        table(secondRowLinesInFirstCell = 3, secondRowLinesInSecondCell = 2)
+        // from three lines to one: the row keeps the two lines of the cell beside it
+        val plan = plan(20, 1)
+        assertEquals(-14f, plan.shift, 0.001f)
+        assertEquals(setOf("rule2", "r3c1", "r3c2", "r3c3", "rule3", "total"), moved(plan))
+        assertEquals(setOf("down0", "down1", "down2", "down3"), stretched(plan))
+        // and when the cell is emptied altogether, too
+        assertEquals(-14f, plan(20, 0).shift, 0.001f)
+    }
+
+    @Test
+    fun theShorterCellOfARowChangesNothingWhenItGetsShorterStill() {
+        table(secondRowLinesInFirstCell = 2, secondRowLinesInSecondCell = 3)
+        assertTrue(plan(20, 1).nothingMoves)
+    }
+
+    @Test
+    fun aTableWithoutAnyLinesMovesAsATable() {
+        // labels on the left, values on the right, one line each, nothing drawn
+        for (i in 0 until 5) {
+            line("label$i", 50 + i, 100f + 18f * i, 72f, 160f)
+            line("value$i", 60 + i, 100f + 18f * i, 300f, 420f)
+        }
+        val plan = plan(61, 2)
+        assertEquals(14f, plan.shift, 0.001f)
+        assertEquals(setOf("label2", "value2", "label3", "value3", "label4", "value4"), moved(plan))
+        assertFalse(plan.columns)
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Columns
+    // ---------------------------------------------------------------------------------------------
+
+    /** Two columns of running text; paragraphs begin at different heights left and right. */
+    private fun article() {
+        line("title", 0, 80f, 72f, 300f, 16f)
+        paragraph("l1_", 1, 110f, 6, 72f, 285f)
+        paragraph("l2_", 2, 201f, 5, 72f, 285f)
+        paragraph("l3_", 3, 278f, 4, 72f, 285f)
+        paragraph("r1_", 5, 110f, 8, 310f, 523f)
+        paragraph("r2_", 6, 229f, 6, 310f, 523f)
+        paragraph("r3_", 7, 320f, 3, 310f, 523f)
+    }
+
+    @Test
+    fun inColumnsOnlyTheColumnOfTheParagraphMoves() {
+        article()
+        // the last line of l1 is at 180; r1 runs from 110 to 208 beside it
+        val plan = plan(1, 7)
+        assertTrue(plan.columns)
+        assertEquals(14f, plan.shift, 0.001f)
+        assertEquals((1..5).map { "l2_$it" }.toSet() + (1..4).map { "l3_$it" }.toSet(), moved(plan))
+    }
+
+    @Test
+    fun columnsAreToldFromATableAlsoWhereTheCutPassesBetweenParagraphs() {
+        // the same, but the paragraph ends level with a paragraph of the other column
+        line("title", 0, 80f, 72f, 300f, 16f)
+        paragraph("l1_", 1, 110f, 6, 72f, 285f)   // ends at 180
+        paragraph("l2_", 2, 201f, 5, 72f, 285f)
+        paragraph("l3_", 3, 278f, 4, 72f, 285f)
+        paragraph("r1_", 5, 110f, 6, 310f, 523f)  // ends at 180 as well
+        paragraph("r2_", 6, 208f, 6, 310f, 523f)  // does not begin where l2 begins
+        paragraph("r3_", 7, 306f, 3, 310f, 523f)
+        val plan = plan(1, 7)
+        assertTrue(plan.columns)
+        assertEquals((1..5).map { "l2_$it" }.toSet() + (1..4).map { "l3_$it" }.toSet(), moved(plan))
+    }
+
+    @Test
+    fun twoLanguagesSideBySideAreRowsAlthoughBothSidesAreRunningText() {
+        // each clause begins at the same height left and right
+        paragraph("l1_", 1, 110f, 4, 72f, 285f); paragraph("r1_", 5, 110f, 4, 310f, 523f)
+        paragraph("l2_", 2, 180f, 5, 72f, 285f); paragraph("r2_", 6, 180f, 4, 310f, 523f)
+        paragraph("l3_", 3, 264f, 3, 72f, 285f); paragraph("r3_", 7, 264f, 4, 310f, 523f)
+        val plan = plan(1, 5)
+        assertFalse(plan.columns)
+        assertEquals(14f, plan.shift, 0.001f)
+        // everything below the first clause, on both sides; the clause beside it stays
+        assertEquals(
+            (1..5).map { "l2_$it" }.toSet() + (1..4).map { "r2_$it" } + (1..3).map { "l3_$it" } + (1..4).map { "r3_$it" },
+            moved(plan),
+        )
+    }
+
+    @Test
+    fun aNarrowColumnOfNotesBesideTheTextStays() {
+        paragraph("a", 1, 110f, 4, 180f, 523f)
+        paragraph("b", 2, 180f, 6, 180f, 523f)
+        paragraph("c", 3, 278f, 6, 180f, 523f)
+        // notes in small type on their own lines
+        line("note1", 10, 196f, 60f, 160f, 8f)
+        line("note2", 11, 233f, 60f, 150f, 8f)
+        line("note3", 12, 301f, 60f, 155f, 8f)
+        val plan = plan(1, 5)
+        assertTrue(plan.columns)
+        assertEquals((1..6).map { "b$it" }.toSet() + (1..6).map { "c$it" }.toSet(), moved(plan))
+    }
+
+    @Test
+    fun whatLiesAcrossBothColumnsBelowThemMakesRoomOnlyWhenItHasTo() {
+        article()
+        box("rule", 72f, 372f, 523f, 372.5f)
+        line("note", 9, 386f, 72f, 523f, 9f)
+        // The left column ends at 320, the right one at 348, and the rule is 22 points below
+        // that. With one line more – and with two – the left column still ends no nearer to
+        // the rule than the right one does: nothing below both has to move.
+        val column = (1..5).map { "l2_$it" }.toSet() + (1..4).map { "l3_$it" }.toSet()
+        val one = plan(1, 7)
+        assertTrue(one.columns)
+        assertEquals(14f, one.shift, 0.001f)
+        assertEquals(column, moved(one))
+        assertEquals(column, moved(plan(1, 8)))
+        // With three lines more it would end 8 points above the rule: rule and note go down
+        // with it, as far as the column does. The other column stays.
+        val three = plan(1, 9)
+        assertEquals(42f, three.shift, 0.001f)
+        assertEquals(column + setOf("rule", "note"), moved(three))
+    }
+
+    @Test
+    fun aThinRuleBelowBothColumnsIsNotPulledUpThroughTheOtherColumn() {
+        article()
+        // half a point thick: 77 points up it would lie between two lines of the right-hand
+        // column, touching neither by more than a hair
+        box("rule", 72f, 372f, 523f, 372.5f)
+        line("note", 9, 386f, 72f, 523f, 9f)
+        val plan = plan(1, 1)
+        assertTrue(plan.columns)
+        assertEquals(-70f, plan.shift, 0.001f)
+        assertEquals((1..5).map { "l2_$it" }.toSet() + (1..4).map { "l3_$it" }.toSet(), moved(plan))
+    }
+
+    @Test
+    fun whatLiesAcrossBothColumnsComesUpWhileItKeepsItsDistanceToTheOtherColumn() {
+        // the left column is the longer one here, and the rule is where it is because of it
+        line("title", 0, 80f, 72f, 300f, 16f)
+        paragraph("l1_", 1, 110f, 6, 72f, 285f)
+        paragraph("l2_", 2, 201f, 8, 72f, 285f)   // ends at 299
+        paragraph("r1_", 5, 110f, 8, 310f, 523f)  // ends at 208
+        box("rule", 72f, 322f, 523f, 322.5f)
+        line("note", 9, 336f, 72f, 523f, 9f)
+        // two lines less on the left: the rule comes up 28 and is still far below the right column
+        val two = plan(1, 4)
+        assertTrue(two.columns)
+        assertEquals((1..8).map { "l2_$it" }.toSet() + setOf("rule", "note"), moved(two))
+        // the whole paragraph gone: the left column would end at 208 like the right one, and
+        // the rule keeps the distance it had to the column that was the longer one
+        assertEquals((1..8).map { "l2_$it" }.toSet() + setOf("rule", "note"), moved(plan(1, 0)))
+    }
+
+    @Test
+    fun comingUpInColumnsStopsAtWhatStays() {
+        article()
+        // the note lies right under the longer right-hand column (which ends at 348)
+        line("note", 9, 364f, 72f, 523f, 9f)
+        val plan = plan(1, 3)
+        assertTrue(plan.columns)
+        assertEquals(-42f, plan.shift, 0.001f)
+        assertTrue(moved(plan).containsAll((1..5).map { "l2_$it" } + (1..4).map { "l3_$it" }))
+        assertFalse("42 points up it would stand in the other column", "note" in moved(plan))
+    }
+
+    @Test
+    fun comingUpInColumnsAParagraphIsNotPulledApartAndWhatFollowsItKeepsItsDistance() {
+        article()
+        // a note of two lines under both columns: its first line would stand in the other
+        // column, its short second line would not; nor would the line that follows it
+        line("note1", 9, 364f, 72f, 523f, 9f)
+        line("note2", 9, 376f, 72f, 200f, 9f)
+        line("tail", 10, 400f, 72f, 285f)
+        val plan = plan(1, 3)
+        assertTrue(plan.columns)
+        assertEquals(-42f, plan.shift, 0.001f)
+        assertEquals((1..5).map { "l2_$it" }.toSet() + (1..4).map { "l3_$it" }.toSet(), moved(plan))
+    }
+
+    @Test
+    fun goingDownInColumnsIntoWhatStaysIsRefused() {
+        article()
+        // something every page has stands under the left column, well above the last line of the page
+        line("foot", 9, 424f, 72f, 200f, 9f).furniture = true
+        // l3 ends at 320: seven more lines bring it to 418, into the line at the foot
+        assertEquals(FlowRefusal.COLUMN_FULL, refusal(1, 13))
+        // five more lines do not reach it
+        assertEquals(70f, plan(1, 11).shift, 0.001f)
+    }
+
+    @Test
+    fun aFullColumnIsRefused() {
+        article()
+        paragraph("l4_", 4, 590f, 14, 72f, 285f) // down to 772
+        assertEquals(FlowRefusal.COLUMN_FULL, refusal(1, 7))
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Pictures and frames
+    // ---------------------------------------------------------------------------------------------
+
+    @Test
+    fun textBesideAPictureMovesAndThePictureStays() {
+        paragraph("a", 1, 110f, 3, 72f, 340f)
+        paragraph("b", 2, 160f, 4, 72f, 340f)   // ends at 202
+        picture("picture", 363f, 100f, 523f, 280f)
+        paragraph("c", 3, 320f, 3)               // across the page, 32 points below the picture
+        // One line more: the text beside the picture goes down and still ends far above the
+        // picture's foot. What is below the picture is where it is because of the picture,
+        // and has no reason to move.
+        val one = plan(1, 4)
+        assertTrue(one.columns)
+        assertEquals(14f, one.shift, 0.001f)
+        assertEquals(setOf("b1", "b2", "b3", "b4"), moved(one))
+        // Eight lines more and the text beside the picture ends below it: now the paragraph
+        // across the page has to make room.
+        val eight = plan(1, 11)
+        assertEquals(112f, eight.shift, 0.001f)
+        assertEquals(setOf("b1", "b2", "b3", "b4", "c1", "c2", "c3"), moved(eight))
+    }
+
+    @Test
+    fun comingUpBesideAPictureTheTextBelowThePictureStaysWhereItIs() {
+        paragraph("a", 1, 110f, 6, 72f, 340f)   // ends at 180
+        paragraph("b", 2, 201f, 4, 72f, 340f)
+        picture("picture", 363f, 100f, 523f, 290f)
+        paragraph("c", 3, 330f, 3)               // across the page, 32 points below the picture
+        paragraph("d", 4, 420f, 2)
+        // five lines less: b comes up; c would stand on the picture, and d follows c
+        val plan = plan(1, 1)
+        assertTrue(plan.columns)
+        assertEquals(-70f, plan.shift, 0.001f)
+        assertEquals(setOf("b1", "b2", "b3", "b4"), moved(plan))
+        // One line less: c could come up without touching the picture, but it would stand
+        // nearer to it than it did. It is where it is because of the picture – the text
+        // beside the picture ends far above – so it stays.
+        assertEquals(setOf("b1", "b2", "b3", "b4"), moved(plan(1, 5)))
+    }
+
+    @Test
+    fun comingUpBesideAPictureTheTextBelowItComesAlongWhereItFollowedTheText() {
+        paragraph("a", 1, 110f, 6, 72f, 340f)   // ends at 180
+        paragraph("b", 2, 201f, 8, 72f, 340f)   // ends at 299, below the picture
+        picture("picture", 363f, 100f, 523f, 250f)
+        paragraph("c", 3, 320f, 3)               // across the page, a paragraph's space below b
+        val all = (1..8).map { "b$it" }.toSet() + setOf("c1", "c2", "c3")
+        // two lines less: c comes up with b and still stands 34 points below the picture
+        val two = plan(1, 4)
+        assertTrue(two.columns)
+        assertEquals(-28f, two.shift, 0.001f)
+        assertEquals(all, moved(two))
+        // four lines less: it would stand 6 points below the picture, nearer than it stood
+        // to the text above it – it stays, and the text beside the picture comes up alone
+        assertEquals((1..8).map { "b$it" }.toSet(), moved(plan(1, 2)))
+    }
+
+    @Test
+    fun textOnAPictureThatLiesAcrossTheCutIsLeftAlone() {
+        picture("picture", 60f, 100f, 540f, 300f)
+        paragraph("a", 1, 130f, 2, 80f, 500f)
+        paragraph("b", 2, 180f, 2, 80f, 500f)
+        assertEquals(FlowRefusal.ENTANGLED, refusal(1, 3))
+    }
+
+    @Test
+    fun aPictureBelowTheParagraphMovesLikeText() {
+        paragraph("a", 1, 110f, 2)
+        picture("picture", 72f, 150f, 300f, 250f)
+        line("caption", 2, 264f, 72f, 300f, 9f)
+        val plan = plan(1, 3)
+        assertEquals(setOf("picture", "caption"), moved(plan))
+        assertFalse(plan.columns)
+    }
+
+    @Test
+    fun aFrameAroundTheParagraphAndWhatFollowsItGrows() {
+        box("panel", 72f, 96f, 523f, 180f)
+        paragraph("a", 1, 112f, 2, 84f, 511f)
+        line("bank", 2, 160f, 84f, 300f)
+        paragraph("after", 3, 210f, 2)
+        val plan = plan(1, 3)
+        assertEquals(setOf("bank", "after1", "after2"), moved(plan))
+        assertEquals(setOf("panel"), stretched(plan))
+        // and gets shorter with it
+        val shorter = plan(1, 1)
+        assertEquals(-14f, shorter.shift, 0.001f)
+        assertEquals(setOf("panel"), stretched(shorter))
+    }
+
+    @Test
+    fun aFrameWithRoundedCornersGrowsBetweenItsCornersOnly() {
+        box("panel", 72f, 96f, 523f, 180f, slanted = floatArrayOf(96f, 102f, 174f, 180f))
+        paragraph("a", 1, 112f, 2, 84f, 511f)
+        line("bank", 2, 160f, 84f, 300f)
+        assertEquals(setOf("panel"), stretched(plan(1, 3)))
+    }
+
+    @Test
+    fun aShapeThatIsNotStraightWhereItWouldBeCutIsTreatedAsAPicture() {
+        // an oval around the paragraph and the line below it: it cannot be made longer
+        box("oval", 72f, 96f, 523f, 180f, slanted = floatArrayOf(96f, 180f))
+        paragraph("a", 1, 112f, 2, 84f, 511f)
+        line("inside", 2, 160f, 84f, 300f)
+        assertEquals(FlowRefusal.ENTANGLED, refusal(1, 3))
+    }
+
+    @Test
+    fun aFrameThatWouldReachBelowThePartOfThePageThatIsInUseIsRefused() {
+        box("panel", 72f, 96f, 523f, 770f)
+        paragraph("a", 1, 112f, 2, 84f, 511f)
+        line("bank", 2, 160f, 84f, 300f)
+        assertEquals(FlowRefusal.FRAME_FULL, refusal(1, 3))
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // What is in the way
+    // ---------------------------------------------------------------------------------------------
+
+    @Test
+    fun otherTextAcrossTheLastLineOfTheParagraphIsRefused() {
+        paragraph("a", 1, 110f, 2, 72f, 300f)
+        // a paragraph that begins beside the second line and overlaps the first sideways
+        paragraph("x", 2, 117f, 3, 250f, 523f)
+        assertEquals(FlowRefusal.ENTANGLED, refusal(1, 3))
+    }
+
+    @Test
+    fun whatCannotMoveAndIsWhereTheLongerParagraphWouldGoIsRefused() {
+        paragraph("a", 1, 110f, 2)
+        line("stamp", 9, 150f, 72f, 200f, 9f).furniture = true
+        paragraph("b", 2, 180f, 2)
+        assertEquals(FlowRefusal.ENTANGLED, refusal(1, 4))
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // A page that takes in what the page before it could not hold
+    // ---------------------------------------------------------------------------------------------
+
+    @Test
+    fun aPageThatTakesInLinesMovesItsTextDownAndPassesOnWhatNoLongerFits() {
+        line("head", 9, 36f, 72f, 250f, 9f).furniture = true
+        paragraph("a", 1, 72f, 3)
+        paragraph("b", 2, 730f, 4)
+        line("page number", 8, 806f, 280f, 315f, 9f).furniture = true
+        val plan = FlowPlanner.planIncoming(page(), 60f, 28f)
+        assertEquals(28f, plan.shift, 0.001f)
+        assertEquals(setOf("a1", "a2", "a3", "b1", "b2", "b3", "b4"), moved(plan))
+        assertEquals(setOf("b3", "b4"), overflow(plan))
+    }
+}

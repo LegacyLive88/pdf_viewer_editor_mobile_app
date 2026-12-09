@@ -195,7 +195,70 @@ class ParagraphEditResult internal constructor(
     val overflowed: Boolean,
     /** Number of lines the new text was laid out in. */
     val lineCount: Int,
+    /** What became of what is below the paragraph. */
+    val flow: TextFlow = TextFlow.NOT_NEEDED,
+    /** Why what is below the paragraph was left where it is; null unless [flow] is [TextFlow.LEFT_IN_PLACE]. */
+    val flowObstacle: FlowObstacle? = null,
+    /**
+     * How far what is below the paragraph was moved, in points down the page as displayed
+     * (negative: up). 0 unless [flow] is [TextFlow.MOVED].
+     */
+    val movedBy: Float = 0f,
 )
+
+/** What became of the things below a paragraph whose text was changed; see [PdfSession.replaceParagraph]. */
+enum class TextFlow {
+    /**
+     * Nothing had to move: the paragraph takes up as many lines as before, or nothing is
+     * below it that its new length makes a difference to.
+     */
+    NOT_NEEDED,
+
+    /** What is below the paragraph was moved down or up by as much as the paragraph became longer or shorter. */
+    MOVED,
+
+    /**
+     * The paragraph was changed in the room it had and everything else is where it was;
+     * [ParagraphEditResult.flowObstacle] says why.
+     */
+    LEFT_IN_PLACE,
+}
+
+/** Why the things below an edited paragraph were not moved. */
+enum class FlowObstacle {
+    /** The caller asked for the paragraph to be changed in place. */
+    SWITCHED_OFF,
+
+    /**
+     * The paragraph is not part of the text that runs down the page: a running head or foot,
+     * a page number, text written at an angle.
+     */
+    NOT_BODY_TEXT,
+
+    /**
+     * Things on the page overlap in a way that leaves no clean line between what would move
+     * and what would stay.
+     */
+    ENTANGLED,
+
+    /** The paragraph is in a column, or beside something, with no room left below it. */
+    COLUMN_FULL,
+
+    /** The paragraph is in a frame or table that would have to grow past what is below or around it. */
+    FRAME_FULL,
+
+    /** The page has no room for what would have to move down. */
+    PAGE_FULL,
+
+    /** The page's content is put together in a way that does not allow parts of it to be moved safely. */
+    PAGE_LAYOUT,
+
+    /** Things would have to move further than can be trusted to look right. */
+    TOO_FAR,
+
+    /** Moving was tried and its result did not pass the checks; it was taken back. */
+    FAILED,
+}
 
 /** What the document allows, derived from encryption and permission flags. */
 class DocumentCapabilities internal constructor(
