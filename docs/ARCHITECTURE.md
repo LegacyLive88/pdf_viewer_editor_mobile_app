@@ -53,7 +53,12 @@ that reads or changes the *content* of a PDF is done by an engine module that ha
 
 1. **Open.** The app is given a `content://` URI (file picker, "Open with", "Share to"). It
    copies the document into its private cache – PDF libraries need a real, seekable file, and
-   many providers only offer streams – and remembers whether the URI can be written.
+   many providers only offer streams – and remembers whether the URI can be written. Every
+   open gets a working folder of its own (`cache/documents/doc-…`), which goes when the
+   document is closed. Folders that an earlier run of the app left behind are removed at the
+   next open; those made in the current run are never touched by anyone but their owner,
+   because another screen of the app may be working in one (FEATURES.md → Opening and
+   viewing).
 2. **Show.** `PlatformRasterizer` opens the copy and the first page appears. Sizes of the other
    pages are measured in the background; until a page has been measured it is taken to be as
    large as the first. Drawing does not wait for that, so whatever is worked out for a page
