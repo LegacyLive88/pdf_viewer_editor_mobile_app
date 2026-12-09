@@ -532,7 +532,7 @@ and the tests of editing whose edits now move text
 (`theSaveVerifierAcceptsACleanEditAndRejectsOneThatChangesSomethingElse`,
 `feature6_doubleTapOpensTheParagraphEditorAndSavingRewritesTheFile`,
 `aDocumentOpenedThroughAContentUriIsEditedInPlaceThroughItsProvider`) have passed on
-Android 14 against a debug build; Android 7.0 and 16 follow. The whole suite on all three
+Android 7.0, 14 and 16 against a debug build: 5 of 5 on each. The whole suite on all three
 emulators, against the signed APK, is part of releasing 1.2.0 and has not been done yet.
 
 It has **not** been run on a physical phone, and not on the versions in between. The runs on
