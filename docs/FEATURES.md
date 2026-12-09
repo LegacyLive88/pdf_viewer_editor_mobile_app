@@ -29,6 +29,11 @@ shown as one continuous vertical strip; the title bar shows the file name and "P
 **Decisions**
 - Pages are drawn by Android's `PdfRenderer`. No renderer is bundled.
 - The app works on a private copy of the document (see ARCHITECTURE.md → life cycle).
+- **A working copy is removed by the document it belongs to, when that is closed – and by
+  nobody else while the app runs.** What an earlier run left behind (Android ended the app
+  with a document open) is removed when the next document is opened. Working copies made in
+  the current run are left alone then, whoever made them: one of them may belong to another
+  screen of the app (`DocumentViewModel.cleanOldWorkDirs`).
 - The app requests **no permissions**. It only ever sees files the user picks or another app
   hands over, and it never goes online.
 - One document at a time (`singleTask`). Opening another replaces the current one; nothing is
@@ -78,6 +83,16 @@ shown as one continuous vertical strip; the title bar shows the file name and "P
 
 **Assumptions**
 - The device has enough free cache space for a copy of the document (two after the first edit).
+- **Android keeps to one screen for this app** (`singleTask`), with one exception that is
+  known: a request to view a PDF that also asks for the app's screens to be cleared away
+  first. On Android 7 the screen that is about to go is handed that request too and begins
+  to open the document, while the new screen opens it as well; for a moment there are two.
+  Nothing in the app relies on there being only one: each screen has its own document and
+  its own working copy. Seen on the Android 7 emulator, in the log of a test that opened
+  documents that way; what newer versions do in that case has not been looked into.
+- A working copy that the app could not remove when its document was closed (the app was
+  ended first) stays until a document is opened in a later run. That can be as large as the
+  document, twice over; Android may clear the app's cache itself when the device runs short.
 - What the renderer draws is **measured on the device**, not looked up by Android version –
   the renderer is a system component that is updated on its own. Once per run the app renders
   a tiny PDF it carries in code (`AnnotationProbe`: six black squares on a white page, each
@@ -118,6 +133,9 @@ shown as one continuous vertical strip; the title bar shows the file name and "P
   turned out different; what is tapped on the page is taken for the right spot, and a
   highlight is stored on the words it is shown on, before the page has been measured and
   after. The same where the renderer counts a page in other units than the engine.
+- Working copies: gone when their document is closed or replaced; what an earlier run left
+  behind is removed; a document keeps its working copy – and goes on saving – when another
+  screen of the app opens a document, whichever of the two opens first.
 
 **Tested today**
 - engine `ExtractionTest`: `basicDocumentIsSegmentedIntoItsParagraphs`,
@@ -134,7 +152,12 @@ shown as one continuous vertical strip; the title bar shows the file name and "P
   been measured and another after, and the highlight in the user's file is on those words),
   `whereTheRendererCountsAPageInOtherUnitsTapsAndHighlightsAreConverted` (a renderer that
   counts every page twice as large: taps and highlights are converted once a page has been
-  measured, and the screen is told to draw again although no page moved)
+  measured, and the screen is told to draw again although no page moved),
+  `workingCopiesAnEarlierRunLeftBehindAreRemovedWhenADocumentOpens`,
+  `aDocumentKeepsItsWorkingCopyWhenAnotherScreenOfTheAppOpensOne` (two screens' worth of app
+  state side by side: the second opens a document and the first one's working copy is still
+  there, a highlight made in the first is saved into its user's file; then the first opens
+  another document, and the second's working copy stays while the one that was closed goes)
 - app `PdfPagesViewTest`: `pagesAreStackedAtFullWidthAndTheFirstOneIsVisible`,
   `visiblePagesAndTheNextOneAreRenderedAtTheWidthOfTheView`,
   `aRequestThatIsCancelledAndReplacedIsNotMistakenForItsReplacement`, `scrollingStopsAtTheEndsAndReportsThePage`,
@@ -187,7 +210,8 @@ shown as one continuous vertical strip; the title bar shows the file name and "P
   `turningThePhoneKeepsTheDocumentAndThePlaceInIt`
 - **Not automated:** the system file picker and "Open with" from other apps (they belong to
   the system); return after process death (checked by hand, see TESTING.md); behaviour under
-  memory pressure.
+  memory pressure; two screens of the app on a device (the app test puts two sets of app
+  state side by side instead, which is what two screens come to).
 
 > **Regression note.** The first on-device run on Android 7.0 crashed in native code when a
 > document was opened after another file had *failed* to open. It is a defect of that Android
@@ -243,6 +267,20 @@ shown as one continuous vertical strip; the title bar shows the file name and "P
 > hold the measuring back (`DocumentViewModel.holdMeasuring`, a switch for tests), so that the
 > order that went wrong is the order every time. Each of the four was run against the old
 > code and failed there.
+
+> **Regression note.** Up to version 1.0.1, opening a document removed every working copy
+> in the app's storage but its own – on the understanding that nothing else could be there
+> but what an earlier run had left behind. That holds while the app has one screen. On
+> Android 7 it can have two for a moment (see Assumptions), and then the screen that opened
+> its document second took the working copy of the first away from under it. In the case
+> that is known, the first is the screen about to go, and no harm has been seen from it. But
+> a document whose file is gone cannot save an edit, and which screen loses its file should
+> not depend on which came first. Found by reading the log of a device test that opened
+> documents with such a request (the test was changed for other reasons, see TESTING.md →
+> Device tests). Guarded by
+> `DocumentViewModelTest.aDocumentKeepsItsWorkingCopyWhenAnotherScreenOfTheAppOpensOne`,
+> which fails against the old code ("the working copy of the document that was open first
+> is still there"), and `workingCopiesAnEarlierRunLeftBehindAreRemovedWhenADocumentOpens`.
 
 > **Regression note.** The first on-device rotation test (Android 16) found that turning the
 > phone left the end of the previous page showing above the page being read: the place was
@@ -1238,7 +1276,7 @@ wherever the page is tapped, as often as wanted.
   square lies. The answer is a share of the signature: 0 % is exactly as expected, 100 % is
   "not there", more is "something else is there". **30 % is the most that still counts as
   shown** – in plain words, nearly a third of the ink may be missing or misplaced.
-  A signature that is drawn as it should be measures 10 % or less with Android's renderer
+  A signature that is drawn as it should be measures 11 % or less with Android's renderer
   on the versions tested, and 14 % or less with the three desktop renderers of the
   cross-check. A signature with a third of it hidden measures 33 % or more; one that is
   mirrored, upside down, in another size or a couple of points off measures far more
@@ -1251,10 +1289,10 @@ wherever the page is tapped, as often as wanted.
 - **Where the phone draws the page, not only where the file says.** Android's renderer
   counts the size of a page in whole points. A4 is 595.28 × 841.89 points; Android calls it
   595 × 841. Android 7 draws the page true to size all the same and leaves the fraction off
-  the edge. Android 14 draws it fitted into those whole points: everything a fraction of a
-  percent smaller, which in the bottom right corner of the page is most of a point up and
-  to the left of where the file says. Nobody sees that on a screen. A check
-  that looks at eight pixels to the point does: it is seven pixels, in the corner where
+  the edge. Android 14 and 16 draw it fitted into those whole points: everything a fraction
+  of a percent smaller, which in the bottom right corner of the page is most of a point up
+  and to the left of where the file says. Nobody sees that on a screen. A check that looks
+  at eight pixels to the point does: it is seven pixels, in the corner where
   signatures go. Which way a given phone draws cannot be asked of it, so the check looks in
   both places – fitted into the size the renderer reports, and true to size – and a
   signature found in either is shown. It is measured in both every time, and the place
@@ -1334,9 +1372,11 @@ wherever the page is tapped, as often as wanted.
 - **The check costs time**: the page is drawn four times (twice whole, twice the part with
   the signature) and compared, on a page whose size is not whole points in two places. On
   the emulators used for testing – which run without hardware acceleration and are many
-  times slower than a phone – placing a signature took 3.7 seconds on average on Android 7
-  (at most 10.8) and 5.9 seconds on Android 14 (at most 13.5). No real phone has been timed
-  (see "Not automated").
+  times slower than a phone – placing a signature took 2.3 seconds on average on Android 7
+  (at most 5.7), 3.5 on Android 14 (at most 6.3) and 3.7 on Android 16 (at most 7.4). From
+  one run of the suite to the next the averages have moved by a few tenths of a second, and
+  a single placement has taken as long as 12 seconds. No real phone has been timed (see
+  "Not automated").
 
 **Should be tested**
 - The engine: the picture is where it was asked for, in its proportions, whole on the page,
@@ -1533,6 +1573,75 @@ wherever the page is tapped, as often as wanted.
 > (a thin-pen signature two pixels from the other place: 17 % there, 4 % where it is) and
 > on devices by `theSaveVerifierSees…`, whose rule that honest signatures stay under three
 > quarters of the limit is what failed.
+
+---
+
+## Messages
+
+Not one of the numbered features either; every one of them speaks through these.
+
+**What it does.** What the app has to say – "Copied", "Added 3 pages after page 2", why
+something was not done – is shown for a few seconds as a bar of text just above the tools at
+the bottom of the screen. Where there is something to take back, the bar has an **Undo**
+button.
+
+**Decisions**
+- **A message is shown whole**, on up to eight lines. Android's message bar, left to itself,
+  cuts a text off after two; and the last sentence is often the one that matters ("Nothing
+  was placed.").
+- **How long it stays goes by how much there is to read**: a moment for a short
+  confirmation ("Copied"), six seconds for whatever explains something or offers Undo, ten
+  for a text of more than 120 characters.
+- **A message lies above the bars, not on them – and stays above them when they grow.**
+  Switching Select or Sign on brings a line of instructions up above the tools ("Tap the
+  first word…", "Tap where your signature should go…"), and a message may be showing at
+  that moment: the notice a document opens with stays for six to ten seconds, and tapping
+  Sign straight after opening a form is what Sign is for. The message is tied to the bars
+  and moves up with them. With the tools hidden there is nothing to stay clear of, and it
+  lies at the bottom of the screen.
+- **One at a time.** A new message takes the place of the one that is showing.
+
+**Assumptions**
+- Eight lines hold every text the app has. The longest have been read whole on a phone of
+  ordinary width, on a narrow one (320 dp) and in large print (see the tests); a text that
+  needed more than eight lines would lose its end.
+- A message is never the only way to what it offers: Undo is in the tool bar as well.
+- Nobody needs a message for longer than it stays. Nothing is logged for the user to read
+  later; what matters beyond the moment is on the screen in another form (the banner for a
+  document that cannot be written to, the title bar, the page itself).
+
+**Should be tested**
+- Each long message whole – every character laid out, no ellipsis, all lines inside the bar –
+  on an ordinary phone, a narrow one and in large print.
+- A message clear of the tools and of the line of instructions: when it appears, and when
+  the instructions come up below it while it is showing, for Select and for Sign.
+- How long each kind stays; that Undo in a message does what Undo in the tool bar does.
+
+**Tested today**
+- device: `aMessageMovesUpWhenInstructionsComeUpBelowIt` – a form is opened, and while its
+  notice is showing Select is tapped, then (the document opened afresh) Sign: each time the
+  message bar, read from the screen's own layout, lies clear of the instructions.
+- device: `theToolsFitOnANarrowPhoneAndInAnotherTextSize` – the notice and the warning for a
+  signature under a stamp are whole at 360 dp, at 320 dp and at 360 dp in large print, and
+  the notice is clear of the instructions when Sign is tapped under it.
+- device: `aSignatureUnderSomethingThisDeviceDoesNotShowComesWithAWarningOrIsNotPlaced` (the
+  warning whole on the device's own display),
+  `deleteThisPageRemovesThePageOnTheScreenAndUndoBringsItBack` (Undo from the message).
+- **Not automated:** how long a message stays (the three durations are fixed values in
+  `MainActivity`; no test holds a stopwatch); messages read out by TalkBack; a message while
+  the tools are hidden.
+
+> **Regression note.** Up to version 1.0.1, a message that was showing when Select was
+> switched on covered the line of instructions that came up underneath it, for as long as it
+> stayed: the message was put above the bars as they were when it appeared, and stayed
+> there when the bars grew. With Sign, new in 1.1, it would have been the usual case – a
+> filled-in form opens with a notice that stays six to ten seconds, and the next tap is
+> Sign. Found in the screenshots of a device test that was being rewritten for another
+> reason; every test up to then had asked whether a message was whole, none where it lay.
+> Guarded by `aMessageMovesUpWhenInstructionsComeUpBelowIt`, which fails against the build
+> before the change ("the message reaches from 1374 down to 1615 and covers what begins at
+> 1533"). The earlier fault of the same bar – texts cut off after two lines – is described
+> under Sign.
 
 ---
 

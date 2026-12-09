@@ -414,6 +414,52 @@ class DocumentViewModelTest {
     }
 
     @Test
+    fun workingCopiesAnEarlierRunLeftBehindAreRemovedWhenADocumentOpens() {
+        val left = File(File(app.cacheDir, "documents"), "doc-12345")
+        assertTrue(left.mkdirs())
+        File(left, "original.pdf").writeText("what was open when the app was killed")
+        open("basic.pdf")
+        assertFalse("what an earlier run left behind is gone", left.exists())
+        assertEquals("the working copy of the open document is all there is", 1, File(app.cacheDir, "documents").listFiles()!!.size)
+    }
+
+    @Test
+    fun aDocumentKeepsItsWorkingCopyWhenAnotherScreenOfTheAppOpensOne() {
+        // Android keeps to one screen for this app, with one exception that is known: a
+        // request to view a PDF that also asks for the app's screens to be cleared away first.
+        // On Android 7 the screen that is about to go is handed that request as well and begins
+        // to open the document, while the new screen opens it too. Each has its working copy,
+        // and neither may take the other's for something an earlier run left behind.
+        open("basic.pdf")
+        val original = file.readBytes()
+        val documents = File(app.cacheDir, "documents")
+        val mine = documents.listFiles()!!.single()
+        val other = DocumentViewModel(app, FakeRasterizer.Factory(), reloadVerifier, Dispatchers.IO)
+        try {
+            other.open(Uri.fromFile(fixture("rotated.pdf")), persist = false)
+            awaitMain("the other screen's document ready") { other.state.value.phase == Phase.READY && other.state.value.textReady }
+            assertTrue("the working copy of the document that was open first is still there", File(mine, "original.pdf").exists())
+            assertEquals("each screen has its own", 2, documents.listFiles()!!.size)
+            val theirs = documents.listFiles()!!.single { it != mine }
+
+            // The document that was open first goes on working: a highlight is saved into its file.
+            select(0, "Sales", "trend")
+            vm.highlightSelection()
+            awaitMain("saved") { !vm.state.value.working && vm.state.value.markupVersion > 0 }
+            awaitMain("written back") { file.length() > original.size }
+            inspect(file) { s -> assertEquals(1, s.markups(0).size) }
+
+            // And the other way round: the first screen opens another document, and the
+            // working copy of the other screen stays.
+            open("page_tree.pdf")
+            assertTrue("the other screen's working copy is still there", File(theirs, "original.pdf").exists())
+            awaitMain("the working copy of the document that was closed has gone") { !mine.exists() }
+        } finally {
+            other.closeDocument()
+        }
+    }
+
+    @Test
     fun removeHighlightTrimsAndWithoutAHighlightSaysSo() {
         open("basic.pdf")
         select(0, "Sales", "trend")

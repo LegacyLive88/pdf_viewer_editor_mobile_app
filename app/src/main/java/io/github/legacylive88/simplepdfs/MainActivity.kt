@@ -520,7 +520,13 @@ class MainActivity : AppCompatActivity(), PdfPagesView.Listener {
         // cut off after two lines, which is what a message bar does when left to itself.
         bar.setTextMaxLines(MESSAGE_LINES)
         if (undoable) bar.setAction(R.string.action_undo_short) { vm.undo() }
-        if (b.bottomArea.isVisible) bar.anchorView = b.bottomArea
+        if (b.bottomArea.isVisible) {
+            bar.anchorView = b.bottomArea
+            // The bars below a message change while it is showing: switching Select or Sign on
+            // brings a strip of instructions up above the tools. The message stays on top of
+            // the bars; left where it was put, it would cover the instructions.
+            bar.isAnchorViewLayoutListenerEnabled = true
+        }
         bar.show()
     }
 

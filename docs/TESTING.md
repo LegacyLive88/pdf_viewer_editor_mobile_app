@@ -10,7 +10,7 @@ There are four layers. Each catches things the others cannot.
 | Device tests | The real app on real Android: platform renderer, touch input, the file on disk | `./gradlew :app:connectedDebugAndroidTest` | emulator or phone |
 
 Everything except the device tests runs on any machine with a JDK, in about two minutes:
-160 engine tests and 150 app tests.
+160 engine tests and 152 app tests.
 
 ```bash
 ./gradlew :pdfcore:testDebugUnitTest :app:testDebugUnitTest
@@ -73,7 +73,7 @@ every fixture (dates, identifiers); to rebuild only some, call their functions, 
 
 | Class | Tests | Covers |
 |---|---|---|
-| `DocumentViewModelTest` | 47 | opening, pages that are tapped before they have been measured, a renderer that counts pages in other units than the engine, the select gesture, copy/highlight/remove, paragraph editing, undo, deleting pages, adding a PDF, save copy and share (whole, some pages, after something was taken out), "Save as…", read-only sources, error messages, the notice for content that cannot be shown, a choice that arrives while the document is still being re-opened |
+| `DocumentViewModelTest` | 49 | opening, working copies (what an earlier run left behind; a document's own while another screen of the app opens one), pages that are tapped before they have been measured, a renderer that counts pages in other units than the engine, the select gesture, copy/highlight/remove, paragraph editing, undo, deleting pages, adding a PDF, save copy and share (whole, some pages, after something was taken out), "Save as…", read-only sources, error messages, the notice for content that cannot be shown, a choice that arrives while the document is still being re-opened |
 | `PageRangeTest` | 3 | what counts as "pages X to Y" (digits of any script, order, limits) and how copies are named (plain JUnit) |
 | `DocumentSourceTest` | 9 | writing only the tail vs the whole file, cutting the end off for an undo, read-only detection, recent documents |
 | `SigningTest` | 16 | Sign from the first use to removing the signature: choosing a picture, errors, the tap, the user's file, sizes and placing again, warnings for what lies on top, refusals, read-only and protected documents, keeping the signature between sessions |
@@ -178,10 +178,12 @@ furthest off in each group.
 |---|---|---|---|---|---|
 | Android 7.0 (API 24) | 5.6 % | 7.4 % | 6.8 % | none of 200 | true to size |
 | Android 14 (API 34) | 6.1 % | 9.8 % | 6.8 % | none of 200 | fitted into whole points |
+| Android 16 (API 36) | 6.2 % | 10.8 % | 6.9 % | none of 200 | fitted into whole points |
 
-The last column is why the check looks in two places (FEATURES.md → Sign, "Where the phone
-draws the page"): the two versions lay out an A4 page differently, by up to seven pixels of
-this check.
+(Release 1.1.0, the runs listed under "Where the suite has been run".) The last column is
+why the check looks in two places (FEATURES.md → Sign, "Where the phone draws the page"):
+Android 7 lays out an A4 page differently from the other two, by up to seven pixels of this
+check.
 
 **Dishonest ones.** The same device test pairs a file with a claim that is not true of it,
 and `RenderComparisonTest` makes drawings that are wrong in smaller ways – a thin-pen
@@ -189,15 +191,20 @@ signature moved by a thirtieth of its width or a tenth of its height, a fifth la
 smaller, somebody else's signature, a third of it hidden – and requires each to measure
 more than 37 %.
 
-| What the check is told about the file | Android 7.0 | Android 14 |
-|---|---|---|
-| the picture, where it is (the honest case, for comparison) | 1.0 % | 1.0 % |
-| the picture, somewhere it is not | 100 % | 100 % |
-| the same picture mirrored | 190 % | 190 % |
-| the same picture upside down | 190 % | 190 % |
-| another picture | 88 % | 88 % |
-| a picture, where none was placed | 100 % | 100 % |
-| the picture, when half of it is hidden under something | 47 % | 47 % |
+| What the check is told about the file | Android 7.0 | Android 14 | Android 16 |
+|---|---|---|---|
+| the picture, where it is (the honest case, for comparison) | 1.0 % | 1.0 % | 1.0 % |
+| the picture, somewhere it is not | 100 % | 100 % | 100 % |
+| the same picture mirrored | 190 % | 190 % | 190 % |
+| the same picture upside down | 190 % | 190 % | 190 % |
+| another picture | 88 % | 88 % | 88 % |
+| a picture, where none was placed | 100 % | 100 % | 100 % |
+| the picture, when half of it is hidden under something | 47 % | 47 % | 47 % |
+
+One more line of the same test differs by design. A signature placed under a filled-in form
+field is kept where the device does not draw the field (Android 7 and 14: placed, measured
+1.9 % on both, with a warning that other apps may show the field on top) and refused where
+it does (Android 16: 100 %, "would not show").
 
 So honest drawings stay under half of the limit, and what is plainly wrong is far above
 it. In between, the scale means what it says – the share of the picture that is missing or
@@ -229,7 +236,7 @@ deleted page at all – it would have reported "gone" for a page that was plainl
 
 ## 4. Device tests (`app/src/androidTest`)
 
-`ViewerDeviceTest` (37 tests) launches the real activity through an "Open with" intent, sends
+`ViewerDeviceTest` (38 tests) launches the real activity through an "Open with" intent, sends
 real touch events and checks pixels on screen, the clipboard and the file on disk. Screenshots
 of the key moments are written to the app's `files/device-test-screens/`.
 
@@ -276,7 +283,31 @@ Notes:
   `files/device-test-screens/measurements.txt` (and to the log under the tag
   `SimplePdfsTest`), so that a limit can be compared with what devices really do.
 - One test makes the screen narrower and the text larger (`wm density`, `font_scale`) to see
-  whether the bars still fit, and puts both back when it is done – also when it fails.
+  whether the bars still fit, and puts both back when it is done – also when it fails. It
+  keeps one screen of the app in front throughout: the display is changed underneath it, as
+  when its owner changes the display size in the settings and comes back, and for each
+  display the document is opened in that screen afresh, the way Android does it when a PDF
+  is opened with the app while the app is already running. Done the obvious way – close the
+  document, change the display, open the next – the test failed on the Android 7 emulator
+  in two runs out of three, with `Activity never becomes requested state "[DESTROYED]"`. Every
+  change of the display makes the home screen start afresh, and Android 7 stops and destroys
+  a screen that was closed only once the screen behind it has been drawn. The home screen,
+  covered by the app while it was still starting, was then not drawn for over a minute; the
+  test tools give up after 45 seconds. The app had done its part at once: the log shows its
+  screen paused within 30 ms of the request, and stopped and destroyed within a second of
+  the home screen being reported as displayed at last.
+- Whether a word is drawn where it should be is read from the darkest pixel along it. The
+  first version of that check took the average over squares of five by five pixels at nine
+  spots. The strokes of small print are two or three pixels wide, so such a square is mostly
+  paper even where it lies on black letters, and how grey its average is depends on where it
+  happens to fall: a word drawn crisp and black on Android 7 measured 0x92 against a limit
+  of 0x90, and the test said it was not there.
+- Where a message lies is read from the screen's own layout – the box of the message bar
+  against the box of the line of instructions – and not from a screenshot. A message stays
+  for seconds only, so the test that looks at one opens the document afresh, which brings
+  its notice back, taps, and looks; on a slow emulator the notice can be gone by then, and
+  the test tries up to four times before it says that it never saw the message. "Never saw
+  it" is a failure, not a pass.
 - All tests of a run share one app process. That is deliberate: it is how the Android 7 crash
   after a failed open was found (see FEATURES.md → Opening and viewing).
 - **A race is tested by fixing its order.** Pages are drawn as soon as a document is open
@@ -289,18 +320,54 @@ Notes:
 
 ### Where the suite has been run
 
-Release 1.0.1 – the signed APK itself, not a debug build – on three emulators:
+Release 1.1.0 – the signed APK itself, not a debug build – on three emulators:
 
-| Android | Image | Result |
-|---|---|---|
-| 7.0 (API 24), the oldest supported | `default`, x86_64 | 20 of 20 |
-| 14 (API 34) | `aosp_atd`, x86_64 | 20 of 20 |
-| 16 (API 36) | `aosp_atd`, x86_64 | 20 of 20 |
+| Android | Image | Screen | Result |
+|---|---|---|---|
+| 7.0 (API 24), the oldest supported | `default`, x86_64 | 1080 × 1920 | 38 of 38 |
+| 14 (API 34) | `aosp_atd`, x86_64 | 1080 × 2340 with a camera cut-out at the top | 38 of 38 |
+| 16 (API 36) | `aosp_atd`, x86_64 | 1080 × 2340 | 38 of 38 |
 
 It has **not** been run on a physical phone, and not on the versions in between. The runs on
-old and new versions were worth their time: Android 7 exposed a crash in the platform's
-renderer that newer versions do not have, and Android 16 exposed the rotation problem and
-showed that newer renderers draw form fields.
+old and new versions were worth their time. Android 7 exposed a crash in the platform's
+renderer that newer versions do not have, and that its renderer draws turned pages wrongly
+when asked for a part of one. Android 16 exposed the rotation problem and showed that newer
+renderers draw form fields. And one run on Android 14 lost a race the others had always
+won – a page was drawn before it had been measured – which is how the faults in the
+regression note "Up to version 1.0.1, a page of another size than the first…" (FEATURES.md →
+Opening and viewing) were found: an earlier build of 1.1.0 had passed all its tests on
+Android 16 and then failed one on Android 14.
+
+The build that followed passed on Android 14 and 16 and failed two tests on Android 7.
+Both were faults of the tests (the notes above on the display test and on the darkest
+pixel); the app had done what it should both times. Reading the logs and screenshots of
+those two failures all the same turned up two things in the app that no test had asked
+about: a message lying over the line of instructions, and the working copy of one screen
+being removed by another (FEATURES.md → Messages; Opening and viewing). Both were put
+right, each with a test that fails without the change. **The results here are from the
+build after that – the APK that is handed out – and every run was done again with it.**
+
+**The emulators ran without hardware acceleration** – none is available on the machine this
+was done on – so everything a virtual phone does runs on one thread of the host, many times
+slower than a real phone. Two things follow. The times in this document are emulator times
+and say nothing about a phone. And Android 16 does not always get through its own start-up
+at that speed: a system service that is allowed 20 seconds to start takes longer, Android
+ends it, the system process goes down with it and everything starts over, again and again.
+That happened before the last run, twice in a row, with no app of ours installed yet.
+Android has a setting for hardware this slow, `ro.hw_timeout_multiplier`, which stretches
+the system's own time limits. For the run on Android 16 listed here it was set to 5 (as
+root on the test image: `setprop ro.hw_timeout_multiplier 5`, then `stop` and `start`, so
+that Android's framework starts again and reads it; the system has stayed up since). It
+changes how long Android waits before it gives up on a process, and nothing about how an
+app runs. Android would also have waited five times as long before calling this app
+unresponsive; the suite does not rely on that, and on Android 7 and 14 the same suite ran
+with the ordinary limits. Earlier builds had been run on the same Android 16 emulator
+without the setting, when it happened to start up in time.
+
+The "ATD" images have no status bar. In the screenshots of the Android 16 runs the app's
+title bar therefore begins at the very top of the screen. The Android 14 emulator imitates a
+phone with a camera cut-out, and there the app keeps a strip as high as the cut-out free
+above its title bar – empty in the screenshots, where a phone shows the clock.
 
 ## What is not covered by any automated test
 
@@ -315,6 +382,11 @@ showed that newer renderers draw form fields.
 - Returning to the app after Android has killed it in the background. The document is
   re-opened from its remembered address; this was checked by hand on the Android 14 emulator
   (`am kill`, then back to the app: same document, same screen) but has no automated test.
+- Installing a new version over an older one. Checked by hand for 1.1.0 over 1.0.1 on the
+  Android 16 emulator: 1.0.1 installed, a document opened in it; 1.1.0 installed over it
+  (same signing key); the app starts, the document is still in the list of recent documents
+  and opens from there. What 1.0.1 keeps between sessions – that list – is read by 1.1.0 as
+  it is; the code that reads and writes it has not changed.
 - Power loss during a save.
 - Very large files (hundreds of MB) and memory pressure.
 - Real-world PDFs beyond the fixture corpus. The corpus is broad but synthetic; paragraph
