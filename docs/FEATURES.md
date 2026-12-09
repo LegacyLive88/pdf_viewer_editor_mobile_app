@@ -35,7 +35,8 @@ shown as one continuous vertical strip; the title bar shows the file name and "P
   the current run are left alone then, whoever made them: one of them may belong to another
   screen of the app (`DocumentViewModel.cleanOldWorkDirs`).
 - The app requests **no permissions**. It only ever sees files the user picks or another app
-  hands over, and it never goes online.
+  hands over, and it never goes online. (The one web link it has, in About, is handed to the
+  browser when it is tapped.)
 - One document at a time (`singleTask`). Opening another replaces the current one; nothing is
   lost because edits are saved as they are made.
 - **"Page x" is the page that takes up most of the screen** – not the page whose top edge is
@@ -1650,8 +1651,10 @@ button.
 Not one of the numbered features; it is there because the app contains other people's work.
 
 **What it does.** The menu's **About** shows the app's name and version and what it is built
-with. **Open-source licences** opens the full licence texts of every library and font inside
-the app.
+with. Its last line reads **"Brought to you with love by Legacy Live Web"**; the name is a
+link to `https://legacy.live/?SRC=pdf_app`, and a tap on it opens that page in the device's
+browser. **Open-source licences** opens the full licence texts of every library and font
+inside the app.
 
 **Decisions**
 - The licences are shown **in the app**, not only shipped as files inside it. The Apache
@@ -1666,8 +1669,31 @@ the app.
 - For display the hard line breaks inside paragraphs are removed (`OpenSourceNotices.reflow`),
   because text wrapped at 78 columns breaks a second time on a phone. No word is changed.
 - A test fails when a library is added to the build without being added to the notices.
+- **The link (version 1.2.0) is opened by the browser, not by the app.** The app still asks
+  for no permission and makes no connection of its own: a tap hands the address to Android
+  (`Intent.ACTION_VIEW`), which starts whatever the reader uses for web pages. No particular
+  browser is asked for, and nothing is opened until the link is tapped.
+- **The address is exactly the one that was asked for**, `?SRC=pdf_app` included. That part
+  tells the website that a visit came from this app. It is a fixed text: nothing about the
+  reader, the device or a document is added to it.
+- The line is one text with the link inside it (`about_credit` in `strings.xml`, with an
+  `<a href>`), so a translation can put the link where its sentence needs it. `AboutText`
+  joins it to the text above and turns the link into one that hands its address to the
+  screen, rather than starting something itself.
+- **On a device with nothing to open web pages** – rare, but the slim Android images used
+  for testing are such devices – a link in a text does nothing at all when left to itself.
+  Here a line appears in the dialog instead: "No app on this device can open web pages. The
+  address is legacy.live". It is said in the dialog because a message at the bottom of the
+  screen would lie behind it, and it goes again once a tap on the link has worked.
+- About got a layout of its own (`dialog_about.xml`) for this: the stock dialog text can
+  neither follow a link nor show a second line. It scrolls when the text is higher than the
+  dialog.
 
 **Assumptions**
+- `https://legacy.live/?SRC=pdf_app` is the owner's site and is to be opened as written; the
+  website decides what it does with `SRC`.
+- A reader who taps a link expects to leave the app for the browser; About is still there
+  when they come back.
 - The list is maintained by hand when dependencies change (the test above is the reminder).
 - Libraries pulled in indirectly by AndroidX and Kotlin are under the same Apache licence as
   their parents.
@@ -1675,6 +1701,11 @@ the app.
 **Should be tested**
 - Every component in the app is named with its licence; reflowing changes no word; the screen
   opens from the menu and shows the text; a new dependency cannot be added unnoticed.
+- The last line of About is the sentence asked for, the link covers the name and nothing
+  else, and it carries the exact address; a tap on the link – a real touch on the words, on
+  a device – hands that address to the system and a tap beside it does not; without an app
+  for web pages the dialog says so and gives the address, and nothing crashes; the licences
+  are still reached from About.
 
 **Tested today**
 - app `OpenSourceNoticesTest` (6 tests): `wrappedLinesAreJoinedAndShortLinesKeepTheirBreak`,
@@ -1682,5 +1713,15 @@ the app.
   `reflowingTheRealLicencesChangesNoWord`, `everyComponentInTheAppIsNamedWithItsLicence`,
   `everyLibraryTheBuildShipsIsCoveredByTheNotices`,
   `theOneLibraryThatIsLeftOutOnPurposeIsStillLeftOut`
-- device: `aboutShowsTheVersionAndTheOpenSourceLicences`
-- **Not automated:** whether the list of *indirect* dependencies is complete.
+- app `AboutTest` (4 tests, the real screen on the JVM):
+  `theLastLineOfAboutNamesLegacyLiveWebAndLinksToIt`,
+  `aTapOnTheLinkHandsTheAddressToTheDevicesBrowser` (the address, `SRC=pdf_app`, and that no
+  particular app is asked for), `onADeviceWithNothingToOpenWebPagesTheDialogSaysSoAndGivesTheAddress`,
+  `theLicencesAreStillReachedFromAbout`
+- device: `aboutShowsTheVersionAndTheOpenSourceLicences`,
+  `aboutEndsWithALinkToLegacyLiveWebThatATapHandsToTheBrowser` (a touch on "Legacy Live Web"
+  makes the app ask the system for a page of `https://legacy.live`; a touch on "Brought to
+  you" does not). The test holds the request back and counts it, so it does not depend on
+  which browser a device has.
+- **Not automated:** whether the list of *indirect* dependencies is complete; the page
+  actually loading in a browser (that is the browser's and the website's part).

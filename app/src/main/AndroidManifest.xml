@@ -5,7 +5,7 @@
     <!--
         No permissions are requested. Documents are reached only through the system file
         picker or when another app hands one over, so the app never sees files the user did
-        not choose, and it never goes online.
+        not choose, and it never goes online. The web link in About is handed to the browser.
     -->
     <!--
         Nothing is backed up or copied to a new phone: the app's storage holds working copies of

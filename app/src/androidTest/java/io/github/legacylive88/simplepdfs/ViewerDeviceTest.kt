@@ -1,17 +1,21 @@
 package io.github.legacylive88.simplepdfs
 
 import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.SystemClock
 import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.View
+import android.widget.TextView
 import androidx.core.content.FileProvider
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModelProvider
 import androidx.test.core.app.ActivityScenario
 import androidx.test.espresso.Espresso.onView
+import androidx.test.espresso.UiController
+import androidx.test.espresso.ViewAction
 import androidx.test.espresso.action.ViewActions.click
 import androidx.test.espresso.action.ViewActions.closeSoftKeyboard
 import androidx.test.espresso.action.ViewActions.replaceText
@@ -20,6 +24,7 @@ import androidx.test.espresso.assertion.ViewAssertions.doesNotExist
 import androidx.test.espresso.assertion.ViewAssertions.matches
 import androidx.test.espresso.matcher.RootMatchers.isDialog
 import androidx.test.espresso.matcher.RootMatchers.isPlatformPopup
+import androidx.test.espresso.matcher.ViewMatchers.isAssignableFrom
 import androidx.test.espresso.matcher.ViewMatchers.isChecked
 import androidx.test.espresso.matcher.ViewMatchers.isDescendantOfA
 import androidx.test.espresso.matcher.ViewMatchers.isDisplayed
@@ -56,6 +61,7 @@ import io.github.legacylive88.simplepdfs.render.TurnedPages
 import io.github.legacylive88.simplepdfs.sign.PictureReader
 import io.github.legacylive88.simplepdfs.sign.SignaturePicture
 import io.github.legacylive88.simplepdfs.view.PdfPagesView
+import org.hamcrest.Matcher
 import org.hamcrest.Matchers.allOf
 import org.hamcrest.Matchers.containsString
 import org.hamcrest.Matchers.not
@@ -1710,6 +1716,70 @@ class ViewerDeviceTest {
             ),
         )
         screenshot("11-licences")
+    }
+
+    /**
+     * A finger put down and lifted on the middle of [words] in a text, wherever the text has
+     * broken its lines. The touch goes to the text itself, which is what follows a link – or
+     * does not, when the text was never told to.
+     */
+    private fun tapOnWords(words: String) = object : ViewAction {
+        override fun getConstraints(): Matcher<View> = isAssignableFrom(TextView::class.java)
+        override fun getDescription() = "tap on the words '$words'"
+        override fun perform(uiController: UiController, view: View) {
+            val text = view as TextView
+            val start = text.text.toString().indexOf(words)
+            assertTrue("'$words' is in the text", start >= 0)
+            val layout = text.layout
+            val middle = start + words.length / 2
+            val line = layout.getLineForOffset(middle)
+            // bring the line onto the screen if the text is longer than the dialog is high
+            text.requestRectangleOnScreen(android.graphics.Rect(0, layout.getLineTop(line), text.width, layout.getLineBottom(line)), true)
+            uiController.loopMainThreadUntilIdle()
+            val x = text.totalPaddingLeft + layout.getPrimaryHorizontal(middle)
+            val y = text.totalPaddingTop + (layout.getLineTop(line) + layout.getLineBottom(line)) / 2f
+            val down = SystemClock.uptimeMillis()
+            for ((time, action) in listOf(down to MotionEvent.ACTION_DOWN, down + 40 to MotionEvent.ACTION_UP)) {
+                val event = MotionEvent.obtain(down, time, action, x, y, 0)
+                text.dispatchTouchEvent(event)
+                event.recycle()
+            }
+            uiController.loopMainThreadUntilIdle()
+        }
+    }
+
+    @Test
+    fun aboutEndsWithALinkToLegacyLiveWebThatATapHandsToTheBrowser() {
+        scenario = ActivityScenario.launch(MainActivity::class.java)
+        chooseFromMenu(R.string.action_about)
+        onView(withId(R.id.aboutText)).inRoot(isDialog()).check(
+            matches(allOf(isDisplayed(), withText(containsString("\n\nBrought to you with love by Legacy Live Web")))),
+        )
+        onView(withId(R.id.aboutLinkError)).inRoot(isDialog()).check(matches(not(isDisplayed())))
+
+        // What the app asks the system to open is held back here and counted. Which browser a
+        // device has, and whether it has one at all (the slim test images do not), is not what
+        // this is about; what the app does without one is tested on the JVM (AboutTest).
+        val website = IntentFilter(Intent.ACTION_VIEW).apply {
+            addDataScheme("https")
+            addDataAuthority("legacy.live", null)
+        }
+        val monitor = instrumentation.addMonitor(website, null, true)
+        try {
+            // beside the link nothing happens …
+            onView(withId(R.id.aboutText)).inRoot(isDialog()).perform(tapOnWords("Brought to you"))
+            SystemClock.sleep(500)
+            assertEquals("a tap beside the link opens nothing", 0, monitor.hits)
+            // … on it, the address goes to the system
+            onView(withId(R.id.aboutText)).inRoot(isDialog()).perform(tapOnWords("Legacy Live Web"))
+            waitFor("the link was handed to the system", 10_000) { monitor.hits == 1 }
+        } finally {
+            instrumentation.removeMonitor(monitor)
+        }
+        // the address was taken (here: by the test), so there is nothing to complain about
+        onView(withId(R.id.aboutLinkError)).inRoot(isDialog()).check(matches(not(isDisplayed())))
+        onView(withText(R.string.about_title)).inRoot(isDialog()).check(matches(isDisplayed()))
+        screenshot("27-about-link")
     }
 
     // --- Sign -------------------------------------------------------------------------------------

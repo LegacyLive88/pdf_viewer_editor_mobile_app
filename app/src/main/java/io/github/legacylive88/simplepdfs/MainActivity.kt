@@ -10,6 +10,7 @@ import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.text.method.LinkMovementMethod
 import android.view.LayoutInflater
 import android.view.MotionEvent
 import android.view.View
@@ -24,6 +25,7 @@ import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.FileProvider
 import androidx.core.content.IntentCompat
+import androidx.core.net.toUri
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.isVisible
@@ -37,6 +39,7 @@ import com.google.android.material.color.MaterialColors
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.snackbar.Snackbar
 import io.github.legacylive88.simplepdfs.databinding.ActivityMainBinding
+import io.github.legacylive88.simplepdfs.databinding.DialogAboutBinding
 import io.github.legacylive88.simplepdfs.databinding.DialogEditParagraphBinding
 import io.github.legacylive88.simplepdfs.databinding.DialogLicencesBinding
 import io.github.legacylive88.simplepdfs.databinding.DialogPagesBinding
@@ -580,12 +583,35 @@ class MainActivity : AppCompatActivity(), PdfPagesView.Listener {
     }
 
     private fun showAbout() {
+        val views = DialogAboutBinding.inflate(layoutInflater)
+        views.aboutText.text = AboutText.build(this, BuildConfig.VERSION_NAME) { address ->
+            // Said in the dialog: a message on the screen behind it would hardly be seen.
+            views.aboutLinkError.isVisible = !openWebPage(address)
+        }
+        // without this a link in a text is only coloured, and a tap on it does nothing
+        views.aboutText.movementMethod = LinkMovementMethod.getInstance()
         MaterialAlertDialogBuilder(this)
             .setTitle(R.string.about_title)
-            .setMessage(getString(R.string.about_body, getString(R.string.app_name), BuildConfig.VERSION_NAME))
+            .setView(views.root)
             .setPositiveButton(R.string.action_ok, null)
             .setNeutralButton(R.string.action_licences) { _, _ -> showLicences() }
             .show()
+    }
+
+    /**
+     * Hands a web address to whatever the device has for opening web pages. The app itself
+     * does not go online, and needs no permission for this.
+     *
+     * @return false when the device has nothing to open it with
+     */
+    private fun openWebPage(address: String): Boolean = try {
+        startActivity(Intent(Intent.ACTION_VIEW, address.toUri()))
+        true
+    } catch (_: ActivityNotFoundException) {
+        false
+    } catch (_: SecurityException) {
+        // an app that claims web addresses and then may not be started is no app for this either
+        false
     }
 
     /** The licence texts of the libraries and fonts the app contains, as their licences require. */

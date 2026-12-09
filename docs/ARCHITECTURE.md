@@ -458,4 +458,6 @@ Deferred, but the seams exist: `PdfSession.findText` and `TextSelection` already
 highlights or comments would be a new module talking to `DocumentViewModel`; nothing in
 `pdfcore` would need to know about accounts or networking. The app currently requests **no
 permissions** and never goes online, and that should stay true unless a community feature is
-deliberately added.
+deliberately added. The link to Legacy Live Web in About does not change that: its address
+is handed to the device's browser (`MainActivity.openWebPage`), and the app makes no
+connection itself.

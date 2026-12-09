@@ -10,7 +10,7 @@ There are four layers. Each catches things the others cannot.
 | Device tests | The real app on real Android: platform renderer, touch input, the file on disk | `./gradlew :app:connectedDebugAndroidTest` | emulator or phone |
 
 Everything except the device tests runs on any machine with a JDK, in about two minutes:
-160 engine tests and 152 app tests.
+160 engine tests and 156 app tests.
 
 ```bash
 ./gradlew :pdfcore:testDebugUnitTest :app:testDebugUnitTest
@@ -85,6 +85,7 @@ every fixture (dates, identifiers); to rebuild only some, call their functions, 
 | `TurnedPagesTest` | 5 | what a renderer is told that forgets how a page is turned (Android 7): the defect as arithmetic, and told, every point of every turned or cut fixture page is where it is displayed; the small PDF the app renders to find out whether a device needs it |
 | `AnnotationProbeTest` | 3 | the small PDF the app renders to find out which annotations the device's renderer draws |
 | `OpenSourceNoticesTest` | 6 | the licences screen names everything the app contains; a new library cannot be added without its licence (plain JUnit) |
+| `AboutTest` | 4 | About on the real screen: its last line and the link in it, the address a tap hands to the browser, what the dialog says on a device without one, the way to the licences |
 
 The view model tests use the **real engine and real files**; only the pixel renderer is
 replaced by `FakeRasterizer`, since Android's `PdfRenderer` does not exist on the JVM. After
@@ -236,7 +237,7 @@ deleted page at all – it would have reported "gone" for a page that was plainl
 
 ## 4. Device tests (`app/src/androidTest`)
 
-`ViewerDeviceTest` (38 tests) launches the real activity through an "Open with" intent, sends
+`ViewerDeviceTest` (39 tests) launches the real activity through an "Open with" intent, sends
 real touch events and checks pixels on screen, the clipboard and the file on disk. Screenshots
 of the key moments are written to the app's `files/device-test-screens/`.
 

@@ -4,7 +4,8 @@ A simple, free PDF app for Android that views PDFs and has a few tricks up its s
 
 It is a **native Android app** (Kotlin) – not a web page in a wrapper. Pages are drawn by
 Android's own PDF renderer; text selection, highlighting and paragraph editing are done by an
-engine module in this repository. It asks for no permissions and never goes online.
+engine module in this repository. It asks for no permissions and never goes online (the one
+web link it has, in *About*, opens in your browser).
 
 ## What it does
 
