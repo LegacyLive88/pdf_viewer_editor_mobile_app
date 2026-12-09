@@ -70,6 +70,66 @@ class GraphicsTest : PdfTestBase() {
         assertTrue(pt.flows.isEmpty())
     }
 
+    /** The straight sides of a path as "x,y–x,y", sorted; "not known" for a path of more sides than are kept. */
+    private fun sides(g: Graphic): List<String> {
+        val s = g.sides ?: return listOf("not known")
+        return (0 until s.size / 4).map {
+            String.format(java.util.Locale.US, "%.1f,%.1f–%.1f,%.1f", s[4 * it], s[4 * it + 1], s[4 * it + 2], s[4 * it + 3])
+        }.sorted()
+    }
+
+    @Test
+    fun theStraightSidesOfAPathAreKnownAsFarAsTheyCanBeSeen() {
+        // Where a frame, a panel or the grid of a table has its sides is what tells a paragraph
+        // that is changed where it stands how much room it has: the box around a whole grid
+        // says nothing about the rule under one row.
+        val g = read("room.pdf", 1).graphics
+        assertEquals(describe(g), 5, g.size)
+        // a panel: a filled box has four sides and no line around it
+        assertEquals(listOf("540.0,56.0–540.0,108.0", "72.0,108.0–540.0,108.0", "72.0,56.0–540.0,56.0", "72.0,56.0–72.0,108.0"), sides(g[0]))
+        assertEquals(0f, g[0].stroke, 0f)
+        // a frame: four sides, drawn with a line of 0.75
+        assertEquals(listOf("540.0,186.0–540.0,226.0", "72.0,186.0–540.0,186.0", "72.0,186.0–72.0,226.0", "72.0,226.0–540.0,226.0"), sides(g[1]))
+        assertEquals(0.375f, g[1].stroke, 0.001f)
+        // the grid of a table in one path: three rules along the page and three lines down it
+        assertEquals(
+            listOf("306.0,332.0–306.0,430.0", "540.0,332.0–540.0,430.0", "72.0,332.0–540.0,332.0", "72.0,332.0–72.0,430.0",
+                "72.0,388.0–540.0,388.0", "72.0,430.0–540.0,430.0"),
+            sides(g[2]),
+        )
+        assertEquals(0.25f, g[2].stroke, 0.001f)
+        // an oval has none, and is bent from top to bottom
+        assertEquals(emptyList<String>(), sides(g[3]))
+        assertFalse(g[3].straightAt(500f))
+        // two lines down the page
+        assertEquals(listOf("540.0,642.0–540.0,752.0", "72.0,642.0–72.0,752.0"), sides(g[4]))
+
+        val shapes = read("room.pdf", 4).graphics
+        assertEquals(describe(shapes), 4, shapes.size)
+        // two boxes of which three sides each are written: filling them closes both
+        assertEquals(
+            listOf("100.0,142.0–200.0,142.0", "100.0,92.0–100.0,142.0", "100.0,92.0–200.0,92.0", "200.0,92.0–200.0,142.0",
+                "300.0,142.0–400.0,142.0", "300.0,92.0–300.0,142.0", "300.0,92.0–400.0,92.0", "400.0,92.0–400.0,142.0"),
+            sides(shapes[0]),
+        )
+        // the same drawn as lines: they stay open
+        assertEquals(
+            listOf("100.0,192.0–200.0,192.0", "100.0,242.0–200.0,242.0", "200.0,192.0–200.0,242.0",
+                "300.0,192.0–400.0,192.0", "300.0,242.0–400.0,242.0", "400.0,192.0–400.0,242.0"),
+            sides(shapes[1]),
+        )
+        assertEquals(0.5f, shapes[1].stroke, 0.001f)
+        // three lines of which only a window is seen: one along the page and one down it are
+        // cut to the window, the third is outside it
+        assertEquals(listOf("100.0,362.0–200.0,362.0", "150.0,332.0–150.0,392.0"), sides(shapes[2]))
+        assertBox("what is seen of the three lines", shapes[2], 100f, 332f, 200f, 392f)
+        // 6400 short lines: a drawing, not a frame. Its sides are not kept
+        assertEquals(listOf("not known"), sides(shapes[3]))
+        assertNull(shapes[3].slanted)
+        // what is no path has no sides
+        assertTrue(read("room.pdf", 0).graphics.filter { it.kind != Graphic.PATH }.all { it.sides == null && it.stroke == 0f })
+    }
+
     @Test
     fun whatIsDrawnIsOrderedWithTheTextAroundIt() {
         val pt = read("flow_table.pdf", 0)

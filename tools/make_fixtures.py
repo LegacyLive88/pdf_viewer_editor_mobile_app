@@ -627,6 +627,162 @@ def make_hyphen():
                  out("hyphen.pdf"))
 
 
+def make_room():
+    """
+    room.pdf: paragraphs with something under them, around them or beside them that is not
+    text. A paragraph that is changed where it stands - nothing on the page being moved - has
+    to stop at these. Every paragraph begins with a word of its own, by which the tests find
+    it. Helvetica 11 on 14 throughout; the paragraphs have two lines unless it says otherwise.
+
+      page 1   under the paragraph: a rule (Ruled), a picture (Pictured), a rule that is a thin
+               filled box (Barred) - each with room for one more line above it; the underline
+               of its own last line (Underlined) and a tint behind some of its words (Marked),
+               which end no room
+      page 2   around the paragraph: a tinted panel (Panelled, room for one more line), a tight
+               frame (Framed, none), a table whose grid is one single path (Celled, one more
+               line; Neighbour beside it has three), an oval of curves (Ballooned, two more
+               lines), lines down the page (Lined, which end no room)
+      page 3   what lies on the page: a field of the form (Fielded, one more line), a stamp
+               (Stamped, one more line), the icon of a note (Noted) and a link (Linked), which
+               end no room; a field beside a label of one line (Applicant name); a heading
+               of one line on a tight tint (Shaded heading)
+      page 4   a paragraph that reads up the page with a rule beside it (Sideways, one more
+               line), a paragraph on a picture (Photographed, room for nine lines in all), a
+               picture that begins within the last line of a paragraph (Signed, no room)
+      page 5   shapes for the reading of their sides: two boxes of three sides each in one
+               path, filled (which closes them) and the same again drawn as lines (which does
+               not); three lines of which a clip leaves parts of two; a path of 6400 short
+               lines, more than are kept
+    """
+    from reportlab.pdfbase.pdfmetrics import stringWidth
+    size, lead = 11, 14
+    body = ("is a paragraph that has something under it or around it which is not text and it must "
+            "not run over that when it is made longer because nothing on this page is moved for it").split()
+
+    def wrapped(marker, width, lines=2, fill=0.6):
+        words = [marker]
+        for w in body * 4:
+            trial = flow_wrap(" ".join(words + [w]), width, size=size)
+            if len(trial) > lines:
+                break
+            words.append(w)
+            if len(trial) == lines and stringWidth(trial[-1], "Helvetica", size) >= fill * width:
+                break
+        return flow_wrap(" ".join(words), width, size=size)
+
+    def para(marker, x, y, width=468, lines=2):
+        return para_stream(wrapped(marker, width, lines), x, y, size=size, leading=lead)
+
+    def line(x, y, s):
+        return para_stream([s], x, y, size=size, leading=lead)
+
+    def oval(cx, cy, rx, ry):
+        kx, ky = 0.5523 * rx, 0.5523 * ry
+        return ("%.3f %.3f m %.3f %.3f %.3f %.3f %.3f %.3f c %.3f %.3f %.3f %.3f %.3f %.3f c "
+                "%.3f %.3f %.3f %.3f %.3f %.3f c %.3f %.3f %.3f %.3f %.3f %.3f c h" % (
+                    cx + rx, cy, cx + rx, cy + ky, cx + kx, cy + ry, cx, cy + ry,
+                    cx - kx, cy + ry, cx - rx, cy + ky, cx - rx, cy,
+                    cx - rx, cy - ky, cx - kx, cy - ry, cx, cy - ry,
+                    cx + kx, cy - ry, cx + rx, cy - ky, cx + rx, cy))
+
+    pdf = RawPdf()
+    catalog = pdf.reserve()
+    root = pdf.reserve()
+    f1 = pdf.add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>")
+    image = flow_image(pdf)
+    pages = [pdf.reserve() for _ in range(5)]
+
+    # --- page 1: what is under the paragraph ---------------------------------------------------
+    p1 = (
+        para("Ruled", 72, 720) + "0.4 G 0.75 w 72 684 m 540 684 l S\n"
+        + para("Pictured", 72, 600) + "q 120 0 0 40 72 524 cm /Im1 Do Q\n"
+        + para("Barred", 72, 480) + "0.4 g 72 443.25 468 0.75 re f\n0 g\n"
+        + para("Underlined", 72, 380) + "0 G 0.6 w 72 364.5 m 272 364.5 l S\n"
+        + "1 0.92 0.4 rg 100 262 120 13 re f\n0 g\n" + para("Marked", 72, 280)
+    )
+
+    # --- page 2: what is around the paragraph --------------------------------------------------
+    p2 = (
+        "0.92 g 72 684 468 52 re f\n0 g\n" + para("Panelled", 82, 720, 448)
+        + line(72, 640, "A line under the panel.")
+        + "0 G 0.75 w 72 566 468 40 re S\n" + para("Framed", 82, 590, 448)
+        + line(72, 500, "A line under the frame.")
+        + "0 G 0.5 w 72 460 m 540 460 l 72 404 m 540 404 l 72 362 m 540 362 l "
+          "72 460 m 72 362 l 306 460 m 306 362 l 540 460 m 540 362 l S\n"
+        + para("Celled", 80, 444, 218) + para("Neighbour", 314, 444, 218, lines=3)
+        + line(80, 378, "Second row, left") + line(314, 378, "Second row, right")
+        + "0 G 0.75 w " + oval(306, 290, 200, 40) + " S\n" + para("Ballooned", 176, 300, 260)
+        + line(72, 180, "A line under the balloon.")
+        + "0 G 0.5 w 72 150 m 72 40 l 540 150 m 540 40 l S\n" + para("Lined", 82, 130, 448)
+    )
+
+    # --- page 3: what lies on the page ---------------------------------------------------------
+    p3 = (
+        para("Fielded", 72, 720)
+        + para("Stamped", 72, 600)
+        + para("Noted", 72, 480)
+        + line(72, 380, "Applicant name")
+        + para("Linked", 72, 300)
+        + "0.85 g 72 150 228 26 re f\n0 g\n" + line(82, 160, "Shaded heading")
+    )
+    box_look = pdf.stream("1 g 0 0 228 24 re f\n0 G 0.5 w 0.25 0.25 227.5 23.5 re S\n",
+                          extra=" /Type /XObject /Subtype /Form /BBox [0 0 228 24]")
+    wide_look = pdf.stream("1 g 0 0 220 20 re f\n0 G 0.5 w 0.25 0.25 219.5 19.5 re S\n",
+                           extra=" /Type /XObject /Subtype /Form /BBox [0 0 220 20]")
+    stamp_look = pdf.stream("0.8 0.1 0.1 RG 2 w 1 1 118 38 re S\n1 1 m 119 39 l S\n",
+                            extra=" /Type /XObject /Subtype /Form /BBox [0 0 120 40]")
+    answer = pdf.add("<< /Type /Annot /Subtype /Widget /FT /Tx /T (answer) /Rect [72 660 300 684] /P %d 0 R /F 4 "
+                     "/DA (/Helv 11 Tf 0 g) /AP << /N %d 0 R >> >>" % (pages[2], box_look))
+    stamp = pdf.add("<< /Type /Annot /Subtype /Stamp /Name /Approved /Rect [72 524 192 564] /P %d 0 R /F 4 "
+                    "/AP << /N %d 0 R >> >>" % (pages[2], stamp_look))
+    note = pdf.add("<< /Type /Annot /Subtype /Text /Name /Comment /Contents (A note under the paragraph) "
+                   "/Rect [72 440 92 460] /P %d 0 R /F 4 >>" % pages[2])
+    applicant = pdf.add("<< /Type /Annot /Subtype /Widget /FT /Tx /T (applicant) /Rect [180 372 400 392] /P %d 0 R /F 4 "
+                        "/DA (/Helv 11 Tf 0 g) /AP << /N %d 0 R >> >>" % (pages[2], wide_look))
+    link = pdf.add("<< /Type /Annot /Subtype /Link /Rect [72 240 300 270] /Border [0 0 0] /P %d 0 R /F 4 "
+                   "/A << /S /URI /URI (https://example.org/room) >> >>" % pages[2])
+    form = pdf.add("<< /Fields [%d 0 R %d 0 R] /DA (/Helv 11 Tf 0 g) /DR << /Font << /Helv %d 0 R >> >> >>" % (
+        answer, applicant, f1))
+
+    # --- page 4: sideways, and pictures under and over the text ----------------------------------
+    sideways = wrapped("Sideways", 300)
+    p4 = (
+        "BT /F1 %g Tf %g TL 0 1 -1 0 100 200 Tm " % (size, lead)
+        + " T* ".join("(%s) Tj" % esc(l) for l in sideways) + " ET\n"
+        + "0 G 0.75 w 136 200 m 136 500 l S\n"
+        + "q 290 0 0 140 250 600 cm /Im1 Do Q\n" + para("Photographed", 260, 720, 270)
+        + para("Signed", 300, 480, 240) + "q 120 0 0 40 320 430 cm /Im1 Do Q\n"
+    )
+
+    # --- page 5: shapes --------------------------------------------------------------------------
+    open_boxes = "100 700 m 200 700 l 200 650 l 100 650 l 300 700 m 400 700 l 400 650 l 300 650 l"
+    steps = []
+    for row in range(16):
+        y = 300 - 8 * row
+        steps.append("100 %d m" % y)
+        for k in range(100):
+            x = 100 + 4 * k
+            steps.append("%d %d l %d %d l %d %d l %d %d l" % (x + 2, y, x + 2, y + 2, x + 4, y + 2, x + 4, y))
+    p5 = (
+        line(72, 740, "Shapes for the reading of sides.")
+        + "0.8 g " + open_boxes + " f\n"
+        + "1 0 0 1 0 -100 cm 0 G 1 w " + open_boxes + " S\n1 0 0 1 0 100 cm\n"
+        + "q 100 400 100 60 re W n 0 G 1 w 50 430 m 400 430 l 150 300 m 150 500 l 300 420 m 300 460 l S Q\n"
+        + "0 G 0.2 w " + " ".join(steps) + " S\n"
+    )
+
+    annots = {2: "[%d 0 R %d 0 R %d 0 R %d 0 R %d 0 R]" % (answer, stamp, note, applicant, link)}
+    for i, content in enumerate((p1, p2, p3, p4, p5)):
+        stream = pdf.stream(content, compress=(i == 4))
+        pdf.set(pages[i], "<< /Type /Page /Parent %d 0 R /Contents %d 0 R%s >>" % (
+            root, stream, " /Annots " + annots[i] if i in annots else ""))
+    pdf.set(root, "<< /Type /Pages /Count 5 /Kids [%s] /MediaBox [0 0 612 792] "
+                  "/Resources << /Font << /F1 %d 0 R >> /XObject << /Im1 %d 0 R >> >> >>" % (
+                      " ".join("%d 0 R" % p for p in pages), f1, image))
+    pdf.set(catalog, "<< /Type /Catalog /Pages %d 0 R /AcroForm %d 0 R >>" % (root, form))
+    pdf.write(out("room.pdf"), catalog)
+
+
 def make_raw():
     # rotated.pdf: same content on pages rotated 0/90/180/270, plus crop box and media box offsets
     content = (para_stream(["Rotated page text line one", "and a second line below it."], 72, 700)
@@ -644,6 +800,7 @@ def make_raw():
 
     make_a4()
     make_hyphen()
+    make_room()
 
     # operators.pdf: the less common ways of showing text
     p1 = "\n".join([

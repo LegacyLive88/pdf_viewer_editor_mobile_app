@@ -218,6 +218,35 @@ This is a real edit, not white paint over old text.
 A bundled font is used because PDFs normally embed only the glyphs they use; the original font
 simply cannot draw newly typed characters.
 
+**The room a paragraph has** (`ParagraphEditor.plan`; FEATURES.md → 6 has the rules). Before
+anything is written, the plan of an edit says how far down the new text may go
+(`bottomLimit`) and, for a single line, how far sideways (the walls beside it). It looks at
+other text, at the bottom margin, at everything the page draws (`PageText.graphics`) and at
+what lies on the page as a piece of the document (`AnnotationFlow.boxes(…, contentOnly =
+true)`: fields, stamps, typed text, drawings – not links, note icons or what is hidden).
+All of it is seen in the paragraph's own frame (`squareOf`, `seenFrom`), so that "down" is
+where its lines go on whichever of the four ways they run; text at an angle looks at
+nothing that is drawn.
+
+For what is *around* a paragraph the outline is not enough: a table whose grid is one path
+has one outline, and the room of a cell ends at the next rule. So `GlyphExtractor` keeps
+for every path its straight segments along and down the page, cut to what its clip leaves
+visible (`Graphic.sides`, four numbers each in display space; `Graphic.stroke` is half the
+line width). A path that is filled has its open sub-paths closed first, as the filling
+does. More than 6,000 segments are not kept (`MOST_SIDES`): such a path counts by its
+outline. `lowerSide` takes the first segment along the lines under the paragraph; a bent
+path without one ends the room at its lowest point, a path of lines down the page not at
+all.
+
+`typeset` then makes the type smaller, in steps of a twentieth down to six tenths, until
+the text ends above `bottomLimit`.
+
+The planner of the next section asks the same questions with the same measures
+(`FlowPlanner.leaveStanding`): where a longer paragraph would run over something that is
+neither moved nor made longer – the picture it stands on, an oval around it, something that
+begins within its last line – it refuses, and the edit in place, which every refusal falls
+back to, finds the room described here.
+
 ## Moving what is below an edited paragraph (`ParagraphFlow`)
 
 When the new text has more or fewer lines than the old, what is below the paragraph moves by
@@ -227,9 +256,9 @@ One edit goes through six small parts, each of which can be tested by itself:
 
 | Part | What it does |
 |---|---|
-| `GlyphExtractor` | reads, besides every glyph, every thing the page draws – lines, shapes, pictures, shadings – with its box, the operators that draw it and what it is clipped to (`Graphic`); notes what makes a page impossible to take apart (`immovable`) |
+| `GlyphExtractor` | reads, besides every glyph, every thing the page draws – lines, shapes, pictures, shadings – with its box, the operators that draw it, what it is clipped to and, for a path, where it is bent and which straight sides it has (`Graphic`); notes what makes a page impossible to take apart (`immovable`) |
 | `FlowSurvey` | turns the page into boxes for the planner and looks at the pages beside it: which lines are running heads and page numbers, how far down text goes in this document, which form fields stand free, what stands by itself in the margin at the foot (`FlowItem.margin`) and what there belongs to a label instead |
-| `FlowPlanner` | pure geometry, no PDF: which boxes move, how far, which paths grow, what no longer fits (`FlowPlan.overflow`, with the label that leaves together with what stands under it: `overflowOf`), what stays after all because there is white space to use up (`FlowPlan.held`, `heldBack`), what a page does that takes lines in (`planIncoming`) – or a refusal with its reason |
+| `FlowPlanner` | pure geometry, no PDF: which boxes move, how far, which paths grow, what stays standing across the end of the paragraph and leaves it no room (`leaveStanding`), what no longer fits (`FlowPlan.overflow`, with the label that leaves together with what stands under it: `overflowOf`), what stays after all because there is white space to use up (`FlowPlan.held`, `heldBack`), what a page does that takes lines in (`planIncoming`) – or a refusal with its reason |
 | `FlowWriter` | writes the content anew. Each glyph and each drawn thing is given a destination – stay, gone, a move on its page, or a place on another page – and the content is drawn once per destination through a copy that leaves out everything else |
 | `TextSetter` | wraps and writes the new text (shared with `ParagraphEditor`) |
 | `AnnotationFlow` | moves what lies on moved content: `/Rect`, `/QuadPoints` and the points of drawings; a highlight across lines that part is pulled apart with them. What lies on content that goes to another page goes there (out of one page's `/Annots`, into the other's, `/P` set anew); a highlight or link over lines of which only some go becomes two. Text markup and links on the paragraph that was written anew are given boxes round their words where those stand now (`Follows.rewritten`), or taken out of the page with their note window and replies when the words are gone |

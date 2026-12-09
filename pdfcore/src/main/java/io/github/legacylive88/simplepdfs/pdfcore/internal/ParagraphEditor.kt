@@ -143,26 +143,46 @@ internal class ParagraphEditor(
         // LayoutAnalyzer.joins): the new text must not grow into the cell beside it.
         val gapKeep = 0.85f * fontSize
 
-        // What is drawn beside the line limits it as well: the lines down a table, the frame
-        // or panel the paragraph stands in, a picture. Inside a frame the text keeps as much
+        // What is on the page besides text takes up room as well: what is drawn there (lines,
+        // shapes, pictures) and what lies on it as a piece of the document (the field of a
+        // form, a stamp). It is looked at where the paragraph's lines run straight along the
+        // page or down it. Seen from the paragraph, u runs along its lines and v down them.
+        val square = squareOf(frame)
+        val lying: List<FloatArray> = if (square == null) emptyList() else try {
+            AnnotationFlow.boxes(page, pt.geom, contentOnly = true)
+        } catch (_: Exception) {
+            emptyList()
+        }
+        val box = FloatArray(4)
+
+        // What stands beside the line limits it: the lines down a table, the frame or panel
+        // the paragraph stands in, a picture, a field. Inside a frame the text keeps as much
         // distance from the far side as it has from the near one.
         var wallRight = Float.MAX_VALUE
         var wallLeft = -Float.MAX_VALUE
-        if (lines.size == 1 && FlowSurvey.upright(first)) {
+        if (lines.size == 1 && square != null) {
             val least = 0.3f * fontSize
-            for (g in pt.graphics) {
+            fun beside(path: Boolean) {
                 // only what stands beside the line for most of its height: not an underline, not a rule between rows
-                if (min(g.bottom, paraBottom) - max(g.top, paraTop) <= max(least, 0.6f * (paraBottom - paraTop))) continue
-                val keep = if (g.kind == Graphic.PATH) 0f else 0.6f * fontSize
+                if (min(box[3], paraBottom) - max(box[1], paraTop) <= max(least, 0.6f * (paraBottom - paraTop))) return
+                val keep = if (path) 0f else 0.6f * fontSize
                 when {
-                    g.left <= paraLeft - 0.5f && g.right >= paraRight + 0.5f -> if (g.kind == Graphic.PATH) {
+                    box[0] <= paraLeft - 0.5f && box[2] >= paraRight + 0.5f -> if (path) {
                         // around the text or behind it
-                        wallLeft = max(wallLeft, g.left)
-                        wallRight = min(wallRight, g.right)
+                        wallLeft = max(wallLeft, box[0])
+                        wallRight = min(wallRight, box[2])
                     }
-                    g.left >= paraRight - 0.1f * fontSize -> wallRight = min(wallRight, g.left - keep)
-                    g.right <= paraLeft + 0.1f * fontSize -> wallLeft = max(wallLeft, g.right + keep)
+                    box[0] >= paraRight - 0.1f * fontSize -> wallRight = min(wallRight, box[0] - keep)
+                    box[2] <= paraLeft + 0.1f * fontSize -> wallLeft = max(wallLeft, box[2] + keep)
                 }
+            }
+            for (g in pt.graphics) {
+                seenFrom(square, g.left, g.top, g.right, g.bottom, box)
+                beside(g.kind == Graphic.PATH)
+            }
+            for (b in lying) {
+                seenFrom(square, b[0], b[1], b[2], b[3], box)
+                beside(false)
             }
         }
         val usual = 0.35f * fontSize
@@ -196,7 +216,8 @@ internal class ParagraphEditor(
         val bodyLeft = if (lines.size >= 2) lines.subList(1, lines.size).minOf { it.u0 } else first.u0
         val firstLeft = first.u0
 
-        // Room below: the next text underneath, or the bottom page margin.
+        // Room below: the next text underneath, what is drawn or lies underneath, or the
+        // bottom page margin.
         val corners = arrayOf(
             floatArrayOf(0f, 0f),
             floatArrayOf(pt.geom.displayWidth.toFloat(), 0f),
@@ -210,6 +231,42 @@ internal class ParagraphEditor(
             if (o.top < paraBottom - 0.3f * fontSize) continue
             val uOverlap = min(o.u1, spanRight) - max(o.u0, spanLeft)
             if (uOverlap > 0f) bottomLimit = min(bottomLimit, o.top - 0.15f * fontSize)
+        }
+        if (square != null) {
+            val last = lines[lines.size - 1]
+            // What begins here or lower is below the paragraph (as in FlowPlanner: the underline
+            // of the last line is not, the rule under a row of a table is) …
+            val from = last.v + BELOW * last.size
+            // … and what begins lower than this begins within the last line.
+            val within = last.top + BELOW * last.size
+            val clear = CLEAR * fontSize
+            /** What is in [box] – drawn as [g], or lying on the page when that is null – may end the room. */
+            fun under(g: Graphic?) {
+                // above the end of the paragraph, or its own: an underline, a line struck through it
+                if (box[3] <= from + 0.5f) return
+                if (min(box[2], spanRight) - max(box[0], spanLeft) <= OVERLAP) return
+                if (box[1] >= within) {
+                    // Below. (Or it begins within the last line and goes on below it: then
+                    // there is no room, and nothing can be put between the two.)
+                    bottomLimit = min(bottomLimit, box[1] - clear)
+                    return
+                }
+                // It reaches from above the last line to below it. Around the paragraph or
+                // behind it – a frame, a panel, the grid of a table, a picture the text stands
+                // on – it ends the room where it has its lower side. Behind a part of the
+                // paragraph only, it is a mark on some of its words: it says nothing.
+                if (box[1] > paraTop + BELOW * fontSize || box[0] > paraLeft + clear || box[2] < paraRight - clear) return
+                val lower = if (g == null) box[3] else lowerSide(square, g, from, spanLeft, spanRight, box[3])
+                if (lower < Float.MAX_VALUE) bottomLimit = min(bottomLimit, lower - clear)
+            }
+            for (g in pt.graphics) {
+                seenFrom(square, g.left, g.top, g.right, g.bottom, box)
+                under(g)
+            }
+            for (b in lying) {
+                seenFrom(square, b[0], b[1], b[2], b[3], box)
+                under(null)
+            }
         }
         // Never less room than the paragraph already occupies.
         bottomLimit = max(bottomLimit, paraBottom)
@@ -231,6 +288,64 @@ internal class ParagraphEditor(
             bottomLimit = bottomLimit,
             descent = descent,
         )
+    }
+
+    /**
+     * The frame of text that runs straight along the page or down it, without the little it
+     * may lean by. Null for text at an angle: what is drawn at right angles to the page is
+     * not at right angles to it, and is not looked at.
+     */
+    private fun squareOf(frame: Frame): Frame? = when {
+        abs(frame.dirY) < LEAN -> Frame(if (frame.dirX > 0f) 1f else -1f, 0f)
+        abs(frame.dirX) < LEAN -> Frame(0f, if (frame.dirY > 0f) 1f else -1f)
+        else -> null
+    }
+
+    /** A box of the page (display space) as the paragraph sees it: from u, v to u, v. */
+    private fun seenFrom(square: Frame, left: Float, top: Float, right: Float, bottom: Float, out: FloatArray) {
+        val u1 = square.u(left, top)
+        val v1 = square.v(left, top)
+        val u2 = square.u(right, bottom)
+        val v2 = square.v(right, bottom)
+        out[0] = min(u1, u2); out[1] = min(v1, v2)
+        out[2] = max(u1, u2); out[3] = max(v1, v2)
+    }
+
+    /**
+     * Where something the paragraph stands in or on ends the room below it.
+     *
+     * A path does where it has its first side along the lines, under the paragraph: the
+     * lower side of a frame or panel, the next rule of a table whose grid is one path. A
+     * path without such a side does at its lowest point if it is bent anywhere (an oval, a
+     * balloon) – and nowhere if it is all straight lines down the page, which end no room.
+     * A picture, a shading, and a path of which the sides are not known, do at their lower
+     * edge.
+     *
+     * @param from where "under the paragraph" begins
+     * @param left the span the paragraph may take up, from here …
+     * @param right … to here
+     * @param lowest the lower edge of [g], seen from the paragraph
+     * @return [Float.MAX_VALUE] when it ends no room
+     */
+    private fun lowerSide(square: Frame, g: Graphic, from: Float, left: Float, right: Float, lowest: Float): Float {
+        if (g.kind != Graphic.PATH) return lowest
+        val sides = g.sides ?: return lowest
+        var lower = Float.MAX_VALUE
+        var i = 0
+        while (i < sides.size) {
+            val u1 = square.u(sides[i], sides[i + 1])
+            val v1 = square.v(sides[i], sides[i + 1])
+            val u2 = square.u(sides[i + 2], sides[i + 3])
+            val v2 = square.v(sides[i + 2], sides[i + 3])
+            i += 4
+            if (abs(v1 - v2) > ALONG) continue // it runs down the lines
+            val v = min(v1, v2) - g.stroke
+            if (v < from) continue
+            if (min(max(u1, u2), right) - max(min(u1, u2), left) <= OVERLAP) continue
+            lower = min(lower, v)
+        }
+        if (lower == Float.MAX_VALUE && g.slanted != null) lower = lowest
+        return lower
     }
 
     /**
@@ -497,6 +612,25 @@ internal class ParagraphEditor(
     companion object {
         /** How far from a single line, in its sizes, a paragraph may stand to be asked how lines are spaced. */
         private const val NEARBY = 5f
+
+        /** Text whose direction is off a right angle by less than this (the sine of it) runs straight along the page or down it. */
+        private const val LEAN = 0.002f
+
+        /**
+         * How far below the baseline of the last line, in its size, something that is drawn
+         * has to begin to be below the paragraph: where its descenders end. The same measure
+         * as in [FlowPlanner], so that both ways of editing agree on what is below.
+         */
+        private const val BELOW = 0.25f
+
+        /** The distance, in sizes of the type, that the paragraph keeps from a rule or picture below it. */
+        private const val CLEAR = 0.25f
+
+        /** Things overlap sideways when they share more than this, in points. */
+        private const val OVERLAP = 1f
+
+        /** A side of a path runs along the lines when its ends are no further apart than this across them, in points. */
+        private const val ALONG = 0.05f
 
         const val FONT_PREFIX = "LSPF"
         const val XOBJECT_PREFIX = "LSPX"

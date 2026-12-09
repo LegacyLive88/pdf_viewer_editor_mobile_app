@@ -35,6 +35,9 @@ PDF – the old text is no longer part of the page, it is not just covered up.
   New), because a PDF's own fonts usually contain only the characters already in the document.
   Size, colour, alignment and line spacing are kept; mixed bold/italic *inside* a paragraph is
   not.
+- **A paragraph that gets longer does not run over what is under it.** Where it would reach
+  the next text, a rule, a picture, the edge of its frame or the field of a form, it is set
+  in smaller type instead (down to 60 %), and the app says so.
 - **Double tap edits, so it does not zoom.** Pinch with two fingers.
 - **Whole words are selected**, and a tap near text counts as a tap on it.
 - **Scanned pages** have no text to select or edit unless they carry an OCR text layer; that

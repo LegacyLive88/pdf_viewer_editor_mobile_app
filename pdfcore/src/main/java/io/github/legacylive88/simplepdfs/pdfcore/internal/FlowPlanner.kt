@@ -80,6 +80,8 @@ internal class FlowRequest(
      * Whatever is below it then leaves the page with it, however little that is.
      */
     @JvmField val splits: Boolean = false,
+    /** The top of its last line. Where it is not given, the line is taken to be as tall as type usually is ([Survey.ASCENT]). */
+    @JvmField val lastTop: Float = Float.NaN,
 )
 
 /** Why the text below a paragraph is left where it is. */
@@ -207,6 +209,9 @@ internal object FlowPlanner {
 
     /** Things overlap sideways when they share more than this, in points. */
     private const val OVERLAP = 1f
+
+    /** The distance, in sizes of the type, that a paragraph keeps from the lower edge of what it stands in or on. */
+    private const val CLEAR = 0.25f
 
     /** How near, in sizes of the type, a line down the page has to be to moving text to be a line of its table. */
     private const val REACH = 1.5f
@@ -438,11 +443,49 @@ internal object FlowPlanner {
             }
         }
         if (kotlin.math.abs(shift) < TOO_LITTLE * cutSize) shift = 0f
+
+        /**
+         * What lies across the end of the paragraph, over the paragraph itself, and is neither
+         * moved nor made longer – the picture it stands on, the balloon around it, a stamp
+         * that begins on its last line – leaves the paragraph the room it has and no more.
+         * (Beside the paragraph such a thing is a neighbour in its row, which the paragraph
+         * may outgrow: see 2. And a thing behind some of its words only, a tint or a ring
+         * drawn around them, says nothing.) The measures are those by which a paragraph that
+         * is changed where it stands finds its room (ParagraphEditor.plan), so that it finds
+         * none where this refuses.
+         *
+         * @param inItsRow nothing moves: the paragraph grows into room its row already has.
+         *   A frame of straight lines around it is then no narrower for it than for the
+         *   neighbour that made the room.
+         */
+        fun leaveStanding(going: Set<FlowItem>, growing: Set<FlowItem>, inItsRow: Boolean) {
+            if (newLast <= r.lastBaseline + TOO_LITTLE * r.size) return
+            val from = r.lastBaseline + GRAPHIC_BELOW * r.size
+            val to = newLast + GRAPHIC_BELOW * r.size
+            val lastTop = if (r.lastTop.isNaN()) r.lastBaseline - Survey.ASCENT * r.size else r.lastTop
+            val within = lastTop + GRAPHIC_BELOW * r.size
+            val keep = CLEAR * r.size
+            for (item in page.items) {
+                if (item.isText || item.pageLevel || item.margin || item in going || item in growing) continue
+                if (min(item.right, r.right) - max(item.left, r.left) <= OVERLAP) continue
+                if (item.top >= from || item.bottom <= from + 0.5f) continue
+                if (item.top >= within) {
+                    throw FlowRefused(FlowRefusal.ENTANGLED, "something that cannot move begins within the paragraph's last line")
+                }
+                if (inItsRow && item.straightAt(from)) continue
+                val around = item.top <= r.top + GRAPHIC_BELOW * r.size && item.left <= r.left + keep && item.right >= r.right - keep
+                if (around && to > item.bottom - keep) {
+                    throw FlowRefused(FlowRefusal.FRAME_FULL, "what the paragraph stands in or on cannot be made longer")
+                }
+            }
+        }
+
         if (r.splits) {
             if (columns) throw FlowRefused(FlowRefusal.COLUMN_FULL, "the column has no room for the longer paragraph")
             // as far as the paragraph goes on this page, and nothing of it beside a taller neighbour
             shift = max(0f, (r.newLastBaseline ?: r.lastBaseline) - r.lastBaseline)
         } else if (shift == 0f) {
+            leaveStanding(HashSet(moved), emptySet(), inItsRow = true)
             return FlowPlan(columns, threshold(), 0f, emptyList(), emptyList(), emptyList())
         }
 
@@ -593,6 +636,10 @@ internal object FlowPlanner {
             }
             stretched.add(item)
         }
+
+        // 8b. What lies across the end of the paragraph and is neither moved nor made longer
+        //     leaves the paragraph the room it has and no more.
+        leaveStanding(HashSet(moved), HashSet(stretched), inItsRow = false)
 
         // 9. Coming up in rows, nothing may be brought nearer to what stays beside the paragraph
         //    than the rows of the paragraph's own column are to each other – two lines that

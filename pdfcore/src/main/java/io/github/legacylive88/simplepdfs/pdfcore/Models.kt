@@ -261,14 +261,19 @@ enum class FlowObstacle {
 
     /**
      * Things on the page overlap in a way that leaves no clean line between what would move
-     * and what would stay.
+     * and what would stay: other text lies across the paragraph's last line, or something that
+     * cannot move begins within it (a picture or a stamp put over the end of the paragraph).
      */
     ENTANGLED,
 
     /** The paragraph is in a column, or beside something, with no room left below it. */
     COLUMN_FULL,
 
-    /** The paragraph is in a frame or table that would have to grow past what is below or around it. */
+    /**
+     * The paragraph is in a frame or table that would have to grow past what is below or
+     * around it, or it stands on a picture or in a shape that cannot be made longer (an oval,
+     * a balloon) and would leave it by its foot.
+     */
     FRAME_FULL,
 
     /**

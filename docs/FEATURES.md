@@ -545,9 +545,12 @@ paragraph's text. **Save** replaces the paragraph in the PDF, immediately and in
 - **Mixed formatting inside a paragraph is not kept**: the new text uses the paragraph's
   dominant font and colour. A bold word in the middle becomes regular.
 - **Fitting.** Text wraps at the paragraph's width (a single line may grow to the edge of the
-  text column). If it needs more lines than there is room before the next text or the bottom
-  margin, the font is scaled down in steps to 60 % at most; only then may it overlap what
-  follows. Both cases are reported after saving.
+  text column, or as far as what stands beside it: a line down a table, the side of the frame
+  it stands in, a picture, the field of a form). If it needs more lines than the paragraph
+  has room for – see "The room a paragraph has" below – the font is scaled down in steps to
+  60 % at most; only then may it run over what follows. Both cases are reported after saving.
+  (Feature 13 moves what is below the paragraph to make room, wherever that can be done.
+  This is what happens where it cannot, and where moving is switched off.)
 - **Characters the fonts lack** (Chinese, emoji, …) are refused *before* anything is written,
   inside the editor, so the text can be corrected. Liberation covers Latin, Greek and
   Cyrillic; DejaVu Sans supplies many symbols.
@@ -563,6 +566,76 @@ paragraph's text. **Save** replaces the paragraph in the PDF, immediately and in
   text; anything in an encrypted document.
 - Text that cannot be seen (outside the page, or clipped by its form's bounding box) is not
   offered for editing or selection.
+
+**Decisions: the room a paragraph has**
+
+A paragraph that is changed where it stands – nothing on the page moves for it – may take up
+more lines than it had, as far down as there is room. Up to 1.1 only other text and the
+bottom margin ended that room: a longer paragraph ran across the rule under it, over a
+picture, out of its frame or its cell, under the field of a form. Now the room ends at
+whichever of these comes first:
+
+| What | Where the room ends |
+|---|---|
+| the next text underneath | 0.15 sizes of the type above its top (as before) |
+| what is drawn underneath: a rule, a bar, a picture, a shape, a shading | a quarter of the type size above its top |
+| what the paragraph stands in or on: a panel or frame around it, the grid of a table, an oval or balloon, a picture or tint behind it | a quarter of the type size above its lower side |
+| what lies underneath as a piece of the document: the field of a form, a stamp, text typed onto the page, a drawing | a quarter of the type size above its top |
+| the bottom margin | 24 points above the lower edge of the page (as before) |
+
+- **"Underneath" begins where the descenders of the last line end** – a quarter of the type
+  size below its baseline. That is the measure by which feature 13 decides what moves, so
+  that both ways of editing a paragraph agree on what is below it. The underline of the last
+  line begins higher: it is the paragraph's own, and ends no room.
+- **What begins within the last line and reaches below it leaves no room at all** – a
+  signature put over the end of the paragraph, a stamp. Nothing can be put between the two;
+  a longer text is set smaller, on the lines the paragraph had.
+- **What reaches from above the last line to below it** is either what the paragraph stands
+  in or on, or a mark on some of its words. It is the first when it is around the whole
+  paragraph: it begins at the first line or above it and reaches as far to the left and to
+  the right as the paragraph does. Then the room ends at its lower side. Otherwise – a tint
+  behind a phrase – it says nothing.
+- **The lower side of a shape is looked for in the shape as it is drawn**, not taken from
+  its outline: the first of its straight sides that runs along the lines, under the
+  paragraph, counted from the edge of the line it is drawn with. So a cell of a table whose
+  grid is drawn as one shape ends at the rule under its row and not at the foot of the
+  table. A shape that has no such side ends the room at its lowest point when it is bent
+  anywhere (an oval), and not at all when it is nothing but lines down the page (the lines
+  between columns end no room; beside a single line they are walls, as before). A picture,
+  a shading and a shape of more than 6,000 lines end it at their lower edge.
+- **Sideways** a thing counts when it shares more than a point of the width the paragraph
+  may take up.
+- **What points at the page is no piece of it**: a link, the icon of a note, of an attached
+  file or of a sound, a caret – and nothing that is hidden. They end no room. Neither do
+  highlights and the other marks on words: those are the paragraph's (feature 13).
+- **A label beside a field** ("Name" with a field to type in behind it) is a single line
+  with a wall beside it: a longer label is broken where the field begins and goes on under
+  itself, as it already did beside a line down a table or a picture.
+- **Whichever way the text runs.** On pages that are shown turned, and for text that reads up
+  or down the page, "underneath" is where the paragraph's lines go on, as the reader sees
+  them. Text set at an angle is the exception: nothing that is drawn is looked at for it
+  (as before).
+- **Where the room is not enough the type is made smaller**, as it always was where other
+  text was in the way: the paragraph stays above the rule, on its picture, in its frame.
+  Only at 60 % does it run on, and the result says so (`overflowed`).
+- **The same room where moving is asked for.** A paragraph that stands on a picture or in an
+  oval – things that cannot be made longer – grows there as far as they go; a line more is
+  refused (`FRAME_FULL`), and so is any growth of a paragraph over whose last line
+  something begins that cannot move (`ENTANGLED`). Both are then changed in the room
+  described here, so that the two ways never disagree about where a paragraph may stand.
+  (A frame or panel of straight lines is made longer instead: feature 13.)
+
+Limits:
+- **A shape in the colour of the paper counts like any other.** A white box drawn behind a
+  paragraph – some programs draw one behind every block – ends the room at its lower side
+  although nobody sees it; the text is then set smaller where a reader sees white space.
+  The colour of what is drawn is not read.
+- **A picture as wide as the paragraph that begins above it is taken for what the paragraph
+  stands on**: a pale emblem behind the text of a page keeps a paragraph on it from growing
+  past its lower edge.
+- A shape that is drawn round a paragraph by hand in another program (an annotation) keeps
+  the paragraph inside it like a frame of the page itself.
+- What is drawn at an angle has no straight sides: it counts by its outline, like a picture.
 
 **Assumptions**
 - What counts as "a paragraph" is inferred from geometry (ARCHITECTURE.md → Reading text).
@@ -580,6 +653,13 @@ paragraph's text. **Save** replaces the paragraph in the PDF, immediately and in
   operators, in nested and shared forms, with leftover graphics state, on rotated and cropped
   pages, for every font type and producer.
 - Typesetting: wrapping, alignment, indent, justification, fitting, overflow, manual breaks.
+- The room a paragraph has: a rule, a bar and a picture under it; a panel, a frame, a cell of
+  a table and an oval around it; a picture and a tint behind it; a field of a form and a
+  stamp under it; a field beside a label; what must *not* end the room (an underline, a tint
+  behind some words, lines down the page, a note, a link); a picture that begins within the
+  last line; text that reads up the page; a page that is shown turned; lines broken by hand;
+  no room at all – with everything else on the page exactly where it was, and the same
+  answers where moving is asked for.
 - Characters: accents, symbols, other alphabets, unsupported ones.
 - Repeated edits in one session and across sessions; file size does not balloon.
 - The edited paragraph stays in its place in reading order.
@@ -602,6 +682,33 @@ paragraph's text. **Save** replaces the paragraph in the PDF, immediately and in
   `documentsFromOtherProducersCanBeEdited`, `embeddedUnicodeAndType3FontsCanBeEdited`,
   `everyFileStructureCanBeEditedAndSaved`, `aFailedVerificationLeavesTheDocumentAsItWas`,
   `editingAPageDeepInsideALargeDocumentIsQuick`
+- engine `ParagraphRoomTest` (13), on a document made for it (`room.pdf`) and on a turned
+  page of `flow_odd.pdf`:
+  `aParagraphTakesTheRoomAboveARuleAPictureOrABarAndStopsThere` (a line more at full size,
+  two lines more set smaller and clear of what is under it; six steps undone to the file
+  that was opened), `whatIsTheParagraphsOwnEndsNoRoom` (an underline, a tint behind some
+  words, lines down the page, the icon of a note, a link: two lines more at full size),
+  `aParagraphStaysInItsPanelItsFrameItsCellAndItsBalloon`,
+  `aParagraphStopsAtAFieldOfTheFormAndAtAStamp`, `aLabelDoesNotRunUnderTheFieldBesideIt`,
+  `aHeadingOnATintStaysOnIt`, `aParagraphThatReadsUpThePageStopsAtTheRuleBesideIt`,
+  `onAPageThatIsShownTurnedTheRoomEndsWhereTheReaderSeesTheRule`,
+  `aParagraphOnAPictureGoesAsFarAsThePictureDoes`,
+  `aPictureThatBeginsWithinTheLastLineLeavesNoRoom`,
+  `whereMovingIsAskedForABalloonIsNotLeftByItsFootEither`,
+  `whatHasNoRoomAtAllIsSetAtTheSmallestSizeAndSaysSo`,
+  `linesThatAreBrokenByHandStopAtTheRuleToo`. After each edit every other word and every
+  drawn thing of the page is where it was, and what lies on the pages is counted. Three of
+  the tests make the same edits with moving switched off and with moving asked for, a
+  fourth asks for moving in the balloon. With the rule switched off for a trial, eleven of
+  the thirteen fail (the two that do not are about what ends no room, and about the field
+  beside a label, which is another rule)
+- engine `FlowPlannerTest`: `aParagraphOnAPictureHasTheRoomThePictureGivesItAndNoMore`,
+  `whatBeginsWithinTheLastLineOfTheParagraphLeavesItNoRoom`,
+  `aTintBehindSomeWordsOfTheLastLineSaysNothing`,
+  `aFrameOfStraightLinesIsNoNarrowerForTheParagraphThanForItsNeighbour`; engine
+  `GraphicsTest.theStraightSidesOfAPathAreKnownAsFarAsTheyCanBeSeen` (a panel, a frame, a
+  grid drawn as one shape, an oval, open shapes that are filled, lines that are clipped, a
+  shape of 6,400 lines)
 - engine `TextLayoutTest` (6), `FontBookTest` (4), `ExtractionTest` (paragraph detection per
   producer, clipped and invisible text)
 - app: `doubleTapOnAParagraphOffersItForEditingAndSavingRewritesTheFile`,
@@ -618,7 +725,9 @@ paragraph's text. **Save** replaces the paragraph in the PDF, immediately and in
 - cross-check: every edited file – structure (qpdf), new text present and old text gone
   according to PDFium, MuPDF and Poppler, original bytes an untouched prefix, and **rendered
   by PDFium the page is pixel-identical to the original outside the edited paragraph** (other
-  pages identical altogether).
+  pages identical altogether). In the files of `ParagraphRoomTest` the part of the page
+  that may differ ends half a point before the rule, picture, frame or field that ends the
+  room: drawn by PDFium, that thing and everything beyond it is pixel for pixel what it was.
 - **Not automated:** whether the *new* paragraph looks good (font match, spacing). Renders were
   inspected by eye while building (`tools/cross_validate.py --render`).
 
@@ -1975,10 +2084,12 @@ Every step can be taken back with **Undo**.
 
 > **Where this stands.** The engine does everything described here, and every test named
 > below runs against it. The app does not use the moving yet: it still asks the engine to
-> change a paragraph in the room it has (`reflow = false`, feature 6 as it was). It is
-> switched on in the app in the next step, together with the app's own check of saved pages,
-> its messages and the device tests. One part works in the app already, because it needs no
-> moving: what is marked on a paragraph stays on its words when the paragraph is edited.
+> change a paragraph in the room it has (`reflow = false`, feature 6). It is switched on in
+> the app in the next step, together with the app's own check of saved pages, its messages
+> and the device tests. Two parts are in the app already, because they need no moving: what
+> is marked on a paragraph stays on its words when the paragraph is edited, and a paragraph
+> that gets longer where it stands stops at the rule, picture, frame or field that ends its
+> room (feature 6; the engine's tests cover it, the app's do not ask for it yet).
 
 **What it does.** When the new text of a paragraph takes up more lines than the old, what is
 below it on the page goes down by the difference; when it takes up fewer, what is below comes
@@ -2065,6 +2176,17 @@ own).
 - **A row of a table gets no lower than its tallest cell**, and a cell that grows into room
   its row already has moves nothing. A move of less than a tenth of the type size is not
   made.
+- **What the paragraph stands in or on.** A frame or panel of straight lines around the
+  paragraph is made longer with it. A picture it stands on and a shape that is bent – an
+  oval, a balloon – cannot be. The paragraph grows on them as far as they go (its
+  descenders stay a quarter of the type size clear of their lower edge), and nothing moves
+  for it: what stands below the picture stands below the picture, however long the
+  paragraph on it is. A line more than that is refused (`FRAME_FULL`). So is any growth
+  where something that does not move begins within the paragraph's last line – a signature
+  put over its end (`ENTANGLED`): there is no saying where "below the paragraph" begins.
+  In both cases the paragraph is changed in the room it has, which is measured in the same
+  way (feature 6, "The room a paragraph has"). A tint behind some words of the last line
+  says nothing: what is below moves as if it were not there.
 - **In columns**, what stands under both – a rule, a note across the page – makes room only
   when the growing column reaches it, and does not come up while the other column is as
   long as it was. Nothing that moves is brought nearer to something that stays than it was
@@ -2102,10 +2224,10 @@ own).
   |---|---|
   | `SWITCHED_OFF` | the caller asked for it (`reflow = false`) |
   | `NOT_BODY_TEXT` | the paragraph is a running head or page number, or does not run straight across the page |
-  | `ENTANGLED` | other text or a picture lies across the paragraph's last line, or something that stays is where moved things would go |
+  | `ENTANGLED` | other text lies across the paragraph's last line; something that cannot move begins within that line (a picture or a stamp put over the end of the paragraph); or something that stays is where moved things would go |
   | `COLUMN_FULL` | the text is in columns and this one has no room |
   | `COLUMN_FULL` (again) | the page is full and columns of text stand side by side at its foot: their lower ends cannot go to another page together |
-  | `FRAME_FULL` | a frame around the text would have to grow out of the part of the page that is in use, or out of what it is clipped to; or the paragraph is in a frame or a table with lines down it and would have to go on on the next page |
+  | `FRAME_FULL` | a frame around the text would have to grow out of the part of the page that is in use, or out of what it is clipped to; the paragraph is in a frame or a table with lines down it and would have to go on on the next page; or it stands on a picture or in a shape that cannot be made longer (an oval, a balloon) and would leave it by its foot |
   | `PAGE_FULL` | the page is full and what no longer fits cannot go to another page: light or unseen text, which is only read on the ground it stands on |
   | `TOO_FAR` | what no longer fits would fill more than twenty pages, or holds something larger than a page |
   | `PAGE_LAYOUT` | the page is written in a way that does not allow drawing part of it elsewhere (text used as a clipping path that is never closed, content that cannot be read to its end) |
@@ -2327,8 +2449,16 @@ own).
 
 **Known limits**
 - **Where nothing can be moved** (the table above) the paragraph is changed in the room it
-  has: scaled down to 60 % at most and then allowed to run over what follows, as in version
-  1.1 – and the result says so (`overflowed`).
+  has (feature 6, "The room a paragraph has"): set smaller, to 60 % at most, so that it
+  stays above what is under it and inside what is around it, and only then allowed to run
+  over what follows – and the result says so (`overflowed`).
+- **A panel with rounded corners is made longer between its corners only.** Where the
+  paragraph ends beside the rounding of its lower corners, the panel is not cut there: the
+  paragraph is changed in the room the panel has and set smaller if need be.
+- Something that is drawn over a few words of the last line and reaches below it without
+  being a plain tint – a ring round them, a small picture among them – is taken for a
+  neighbour in the paragraph's row: what is below moves by as much as the paragraph
+  outgrows it, which is a little less than it grew.
 - Frames and tables with lines down them are not split between pages, and a column that is
   full is not carried over into the next column.
 - **No rules of typesetting are kept at the foot of a page.** A heading may come to stand
@@ -2391,6 +2521,9 @@ own).
 **Should be tested**
 - The rules of the planner one by one, on made-up pages: growth, shrinking, deletion, rows
   and columns, frames, pictures, what stays, refusals.
+- A paragraph on a picture, in an oval, in a panel beside a taller cell; something that
+  begins within its last line; a tint behind some of its words – on made-up pages and on
+  real ones, with the same answer from the edit in place.
 - Real pages of each kind: running text with heads and feet, a table with rules, a tinted
   panel, two columns, text beside a picture, labels with text beside them, forms drawn
   twice, pictures written into the content, shadings, a turned page, a page that cannot be
@@ -2445,16 +2578,17 @@ own).
 
 | Test | Where | Covers |
 |---|---|---|
-| `FlowPlannerTest` (63) | engine | the rules, with boxes: `everythingBelowTheParagraphMovesByAsMuchAsItGrows`, `inATableTheRowsBelowMoveAndTheCellsOfTheSameRowStay`, `aRowGetsNoLowerThanItsTallestCell`, `inColumnsOnlyTheColumnOfTheParagraphMoves`, `twoLanguagesSideBySideAreRowsAlthoughBothSidesAreRunningText`, `whatLiesAcrossBothColumnsBelowThemMakesRoomOnlyWhenItHasTo`, `aThinRuleBelowBothColumnsIsNotPulledUpThroughTheOtherColumn`, `textBesideAPictureMovesAndThePictureStays`, `aFrameWithRoundedCornersGrowsBetweenItsCornersOnly`, `aHeadingThatFollowsADeletedParagraphKeepsTheDistanceItHad`, `whatIsSetWellApartFromADeletedParagraphComesUpByTheParagraphAndNoMore`, `whatStandsBesideALineAndReachesALittleBelowItKeepsTheRowAsItIs`, `aFullColumnIsRefused`, `otherTextAcrossTheLastLineOfTheParagraphIsRefused` and twenty-six more. What no longer fits: `whatPassesTheLowestLineOfTextLeavesThePageFromThereDown`, `whatStandsBesideTheFirstThingThatLeavesLeavesWithIt`, `aLineThatBeginsAboveTheFirstThingThatLeavesStays`, `aParagraphThatGoesOnOnTheNextPageTakesAllThatIsBelowItAlong`, `aParagraphInAFrameOrAColumnDoesNotGoOnOnTheNextPage`, `theLowerEndsOfTwoColumnsDoNotLeaveThePage`, `theLastRowsOfATableLeaveThePageTogether`, `aTableWithLinesDownItIsNotPartedByTheEndOfThePage`, `whatIsDrawnAsOneLeavesAsOne`, `aPageThatTakesInLinesMovesItsTextDownAndPassesOnWhatNoLongerFits`, `aPageInColumnsThatIsFullTakesNothingIn`. The foot of the page: `whiteSpaceIsUsedUpBeforeAnythingLeavesThePage`, `theLowestWhiteSpaceIsTheOneThatIsUsed`, `theSpaceBetweenParagraphsIsNotWhiteSpaceToUseUp`, `aFrameThatGrowsComesDownTowardsWhatIsHeldLikeTheTextInIt`, `whenTheParagraphItselfGoesOnEverythingBelowItGoesWithIt`, `aPageThatTakesLinesInUsesUpItsWhiteSpaceToo`, `whatStandsInTheMarginAtTheFootStaysAndIsInNobodysWay`, `aBoxThatHasToLeaveTakesTheLabelItStandsUnderAlong`, `linesToWriteOnLeaveThePageTogetherAndTheirLabelWithThem`, `aSignatureUnderTheClosingOfALetterTakesTheClosingAlong`, `aPictureUnderRunningTextLeavesByItself`, `theRuleUnderTheLastRowLeavesWithItsRowAndTheRuleAboveItStays` |
+| `FlowPlannerTest` (67) | engine | the rules, with boxes: `everythingBelowTheParagraphMovesByAsMuchAsItGrows`, `inATableTheRowsBelowMoveAndTheCellsOfTheSameRowStay`, `aRowGetsNoLowerThanItsTallestCell`, `inColumnsOnlyTheColumnOfTheParagraphMoves`, `twoLanguagesSideBySideAreRowsAlthoughBothSidesAreRunningText`, `whatLiesAcrossBothColumnsBelowThemMakesRoomOnlyWhenItHasTo`, `aThinRuleBelowBothColumnsIsNotPulledUpThroughTheOtherColumn`, `textBesideAPictureMovesAndThePictureStays`, `aFrameWithRoundedCornersGrowsBetweenItsCornersOnly`, `aHeadingThatFollowsADeletedParagraphKeepsTheDistanceItHad`, `whatIsSetWellApartFromADeletedParagraphComesUpByTheParagraphAndNoMore`, `whatStandsBesideALineAndReachesALittleBelowItKeepsTheRowAsItIs`, `aFullColumnIsRefused`, `otherTextAcrossTheLastLineOfTheParagraphIsRefused` and twenty-six more. What the paragraph stands in or on: `aParagraphOnAPictureHasTheRoomThePictureGivesItAndNoMore` (also in a balloon), `whatBeginsWithinTheLastLineOfTheParagraphLeavesItNoRoom`, `aTintBehindSomeWordsOfTheLastLineSaysNothing`, `aFrameOfStraightLinesIsNoNarrowerForTheParagraphThanForItsNeighbour`. What no longer fits: `whatPassesTheLowestLineOfTextLeavesThePageFromThereDown`, `whatStandsBesideTheFirstThingThatLeavesLeavesWithIt`, `aLineThatBeginsAboveTheFirstThingThatLeavesStays`, `aParagraphThatGoesOnOnTheNextPageTakesAllThatIsBelowItAlong`, `aParagraphInAFrameOrAColumnDoesNotGoOnOnTheNextPage`, `theLowerEndsOfTwoColumnsDoNotLeaveThePage`, `theLastRowsOfATableLeaveThePageTogether`, `aTableWithLinesDownItIsNotPartedByTheEndOfThePage`, `whatIsDrawnAsOneLeavesAsOne`, `aPageThatTakesInLinesMovesItsTextDownAndPassesOnWhatNoLongerFits`, `aPageInColumnsThatIsFullTakesNothingIn`. The foot of the page: `whiteSpaceIsUsedUpBeforeAnythingLeavesThePage`, `theLowestWhiteSpaceIsTheOneThatIsUsed`, `theSpaceBetweenParagraphsIsNotWhiteSpaceToUseUp`, `aFrameThatGrowsComesDownTowardsWhatIsHeldLikeTheTextInIt`, `whenTheParagraphItselfGoesOnEverythingBelowItGoesWithIt`, `aPageThatTakesLinesInUsesUpItsWhiteSpaceToo`, `whatStandsInTheMarginAtTheFootStaysAndIsInNobodysWay`, `aBoxThatHasToLeaveTakesTheLabelItStandsUnderAlong`, `linesToWriteOnLeaveThePageTogetherAndTheirLabelWithThem`, `aSignatureUnderTheClosingOfALetterTakesTheClosingAlong`, `aPictureUnderRunningTextLeavesByItself`, `theRuleUnderTheLastRowLeavesWithItsRowAndTheRuleAboveItStays` |
 | `FlowSurveyTest` (7) | engine | `runningHeadsAndPageNumbersAreKnownByStandingOnTheNextPageToo`, `aPageNumberAtTheFootIsKnownWithoutAnotherPageToCompare`, `aLongParagraphThatBeginsAlikeOnEveryPageIsText`, `aPageIsFullWhereThePagesOfTheDocumentEnd`, `textUpTheMarginAndAGroundBelongToThePage`, `whatStandsByItselfInTheMarginAtTheFootBelongsToThePage`, `whatStandsRightUnderALabelBelongsToTheTextAndAStripeAcrossThePageDoesNot` |
-| `GraphicsTest` (9) | engine | lines, shapes, pictures, forms and shadings are read where they are drawn, on plain and turned pages; curves and slanted lines; what is clipped away; `textThatIsAlsoAClippingPathMakesAPageImmovable` |
+| `GraphicsTest` (10) | engine | lines, shapes, pictures, forms and shadings are read where they are drawn, on plain and turned pages; curves and slanted lines; what is clipped away; `textThatIsAlsoAClippingPathMakesAPageImmovable`; `theStraightSidesOfAPathAreKnownAsFarAsTheyCanBeSeen` |
+| `ParagraphRoomTest` (13) | engine | where nothing moves (feature 6, "The room a paragraph has"); with moving asked for: `aParagraphOnAPictureGoesAsFarAsThePictureDoes` (`NOT_NEEDED`, then `FRAME_FULL`), `aPictureThatBeginsWithinTheLastLineLeavesNoRoom` (`ENTANGLED`), `whereMovingIsAskedForABalloonIsNotLeftByItsFootEither` (`FRAME_FULL`), `aParagraphThatReadsUpThePageStopsAtTheRuleBesideIt` (`NOT_BODY_TEXT`) – each time the paragraph ends up in the room it has, set smaller |
 | `ParagraphFlowTest` (12) | engine | a report of four pages with heads and feet, within a page: `aShorterParagraphPullsUpWhatIsBelowIt`, `aLongerParagraphPushesDownWhatIsBelowItAndALinkGoesWithItsText`, `emptyingAParagraphLetsWhatFollowedItTakeItsPlace`, `theLastParagraphOfAPageGrowsIntoTheRoomBelowIt`, `whatEveryPageHasIsEditedWhereItIs`, `withMovingSwitchedOffEverythingStaysWhereItIs`, `aParagraphOfAsManyLinesAsBeforeMovesNothing`, `editsCanFollowEachOtherAndEachCanBeUndone`, `movedTextCanBeFoundSelectedHighlightedAndEdited`, `highlightsGoWithTheTextTheyAreOn`, `aSavedCopyHoldsNothingOfWhatWasRemoved`, `whenMovingGoesWrongTheParagraphIsEditedInPlace` |
 | `FlowLayoutsTest` (25) | engine | pages that are not one column of text. An invoice: `aRowOfATableGrowsAndTheRowsBelowMakeRoom`, `aRowOfATableShrinksAndTheRowsBelowCloseUp`, `aCellGrowsIntoTheRoomItsRowHasAndStaysBetweenTheLinesOfItsColumn`, `aCellThatOutgrowsItsRowMakesTheRowHigher`, `aPanelGrowsWithTheTextInIt`, `anAddressGrowsByTheLinesThatAreTyped`, `aHighlightAcrossRowsIsPulledApartWithThem`, `aTickGoesWithItsBoxAndCanBeTakenOffAgain`, `aTickThatWasAllThatMovedLeavesNothingBehindWhenItIsTakenOff`. Two columns: `inTwoColumnsOnlyTheColumnOfTheParagraphMovesAndWhatIsBelowBothMakesRoom`, `aShorterParagraphInAColumnPullsUpItsColumnOnly`, `theOtherColumnMovesJustTheSame`, `theLastParagraphOfAColumnGrowsIntoTheRoomBelowIt`, `aColumnThatWouldRunOffThePageStaysAsItIs`, `inAnArticleOfTwoColumnsTheOtherColumnIsNotTouched`. Beside a picture: `textBesideAPictureGoesDownAndThePictureStays`, `comingUpBesideAPictureTheTextBelowThePictureStaysWhereItIs`. Labels: `rowsOfLabelsAndTextMoveTogether`, `aRowOfLabelAndTextShrinksAndTheRowsBelowComeUp`, `aLabelGrowsWithoutMovingAnythingAndKeepsToItsSide`. Unusual pages: `formsDrawnTwicePicturesInTheContentAndShadingsMoveAndTextInTheMarginStays`, `onATurnedPageDownIsWhereTheReaderSeesIt`, `aPageThatCannotBeTakenApartIsEditedInPlace`, `aFormThatIsDrawnOnTwoPagesIsChangedOnTheEditedPageOnly`. Forms: `theFieldsOfAFormGoDownWithTheirLabels` |
 | `FlowOverflowTest` (17) | engine | what no longer fits, on the report and on other documents. Onto the page that carries on: `whatNoLongerFitsOnAFullPageGoesOnAtTheHeadOfTheNext`, `aParagraphAtTheFootOfAFullPageGoesOnOnTheNextPage`. A page is added: `atTheEndOfTheDocumentAPageIsAddedForWhatNoLongerFits`, `onAPageThatEndsEarlyAParagraphThatNoLongerFitsGetsAPageOfItsOwn`, `aParagraphThatThePageEndPartsGoesOnOnThePageThatIsAdded`, `theParagraphItselfGoesOnOnThePageThatIsAddedAndWhatFollowedItKeepsItsDistance`, `aParagraphThatGrowsByHalfAPageTakesAPictureAndARuleAlong`. More than a page: `textOfMoreThanAPageGetsAsManyPagesAsItTakes`, `anEditMayAddTwentyPagesAndNoMore`. What lies on the page: `highlightsGoWithTheirLinesToTheNextPage` (one of them parted between two pages; a link), `aSignatureGoesDownWithTheTextAndOnToTheNextPage`. One edit after another: `aPageThatTookTextInTakesInMoreAndCanBeEditedOn`, `aParagraphThatGetsShorterDoesNotBringBackWhatWentOn`, `aSavedCopyOfADocumentThatGrewIsTheDocumentAsItIsShown`. The page that is added: `aPageThatIsAddedIsAsLargeAsThePageBeforeItWhereverThatPageBegins`, `aPageThatIsAddedTakesItsPlaceAmongThePagesTheirNumbersAndTheirBookmarks`. And `whenTheSaveIsTurnedDownNoPageIsAddedAndEveryPageIsAsItWas`. After each edit every page of the document is compared with what it was: each word and each drawn thing stayed, moved by the distance, left for the next page or came from the one before, and nothing else is there; each edit is undone to the byte |
 | `FlowBookTest` (7) | engine | a book of 25 pages with wider inner margins, chapters that end early and begin lower, a table on a page on its side, a plate with a white caption, and a page in two columns: `whatNoLongerFitsGoesFromPageToPageUntilAPageHasRoom`, `aParagraphThatEndedWithItsPageKeepsItsDistanceAndAChapterThatDidGetsAPage`, `aPageOfAnotherShapeOrKindIsNotWrittenOn`, `aChangeGoesThroughTheFullPagesThatFollowToTheEndOfTheBook`, `whereMoreThanEightPagesWouldChangeAPageIsAddedRightBehindTheParagraph`, `lightTextOnAPictureStaysOnIt`, `columnsOfAFullPageStayAsTheyAre` |
 | `FlowFootTest` (8) | engine | the foot of the page, on real pages. A document made for it (a full page with initials and a rule in the margin; the page it carries on to, which ends with a line to sign on and a signature on it; a letter signed on the last line of its page): `whatStandsInTheMarginStaysAndASignatureGoesWithItsLine`, `whiteSpaceAboveALineToSignOnIsUsedUpBeforeTheLineLeavesThePage` (as many lines as leave an empty line, then one more; each step undone). Put on a page with this app: `aSignatureAtTheFootOfAPageStaysThereWhileThereIsWhiteSpaceAboveIt`, `initialsPutInTheMarginOfAFullPageStayThereWhenItsTextGoesOn`. A form, a letter and a table that end with something under a short line: `linesToWriteOnInTheMarginGoWithTheirLabelAndAStripeAcrossTheFootStays` (and come up with it when the text gets shorter), `linesToWriteOnThatHaveNoRoomLeaveTogetherAndTakeTheirLabelAlong`, `aSignatureUnderTheClosingOfALetterGoesOnWithTheClosing`, `theRuleUnderTheLastRowOfATableGoesOnWithThatRow`. Switched off for a trial, the rules for labels make nine of these and of the planner's and the survey's tests fail |
 | `WordMarksTest` (15) | engine | what is marked on the edited paragraph. Every test reads the page again after the edit and asks which words lie under each box of each mark. Which words are the same: `wordsArePairedInTheirOrderAndAsManyAsCanBe`. Highlights: `aHighlightGoesWithItsWordsToAnotherLine`, `aHighlightOverTwoLinesIsOneBoxWhereItsWordsStandOnOneLineAndTwoAgainWhereTheyDoNot`, `wordsPutInBetweenMarkedWordsAreMarkedAndWordsPutInBesideThemAreNot` (also words put in their stead, and one taken out), `aMarkWhoseWordsAreTakenOutIsGoneAndTheOthersStay` (and all text replaced), `aMarkIsPartedWhereThePageEnds`, `aMarkThatRunsOnIntoTheNextParagraphIsFoundOnItsWordsInBoth`, `aMarkFollowsWhereTheParagraphIsNotMovedAndItsTypeIsMadeSmaller` (`reflow = false`), `aMarkOnAWordThatWasPartedAtTheEndOfALineIsOnTheWordWhereItStandsWhole` (and a mark on one part of such a word). However the paragraph is set: `marksFollowInCentredRightAlignedAndJustifiedText`, `marksFollowOnPagesThatAreShownTurned` (every quarter turn, cropped, a page that does not begin at 0, 0; along the line, then parted by its end). Links: `aLinkGoesWithItsWordsAndIsTwoWhereTheyStandOnTwoLines` (a link with a rectangle and one with a box for each line; their targets; the linked words taken out). Other programs' marks: `marksMadeElsewhereFollowTheirWords` (boxes in either order of corners, a rectangle only, an underline; boxes that end inside a word; a comma put behind the last marked word), `underlinesStrikeOutsAndHiddenMarksFollowAndWhatHangsOnAMarkGoesWithIt` (each is drawn where it is now; a highlight with a note window and a reply goes with its sentence), `aBoxThatLiesOnOtherTextAsWellIsNotThisParagraphsAndIsLeftAsItIs`. Steps are undone to the byte |
-| `FlowSweepTest` (1) | engine | `everyParagraphOfEveryDocumentCanBeMadeLongerShorterAndEmptyAndThePageStaysInOrder`: in each of 37 test documents (all that open without a password), up to five paragraphs on each of four pages are made longer, shorter and (two of them) empty, and two of them much longer – some thirty lines, which no page has room for; about 870 edits. After each one every other word and every drawn thing of the page is where it was or lower by exactly `movedBy`, in the order it was read in, or has left the page; the page before is untouched; no moved block is drawn inside another; undo gives back the document as it was, page for page; no edit ends as `FAILED`. What each edit came to is written to `pdfcore/build/flow-sweep-edits.txt` |
+| `FlowSweepTest` (1) | engine | `everyParagraphOfEveryDocumentCanBeMadeLongerShorterAndEmptyAndThePageStaysInOrder`: in each of 38 test documents (all that open without a password), up to five paragraphs on each of four pages are made longer, shorter and (two of them) empty, and two of them much longer – some thirty lines, which no page has room for; about 910 edits. After each one every other word and every drawn thing of the page is where it was or lower by exactly `movedBy`, in the order it was read in, or has left the page; the page before is untouched; no moved block is drawn inside another; undo gives back the document as it was, page for page; no edit ends as `FAILED`. What each edit came to is written to `pdfcore/build/flow-sweep-edits.txt` |
 | `ParagraphEditTest` | engine | the edits in place of feature 6, unchanged; `embeddedUnicodeAndType3FontsCanBeEdited` now also sees a line in a font of the document's own come up |
 | `ImagePlacementTest` | engine | `textOnASignedPageCanStillBeEditedHighlightedAndSignedAgain` edits in place (`reflow = false`): it counts what the page's own content draws, and a picture that was moved is drawn from a block |
 | cross-check | script | for 50 parts of pages that the tests say were moved, and for 28 parts that went on to another page, PDFium, MuPDF and Poppler each draw the part at its new place pixel for pixel as they drew it at the old one in the document before the edit. Outside the edited paragraph, the moved parts and what came in, the pages are pixel-identical to what they were; a page that was added is empty paper but for what went on to it; pages that were not changed are identical altogether, also when they are one place further on. Words that left a page or came to one are counted on both pages, before and after, in the text PDFium, MuPDF and Poppler read (12 counts). For 44 boxes of marks on edited paragraphs (`marked`): PDFium has an annotation of that kind with a box at that place and MuPDF one whose rectangle holds it; the characters each of the two reads inside the box spell exactly the words the test expects, no letter more and none less; and drawn with and without annotations by both, the box is tinted (a highlight) or has a line along it (underline, strike-out, squiggly line) |

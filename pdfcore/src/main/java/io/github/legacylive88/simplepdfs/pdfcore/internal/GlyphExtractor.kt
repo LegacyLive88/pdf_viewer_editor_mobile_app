@@ -210,6 +210,16 @@ internal class Graphic(
      * page, or what it is clipped to, ends.
      */
     @JvmField val room: Float = Float.MAX_VALUE,
+    /**
+     * For a path: its straight lines that run along the page or down it, as far as they can
+     * be seen – four numbers each, from one end to the other (display space). Where they
+     * are is where a frame, a panel or the grid of a table has its sides, which the box
+     * around all of it does not say. Null for what is not a path, and for a path of more
+     * such lines than are kept ([GlyphExtractor.MOST_SIDES]): a drawing rather than a frame.
+     */
+    @JvmField val sides: FloatArray? = null,
+    /** For a path that is drawn with a line: half the width of that line (display space). 0 for a shape that is only filled. */
+    @JvmField val stroke: Float = 0f,
 ) {
     /**
      * True when the part of this path below the height [y] can be moved down or up without
@@ -670,6 +680,50 @@ internal class GlyphExtractor(private val page: PDPage, private val geom: PageGe
         var startY = 0f
         var slanted: ArrayList<Float>? = null
 
+        /** The straight lines along the page and down it, four numbers each; null once there were more than are kept. */
+        var sides: FloatArray? = FloatArray(0)
+        var sideCount = 0
+
+        /** The lines that filling the shape adds: from where a part of it was left open back to where that part began. */
+        var open: FloatArray = FloatArray(0)
+        var openCount = 0
+
+        fun side(x1: Float, y1: Float, x2: Float, y2: Float) {
+            var s = sides ?: return
+            if (sideCount >= MOST_SIDES) {
+                sides = null
+                return
+            }
+            if (4 * sideCount == s.size) {
+                s = s.copyOf(max(16, 2 * s.size))
+                sides = s
+            }
+            val at = 4 * sideCount
+            s[at] = x1; s[at + 1] = y1; s[at + 2] = x2; s[at + 3] = y2
+            sideCount++
+        }
+
+        /** A part of the shape ends here. Where it was not closed, filling it closes it. */
+        fun part() {
+            if (!hasPoint || max(abs(x - startX), abs(y - startY)) <= STRAIGHT || openCount >= MOST_SIDES) return
+            if (4 * openCount == open.size) open = open.copyOf(max(8, 2 * open.size))
+            val at = 4 * openCount
+            open[at] = x; open[at + 1] = y; open[at + 2] = startX; open[at + 3] = startY
+            openCount++
+        }
+
+        /** The shape is filled: the parts that were left open are closed by a line each. */
+        fun closeParts() {
+            for (i in 0 until openCount) line(open[4 * i], open[4 * i + 1], open[4 * i + 2], open[4 * i + 3])
+            openCount = 0
+        }
+
+        private fun line(x1: Float, y1: Float, x2: Float, y2: Float) {
+            val across = abs(x2 - x1)
+            val down = abs(y2 - y1)
+            if (min(across, down) > STRAIGHT) slant(y1, y2) else if (max(across, down) > SIDE) side(x1, y1, x2, y2)
+        }
+
         fun point(px: Float, py: Float) {
             left = min(left, px); right = max(right, px)
             top = min(top, py); bottom = max(bottom, py)
@@ -681,7 +735,7 @@ internal class GlyphExtractor(private val page: PDPage, private val geom: PageGe
         }
 
         fun lineTo(px: Float, py: Float) {
-            if (hasPoint && min(abs(px - x), abs(py - y)) > STRAIGHT) slant(y, py)
+            if (hasPoint) line(x, y, px, py)
             point(px, py)
             x = px; y = py
             hasPoint = true
@@ -721,6 +775,7 @@ internal class GlyphExtractor(private val page: PDPage, private val geom: PageGe
                 fun dy(i: Int) = t.y(v[i], v[i + 1]).toFloat()
                 when (name) {
                     "m" -> {
+                        p.part()
                         p.x = dx(0); p.y = dy(0)
                         p.startX = p.x; p.startY = p.y
                         p.hasPoint = true
@@ -731,6 +786,7 @@ internal class GlyphExtractor(private val page: PDPage, private val geom: PageGe
                         val x = v[0]; val y = v[1]; val w = v[2]; val h = v[3]
                         val xs = doubleArrayOf(x, x + w, x + w, x)
                         val ys = doubleArrayOf(y, y, y + h, y + h)
+                        p.part()
                         p.hasPoint = false
                         for (i in 0..4) {
                             val k = i % 4
@@ -762,6 +818,8 @@ internal class GlyphExtractor(private val page: PDPage, private val geom: PageGe
                 if (p.left > p.right) return
                 // closing a shape may add a line: the one back to where it began
                 if (name != "S" && name != "n" && p.hasPoint) p.lineTo(p.startX, p.startY)
+                // filling it closes every part of it that was left open
+                if (name != "S" && name != "s" && name != "n") p.closeParts()
                 if (name != "n") {
                     var grow = 0f
                     if (name != "f" && name != "F" && name != "f*") {
@@ -774,6 +832,7 @@ internal class GlyphExtractor(private val page: PDPage, private val geom: PageGe
                             Graphic(
                                 Graphic.PATH, ctx.id, ctx.opIndex, p.firstOp, box[0], box[1], box[2], box[3],
                                 merged(p.slanted), p.clips, p.toDisplay, streamCounter++, visible[3],
+                                seen(p.sides, p.sideCount, grow), grow,
                             ),
                         )
                     }
@@ -807,6 +866,40 @@ internal class GlyphExtractor(private val page: PDPage, private val geom: PageGe
         val box = intersect(visible, floatArrayOf(xs.min(), ys.min(), xs.max(), ys.max()))
         if (box[0] > box[2] || box[1] > box[3]) return
         graphics.add(Graphic(kind, ctx.id, ctx.opIndex, ctx.opIndex, box[0], box[1], box[2], box[3], null, false, null, streamCounter++))
+    }
+
+    /**
+     * The straight lines of a path as far as they can be seen at this point of the content:
+     * cut to what the page is clipped to, without those that are outside it.
+     *
+     * @param grow half the width of the line they are drawn with
+     */
+    private fun seen(sides: FloatArray?, count: Int, grow: Float): FloatArray? {
+        if (sides == null) return null
+        val out = FloatArray(4 * count)
+        var n = 0
+        for (i in 0 until count) {
+            var x1 = sides[4 * i]; var y1 = sides[4 * i + 1]
+            var x2 = sides[4 * i + 2]; var y2 = sides[4 * i + 3]
+            if (abs(y2 - y1) <= STRAIGHT) {
+                // along the page
+                if (max(y1, y2) + grow < visible[1] || min(y1, y2) - grow > visible[3]) continue
+                val from = max(min(x1, x2), visible[0])
+                val to = min(max(x1, x2), visible[2])
+                if (to - from <= SIDE) continue
+                x1 = from; x2 = to
+            } else {
+                // down the page
+                if (max(x1, x2) + grow < visible[0] || min(x1, x2) - grow > visible[2]) continue
+                val from = max(min(y1, y2), visible[1])
+                val to = min(max(y1, y2), visible[3])
+                if (to - from <= SIDE) continue
+                y1 = from; y2 = to
+            }
+            out[n] = x1; out[n + 1] = y1; out[n + 2] = x2; out[n + 3] = y2
+            n += 4
+        }
+        return if (n == out.size) out else out.copyOf(n)
     }
 
     /** The heights at which a path is not straight, as few stretches as say the same. */
@@ -1207,6 +1300,12 @@ internal class GlyphExtractor(private val page: PDPage, private val geom: PageGe
 
         /** A line counts as running along or across the page when it strays less than this, in points. */
         private const val STRAIGHT = 0.05f
+
+        /** A straight line of a path is kept as one of its sides ([Graphic.sides]) when it is longer than this, in points. */
+        private const val SIDE = 1f
+
+        /** No more sides than this are kept of one path: what has more is a drawing, and is known by the box around it. */
+        const val MOST_SIDES = 6000
 
         /** More separate stretches of curves than this in one path are remembered as one. */
         private const val MAX_STRETCHES = 12

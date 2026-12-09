@@ -249,7 +249,7 @@ internal class ParagraphFlow(
             flow = null
             kept = fitting(s)
             val newLast = if (lines.isEmpty()) null else plan.firstBaseline + (kept - 1) * plan.leading
-            val r = FlowRequest(p.index, left, p.top, right, first.v, last.v, plan.fontSize, newLast, kept < lines.size)
+            val r = FlowRequest(p.index, left, p.top, right, first.v, last.v, plan.fontSize, newLast, kept < lines.size, last.top)
             request = r
             try {
                 flow = FlowPlanner.plan(s.page, r)

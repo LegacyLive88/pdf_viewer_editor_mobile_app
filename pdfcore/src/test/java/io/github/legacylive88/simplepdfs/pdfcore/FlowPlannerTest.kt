@@ -612,6 +612,80 @@ class FlowPlannerTest {
     }
 
     @Test
+    fun aParagraphOnAPictureHasTheRoomThePictureGivesItAndNoMore() {
+        // the picture reaches down to 300; the paragraph on it is the only text it carries
+        picture("picture", 60f, 100f, 540f, 300f)
+        paragraph("a", 1, 130f, 2, 80f, 500f)
+        paragraph("after", 2, 340f, 2)
+        // three lines more: they have room on the picture, and nothing has to make way
+        val inside = plan(1, 5)
+        assertTrue(inside.nothingMoves)
+        assertEquals(0f, inside.shift, 0f)
+        // the twelfth line would end 2.75 above the picture's edge: that is as near as it may come
+        assertTrue(plan(1, 12).nothingMoves)
+        // the thirteenth would stand on that edge. A picture is not made longer, and the
+        // paragraph does not leave it by the foot
+        assertEquals(FlowRefusal.FRAME_FULL, refusal(1, 13))
+        // the same in a balloon, which is a path, but one that cannot be cut and pulled apart
+        items.clear()
+        box("balloon", 60f, 100f, 540f, 300f, slanted = floatArrayOf(100f, 300f))
+        paragraph("a", 1, 130f, 2, 80f, 500f)
+        paragraph("after", 2, 340f, 2)
+        assertTrue(plan(1, 12).nothingMoves)
+        assertEquals(FlowRefusal.FRAME_FULL, refusal(1, 13))
+        // getting shorter on it is nobody's business
+        assertTrue(plan(1, 1).nothingMoves)
+    }
+
+    @Test
+    fun whatBeginsWithinTheLastLineOfTheParagraphLeavesItNoRoom() {
+        // a signature that was put over the end of the paragraph: it begins four points above
+        // the line the paragraph ends on, and it stays where it is
+        paragraph("a", 1, 110f, 2)
+        picture("signature", 100f, 120f, 220f, 170f)
+        paragraph("b", 2, 200f, 2)
+        assertEquals(FlowRefusal.ENTANGLED, refusal(1, 3))
+        // a box of straight lines that begins there is no better: it is not around the
+        // paragraph, and nothing in it moves that it could grow with
+        items.clear()
+        paragraph("a", 1, 110f, 2)
+        box("box", 100f, 120f, 220f, 170f)
+        assertEquals(FlowRefusal.ENTANGLED, refusal(1, 3))
+        // one line less, or as many: nothing is asked of it, and nothing moves
+        assertTrue(plan(1, 2).nothingMoves)
+        assertTrue(plan(1, 1).nothingMoves)
+    }
+
+    @Test
+    fun aTintBehindSomeWordsOfTheLastLineSaysNothing() {
+        // from the top of the line to a point below its descenders, behind a few words
+        paragraph("a", 1, 110f, 2)
+        box("tint", 100f, 114f, 220f, 128f)
+        paragraph("b", 2, 160f, 2)
+        val plan = plan(1, 3)
+        assertEquals(14f, plan.shift, 0.001f)
+        assertEquals(setOf("b1", "b2"), moved(plan))
+        assertEquals(emptySet<String>(), stretched(plan))
+    }
+
+    @Test
+    fun aFrameOfStraightLinesIsNoNarrowerForTheParagraphThanForItsNeighbour() {
+        // a row in a panel that ends four points below the last line of its taller cell. The
+        // shorter cell may grow to that line: what is tight enough for one is so for the other
+        box("panel", 72f, 96f, 523f, 144f)
+        paragraph("a", 1, 112f, 1, 84f, 280f)
+        paragraph("x", 2, 112f, 3, 300f, 511f)
+        paragraph("after", 3, 180f, 2)
+        val plan = plan(1, 3)
+        assertTrue(plan.nothingMoves)
+        // a line more than that, and the row grows: the panel with it
+        val more = plan(1, 4)
+        assertEquals(14f, more.shift, 0.001f)
+        assertEquals(setOf("panel"), stretched(more))
+        assertEquals(setOf("after1", "after2"), moved(more))
+    }
+
+    @Test
     fun aPictureBelowTheParagraphMovesLikeText() {
         paragraph("a", 1, 110f, 2)
         picture("picture", 72f, 150f, 300f, 250f)

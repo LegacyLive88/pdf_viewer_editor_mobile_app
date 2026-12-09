@@ -50,6 +50,9 @@ internal object AnnotationFlow {
     private const val HIDDEN = 2
     private const val NO_VIEW = 32
 
+    /** Kinds of annotation that point at something on the page and are no piece of it: a link, the icon of a note, of a file, of a sound, a caret. */
+    private val POINTERS = setOf("Link", "Text", "FileAttachment", "Sound", "Caret")
+
     /** Where something goes: to the page [page] of the document, moved by ([dx], [dy]) in display space. */
     class Destination(
         @JvmField val pageIndex: Int,
@@ -95,13 +98,19 @@ internal object AnnotationFlow {
      * and can be seen there: the fields of a form, links that are not tied to lines of text,
      * notes, stamps. Those of them that lie on nothing in the page's content take up room of
      * their own (see [FlowSurvey.survey]).
+     *
+     * @param contentOnly only those that are a piece of the document itself – the field of
+     *   a form, text typed onto the page, a stamp, a signature drawn by hand – and not what
+     *   merely points at something: the icon of a note or of an attached file, a link
      */
-    fun boxes(page: PDPage, geom: PageGeometry): List<FloatArray> {
+    fun boxes(page: PDPage, geom: PageGeometry, contentOnly: Boolean = false): List<FloatArray> {
         val array = page.cosObject.getDictionaryObject(COSName.ANNOTS) as? COSArray ?: return emptyList()
         val out = ArrayList<FloatArray>()
         for (i in 0 until array.size()) {
             val dict = array.getObject(i) as? COSDictionary ?: continue
-            if (dict.getNameAsString(COSName.SUBTYPE) == "Popup") continue
+            val subtype = dict.getNameAsString(COSName.SUBTYPE)
+            if (subtype == "Popup") continue
+            if (contentOnly && subtype in POINTERS) continue
             // hidden, or not shown on screen: it takes up no room
             if (dict.getInt(COSName.F, 0) and (HIDDEN or NO_VIEW) != 0) continue
             val rect = numbers(dict.getDictionaryObject(COSName.RECT)) ?: continue
