@@ -155,7 +155,7 @@ after the current page, saving or sharing only pages X to Y, a signature image t
 by tapping the page, and removing the zoom buttons of feature 4 in favour of the pinch
 gesture.
 
-Asked for after that (version 1.2, in the making): the link to Legacy Live Web at the end
+Asked for after that (version 1.2): the link to Legacy Live Web at the end
 of *About*, ticking and clearing boxes with a tap, and moving the text below an edited
 paragraph down or up as the paragraph grows or shrinks – on to the next page, or a page that
 is added, when it no longer fits (docs/FEATURES.md → 13).
