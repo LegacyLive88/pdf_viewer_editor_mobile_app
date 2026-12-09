@@ -293,6 +293,7 @@ class DocumentViewModel(
 
         openJob = viewModelScope.launch {
             val workDir = File(File(getApplication<Application>().cacheDir, "documents"), "doc-" + System.nanoTime())
+            madeInThisRun.add(workDir.name)
             var rasterizer: PageRasterizer? = null
             try {
                 if (persist) source.persistPermissions()
@@ -349,10 +350,19 @@ class DocumentViewModel(
         _state.update { it.fresh(phase = Phase.FAILED, title = title, error = error, toolsVisible = true) }
     }
 
-    /** Working copies of documents from earlier runs are of no further use. */
+    /**
+     * Working copies that earlier runs of the app left behind are of no further use. Those of
+     * this run are left alone: each goes when its document is closed, and one of them may
+     * belong to another screen of the app.
+     *
+     * Android keeps to one screen for this app, with one exception that is known: a request to
+     * view a PDF that also asks for the app's screens to be cleared away first. On Android 7
+     * the screen that is about to go is handed that request as well and begins to open the
+     * document, while the new screen opens it too. Up to version 1.0.1 each of the two removed
+     * every working copy but its own, the other screen's among them.
+     */
     private fun cleanOldWorkDirs(parent: File?) {
-        val current = doc?.workDir
-        parent?.listFiles()?.forEach { if (it != current) it.deleteRecursively() }
+        parent?.listFiles()?.forEach { if (it.name !in madeInThisRun) it.deleteRecursively() }
     }
 
     /** Page sizes are only known once a page has been opened; measure them in the background. */
@@ -1726,6 +1736,13 @@ class DocumentViewModel(
 
         @Volatile
         private var measuringHeld: CompletableDeferred<Unit>? = null
+
+        /**
+         * The names of the working directories made since the app was started, whichever
+         * screen made them (see [cleanOldWorkDirs]). A name is a few characters and there is
+         * one for each document opened; nothing is ever taken out.
+         */
+        private val madeInThisRun: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
         /** How many newly added pages are measured before the screen is updated. */
         private const val MEASURE_AT_ONCE = 40

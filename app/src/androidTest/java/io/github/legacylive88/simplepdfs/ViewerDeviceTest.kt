@@ -32,7 +32,9 @@ import androidx.test.espresso.matcher.ViewMatchers.Visibility
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.platform.graphics.HardwareRendererCompat
+import androidx.test.uiautomator.By
 import androidx.test.uiautomator.UiDevice
+import androidx.test.uiautomator.Until
 import io.github.legacylive88.simplepdfs.pdfcore.AnnotationKind
 import io.github.legacylive88.simplepdfs.pdfcore.CopiedPage
 import io.github.legacylive88.simplepdfs.pdfcore.MarkupKind
@@ -377,16 +379,41 @@ class ViewerDeviceTest {
     }
 
     /**
-     * The darkest of several samples taken along a word, left and right of [point]. One sample
-     * alone can fall between two letters.
+     * The darkest pixel the screen shows along a word: in a band five pixels high that reaches
+     * 12 points to the left and to the right of [point]. Where a word is drawn that pixel is
+     * all but black; on paper it is white.
+     *
+     * It is a single pixel and not an average over a patch of the screen. The strokes of small
+     * print are two or three pixels wide, and a patch of five by five pixels that lies on black
+     * letters is mostly paper: its average says "grey", a darker or a lighter one depending on
+     * where the patch happens to fall. Measured that way, a word drawn crisp and black on
+     * Android 7 came out at 0x92 against a limit of 0x90, and the test said it was not drawn.
      */
     private fun darkestAlong(page: Int, point: FloatArray): Int {
-        var darkest = 0xFFFFFF
-        for (dx in -12..12 step 3) {
-            val c = colourAt(page, floatArrayOf(point[0] + dx, point[1]))
-            if ((c and 0xFF) < (darkest and 0xFF)) darkest = c
+        val a = toView(page, floatArrayOf(point[0] - 12f, point[1]))
+        val b = toView(page, floatArrayOf(point[0] + 12f, point[1]))
+        val origin = IntArray(2)
+        onActivity { pagesView(it).getLocationOnScreen(origin) }
+        val bitmap = instrumentation.uiAutomation.takeScreenshot()
+        try {
+            val left = (origin[0] + minOf(a[0], b[0])).toInt().coerceIn(0, bitmap.width - 1)
+            val right = (origin[0] + maxOf(a[0], b[0])).toInt().coerceIn(0, bitmap.width - 1)
+            val top = ((origin[1] + minOf(a[1], b[1])).toInt() - 2).coerceIn(0, bitmap.height - 1)
+            val bottom = ((origin[1] + maxOf(a[1], b[1])).toInt() + 2).coerceIn(0, bitmap.height - 1)
+            var darkest = 0xFFFFFF
+            var least = Int.MAX_VALUE
+            for (y in top..bottom) for (x in left..right) {
+                val c = bitmap.getPixel(x, y) and 0xFFFFFF
+                val sum = ((c shr 16) and 0xFF) + ((c shr 8) and 0xFF) + (c and 0xFF)
+                if (sum < least) {
+                    least = sum
+                    darkest = c
+                }
+            }
+            return darkest
+        } finally {
+            bitmap.recycle()
         }
-        return darkest
     }
 
     /**
@@ -2539,21 +2566,66 @@ class ViewerDeviceTest {
     }
 
     @Test
+    fun aMessageMovesUpWhenInstructionsComeUpBelowIt() {
+        forgetSignature()
+        val made = SignaturePicture.make(stamp(signaturePhoto()), removePaper = true)!!
+        io.github.legacylive88.simplepdfs.sign.SignatureStore(context).save(made)
+        // A document with stamps opens with a notice that stays for six to ten seconds. Whoever
+        // taps Select or Sign in that time is told what to do next in a strip that comes up
+        // above the tools – which is where the notice is. The notice has to move up with the
+        // bar it sits on: left where it was, it covers the instructions for as long as it stays.
+        launch("form_stamp.pdf")
+        val notice = noticeOfFormStamp()
+        for ((mode, button) in listOf("Select" to R.id.toolSelect, "Sign" to R.id.toolSign)) {
+            // The notice comes with the document: opened again, it is there again. On a slow
+            // emulator it can be gone before it has been looked at; then it is tried once more.
+            var found: String? = null
+            var attempts = 0
+            while (found == null && attempts < 4) {
+                attempts++
+                openAgain(pause = 0)
+                waitForText(notice)
+                onView(withId(button)).perform(click())
+                waitFor("$mode is switched on") { val st = state(); if (button == R.id.toolSign) st.signMode else st.selectMode != SelectMode.OFF }
+                instrumentation.waitForIdleSync()
+                SystemClock.sleep(300) // the message is put in its place when the bars have been laid out
+                found = messageAgainst(R.id.hint)
+            }
+            assertNotNull("$mode: the notice had gone each of $attempts times before it could be looked at", found)
+            assertEquals("$mode: where the notice lies when the instructions have come up", "clear of it", found)
+            screenshot("26-notice-above-the-instructions-for-${mode.lowercase()}")
+        }
+    }
+
+    @Test
     fun theToolsFitOnANarrowPhoneAndInAnotherTextSize() {
         forgetSignature()
         val made = SignaturePicture.make(stamp(signaturePhoto()), removePaper = true)!!
         io.github.legacylive88.simplepdfs.sign.SignatureStore(context).save(made)
+        context.getSharedPreferences("settings", android.content.Context.MODE_PRIVATE).edit().putInt("signature_size", 0).commit()
         // A phone 360 dp wide, the narrowest that is common, and one of 320 dp; then large print.
         val width = shell("wm size").let { Regex("(\\d+)x(\\d+)").findAll(it).last().groupValues[1].toInt() }
         val layouts = listOf("360dp" to Pair(width * 160 / 360, 1.0f), "320dp" to Pair(width * 160 / 320, 1.0f), "360dp-large-print" to Pair(width * 160 / 360, 1.3f))
+        // One screen of the app stays in front from here to the end. The display is changed
+        // underneath it, as when its owner changes the display size in the settings and comes
+        // back, and for each display the document is opened in it afresh. The home screen never
+        // comes up in between: see changeDisplay for what happens on Android 7 when it does.
+        launch("form_stamp.pdf")
+        val own = onActivity { Pair(it.resources.configuration.screenWidthDp, it.resources.configuration.fontScale) }
         try {
             for ((name, setting) in layouts) {
-                shell("wm density ${setting.first}")
-                shell("settings put system font_scale ${setting.second}")
-                SystemClock.sleep(1500)
-                launch("basic.pdf")
+                assertTrue(
+                    "$name: the screen in front is made again for this display",
+                    changeDisplay(setting.first.toString(), setting.second, name.substring(0, 3).toInt()),
+                )
+                openAgain()
                 val dp = onActivity { it.resources.configuration.screenWidthDp }
                 assertTrue("$name: the screen is $dp dp wide", kotlin.math.abs(dp - name.substring(0, 3).toInt()) <= 2)
+
+                // Messages are readable to their last word: first the notice that a document
+                // with stamps opens with.
+                assertMessageWhole(noticeOfFormStamp())
+                screenshot("25-notice-$name")
 
                 fun wholeLabels(bar: Int, what: String) = onActivity { activity ->
                     val group = activity.findViewById<android.view.ViewGroup>(bar)
@@ -2582,6 +2654,8 @@ class ViewerDeviceTest {
                     val hint = activity.findViewById<android.widget.TextView>(R.id.hint)
                     assertTrue("$name: the instructions are shown whole", hint.isShown && hint.layout.getEllipsisCount(hint.layout.lineCount - 1) == 0)
                 }
+                // if the notice is still up, it is not on top of them
+                messageAgainst(R.id.hint)?.let { assertEquals("$name: where a message lies that is still showing", "clear of it", it) }
                 screenshot("25-sign-tools-$name")
                 onView(withId(R.id.signPicture)).perform(click())
                 waitFor("the dialog") { onActivity { it.showingSignature } }
@@ -2590,35 +2664,109 @@ class ViewerDeviceTest {
                 screenshot("25-signature-dialog-$name")
                 onView(withText(R.string.action_cancel)).inRoot(isDialog()).perform(click())
                 waitFor("dialog closed") { !onActivity { it.showingSignature } }
-                scenario?.close()
-                scenario = null
 
-                // Messages are readable to their last word here as well: the notice a document
-                // with stamps opens with, and the longest warning there is, with its Undo button.
-                context.getSharedPreferences("settings", android.content.Context.MODE_PRIVATE).edit().putInt("signature_size", 0).commit()
-                launch("form_stamp.pdf")
-                val drawn = AnnotationProbe.drawnKinds(dir)
-                assertMessageWhole(
-                    context.getString(
-                        R.string.msg_annotations_not_shown,
-                        if (AnnotationKind.FORM_FIELD in drawn) "notes and stamps" else "filled-in form fields, notes and stamps",
-                    ),
-                )
-                screenshot("25-notice-$name")
-                onView(withId(R.id.toolSign)).perform(click())
-                waitFor("signing") { state().signMode }
+                // And the longest warning there is, with its Undo button.
                 val height = readFile { it.pageSize(0).height }
                 tap(0, floatArrayOf(415f, height - 431f))
                 waitFor("signature saved", 240_000) { !state().working && state().canUndo }
                 assertMessageWhole(context.getString(R.string.msg_sign_under, "a stamp"))
                 screenshot("25-warning-$name")
-                scenario?.close()
-                scenario = null
             }
         } finally {
-            shell("wm density reset")
-            shell("settings put system font_scale 1.0")
-            SystemClock.sleep(1500)
+            // Back to this device's own display while the screen of the app is still in front.
+            // What comes of it is not asserted: a failure above must not be hidden by one here.
+            changeDisplay("reset", own.second, own.first)
+        }
+        // The home screen comes up at the display it has always known. Wait for it here, so
+        // that the next test does not cover it while it is still starting.
+        scenario?.close()
+        scenario = null
+        val device = UiDevice.getInstance(instrumentation)
+        device.launcherPackageName?.let { home -> device.wait(Until.hasObject(By.pkg(home).depth(0)), 60_000) }
+        device.waitForIdle(5_000)
+    }
+
+    /**
+     * Changes the display – how dense it is and how large print is – and waits until the screen
+     * of the app that is in front has been made again for it.
+     *
+     * A screen of the app has to be in front when this is called. With none in front it is the
+     * home screen that starts afresh, and that goes wrong on the Android 7 emulator: there, a
+     * screen that is closed is only stopped and destroyed once the screen behind it has been
+     * drawn, and the home screen, covered by the app while it was still starting afresh, was
+     * not drawn again for over a minute (in the run that was looked at, not before the display
+     * was changed the next time). Closing a document then fails after 45 seconds with "Activity
+     * never becomes requested state DESTROYED", although the app had done its part at once.
+     *
+     * @param density a number of dots per inch, or "reset" for the device's own
+     * @return whether the screen in front came to be made for that display
+     */
+    private fun changeDisplay(density: String, print: Float, widthDp: Int): Boolean {
+        shell("wm density $density")
+        shell("settings put system font_scale $print")
+        val end = SystemClock.uptimeMillis() + 180_000
+        var steady = 0
+        while (SystemClock.uptimeMillis() < end) {
+            val made = try {
+                onActivity { a ->
+                    val c = a.resources.configuration
+                    kotlin.math.abs(c.screenWidthDp - widthDp) <= 2 && kotlin.math.abs(c.fontScale - print) < 0.01f &&
+                        a.lifecycle.currentState == Lifecycle.State.RESUMED
+                }
+            } catch (_: Throwable) {
+                false // between the screen that went and the one that is coming
+            }
+            steady = if (made) steady + 1 else 0
+            if (steady >= 3) return true
+            SystemClock.sleep(500)
+        }
+        return false
+    }
+
+    /**
+     * Opens the document of the running test afresh in the screen that is in front: the file
+     * is put back as it was, and the request to view it is handed to that screen, which is
+     * what Android does when a PDF is opened with the app while the app is already running.
+     */
+    private fun openAgain(pause: Long = 1500) {
+        waitForIdleEngine()
+        instrumentation.context.assets.open("fixtures/${file.name}").use { input ->
+            FileOutputStream(file).use { input.copyTo(it) }
+        }
+        val intent = Intent(Intent.ACTION_VIEW)
+            .setClass(context, MainActivity::class.java)
+            .setDataAndType(Uri.fromFile(file), "application/pdf")
+        // The screen marks the document as being opened before this returns, so what is
+        // waited for below is the new document and not the one that was open.
+        onActivity { instrumentation.callActivityOnNewIntent(it, intent) }
+        waitFor("document and text engine ready", 240_000) { val s = state(); s.phase == Phase.READY && s.textReady }
+        waitForIdleEngine()
+        SystemClock.sleep(pause)
+    }
+
+    /** The notice that form_stamp.pdf opens with on this device: it names what the device does not draw. */
+    private fun noticeOfFormStamp(): String = context.getString(
+        R.string.msg_annotations_not_shown,
+        if (AnnotationKind.FORM_FIELD in AnnotationProbe.drawnKinds(dir)) "notes and stamps" else "filled-in form fields, notes and stamps",
+    )
+
+    /**
+     * Where the message that is showing lies against a view of the screen: null when no message
+     * is showing, "clear of it" when the two do not touch, and otherwise what is wrong.
+     */
+    private fun messageAgainst(viewId: Int): String? = onActivity { activity ->
+        val text = activity.findViewById<View>(com.google.android.material.R.id.snackbar_text) ?: return@onActivity null
+        val box = text.parent.parent as View // the message as it is drawn, with its background
+        if (!box.isShown) return@onActivity null
+        val other = activity.findViewById<View>(viewId)
+        val a = IntArray(2)
+        val o = IntArray(2)
+        box.getLocationOnScreen(a)
+        other.getLocationOnScreen(o)
+        when {
+            !other.isShown -> "the view it is compared with is not shown"
+            a[1] + box.height <= o[1] || a[1] >= o[1] + other.height -> "clear of it"
+            else -> "the message reaches from ${a[1]} down to ${a[1] + box.height} and covers what begins at ${o[1]}"
         }
     }
 }
