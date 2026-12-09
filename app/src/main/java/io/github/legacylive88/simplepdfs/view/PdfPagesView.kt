@@ -70,7 +70,26 @@ class PdfPagesView @JvmOverloads constructor(
          * measure in different units.
          */
         fun overlayScale(pageIndex: Int): Float = 1f
+
+        /**
+         * What to draw on a page where the document's form has tick boxes that the picture of
+         * the page does not show (see [BoxStandIn]). May be empty until known.
+         */
+        fun boxStandIns(pageIndex: Int): List<BoxStandIn> = emptyList()
     }
+
+    /**
+     * A tick box or option button of a form, drawn by this view in place of the renderer:
+     * where the box is, in this view's page coordinates, and what there is to see of it.
+     *
+     * @property checked it is ticked (chosen): a tick is drawn, or a dot for an option
+     * @property round it is an option button: round where a tick box is square
+     * @property framed the page itself shows no outline for it, so one is drawn
+     */
+    class BoxStandIn(
+        val left: Float, val top: Float, val right: Float, val bottom: Float,
+        val checked: Boolean, val round: Boolean, val framed: Boolean,
+    )
 
     fun interface Cancellable {
         fun cancel()
@@ -145,6 +164,10 @@ class PdfPagesView @JvmOverloads constructor(
     private var anchorPage = -1
     private var anchorQuads: List<Quad> = emptyList()
 
+    /** The box that is on offer to be ticked or cleared: its page, and where on it (page space). */
+    private var chosenBoxPage = -1
+    private val chosenBox = RectF()
+
     /** The reader's place (see [currentPlace]) when the view was last drawn. */
     private val shownPlace = FloatArray(3)
     private var shownPlaceValid = false
@@ -173,6 +196,20 @@ class PdfPagesView @JvmOverloads constructor(
     private val anchorStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         color = 0xFF1D4ED8.toInt()
+    }
+    private val standInLine = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = STAND_IN_COLOUR
+    }
+    private val standInMark = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = STAND_IN_COLOUR
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+    private val standInDot = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = STAND_IN_COLOUR
     }
     private val path = Path()
     private val tmpRect = RectF()
@@ -272,6 +309,7 @@ class PdfPagesView @JvmOverloads constructor(
         scrollXf = 0f
         selectionPage = -1
         anchorPage = -1
+        chosenBoxPage = -1
         layoutPages()
         scrollYf = minScrollY()
         lastReportedPage = -1
@@ -346,8 +384,78 @@ class PdfPagesView @JvmOverloads constructor(
         scheduleDetail(0)
     }
 
-    /** Call when highlights changed. */
+    /** Call when the pixels of any page may have changed (a form field can show on several). */
+    fun invalidateAllPages() {
+        for (i in 0 until pageCount) pageVersion[i]++
+        // Cancelling makes the source report back, which edits the maps: iterate over copies.
+        val running = ArrayList(pendingBase.values)
+        pendingBase.clear()
+        for (r in running) r.handle?.cancel()
+        val sharp = ArrayList(pendingDetail.values)
+        pendingDetail.clear()
+        for (r in sharp) r.handle?.cancel()
+        invalidate()
+        scheduleDetail(0)
+    }
+
+    /** Call when highlights changed, or what is drawn in place of form fields. */
     fun onMarkupsChanged() = invalidate()
+
+    /**
+     * Marks a box on a page as the one that is on offer to be ticked or cleared: [left] to
+     * [bottom] is its inside, in page space. A page of -1 takes the mark away.
+     */
+    fun setChosenBox(pageIndex: Int, left: Float, top: Float, right: Float, bottom: Float) {
+        if (pageIndex == chosenBoxPage && (pageIndex < 0 || (chosenBox.left == left && chosenBox.top == top && chosenBox.right == right && chosenBox.bottom == bottom))) return
+        chosenBoxPage = pageIndex
+        chosenBox.set(left, top, right, bottom)
+        keepChosenBoxInView()
+        invalidate()
+    }
+
+    /**
+     * Scrolls, if need be, so that the box that is on offer is not under one of the bars.
+     *
+     * The offer comes with a strip at the bottom of the screen, which is laid over the pages
+     * like the tools are. A box that was tapped just above the tools would disappear under
+     * it – together with the mark that says which box is meant. Bars that come and go leave
+     * the pages where they are otherwise (see [setContentInsets]); this is the one case in
+     * which staying put would hide the very thing the bar is about.
+     */
+    private fun keepChosenBoxInView() {
+        val page = chosenBoxPage
+        if (page !in 0 until pageCount || height == 0) return
+        val ps = pageScale[page]
+        // the mark around the box and a little air, in pixels of the screen
+        val around = max(dp(3f), CHOSEN_GROW * ps * zoom) + dp(6f)
+        val top = (pageTop[page] + chosenBox.top * ps) * zoom - scrollYf - around
+        val bottom = (pageTop[page] + chosenBox.bottom * ps) * zoom - scrollYf + around
+        val clearFrom = insetTop.toFloat()
+        val clearTo = (height - insetBottom).toFloat()
+        val by = when {
+            // magnified beyond what fits between the bars: there is no better place for it
+            bottom - top > clearTo - clearFrom -> 0f
+            bottom > clearTo -> bottom - clearTo
+            top < clearFrom -> top - clearFrom
+            else -> 0f
+        }
+        if (by == 0f) return
+        scroller.forceFinished(true)
+        scrollTo(scrollXf, scrollYf + by)
+    }
+
+    /**
+     * How far from a tap on a page a box to tick may be and still be meant, in points of
+     * that page: what a fingertip covers on the screen ([TAP_REACH_DP]), which is a good
+     * many points while a whole page is in view and only a few once the reader has zoomed
+     * in – but never more than a line and a half of print or so.
+     */
+    fun tapReach(pageIndex: Int): Float {
+        if (pageIndex !in 0 until pageCount) return MIN_TAP_REACH
+        val pixelsPerPoint = pageScale[pageIndex] * zoom
+        if (!(pixelsPerPoint > 0f)) return MIN_TAP_REACH
+        return (dp(TAP_REACH_DP) / pixelsPerPoint).coerceIn(MIN_TAP_REACH, MAX_TAP_REACH)
+    }
 
     fun setSelection(pageIndex: Int, quads: List<Quad>) {
         selectionPage = if (quads.isEmpty()) -1 else pageIndex
@@ -378,6 +486,8 @@ class PdfPagesView @JvmOverloads constructor(
             atTop -> scrollYf = minScrollY()
         }
         clampScroll()
+        // (… except for a box that is on offer, which must not end up under a bar)
+        keepChosenBoxInView()
         invalidate()
     }
 
@@ -402,6 +512,7 @@ class PdfPagesView @JvmOverloads constructor(
         pageVersion = IntArray(pageCount) { fresh }
         selectionPage = -1
         anchorPage = -1
+        chosenBoxPage = -1
         scroller.forceFinished(true)
         layoutPages()
         if (pageCount > 0 && pageTop.isNotEmpty()) {
@@ -746,6 +857,23 @@ class PdfPagesView @JvmOverloads constructor(
             }
         }
 
+        // What stands in for the form's tick boxes, and the box that is on offer: both are
+        // given in this view's own page coordinates, to the fraction of a point.
+        val ps = pageScale[page]
+        for (box in src.boxStandIns(page)) drawStandIn(canvas, box, ox, oy, ps)
+        if (page == chosenBoxPage) {
+            // a little outside the box, so that its own lines stay to be seen
+            val grow = max(dp(3f) / zoom, CHOSEN_GROW * ps)
+            tmpRect.set(
+                ox + chosenBox.left * ps - grow, oy + chosenBox.top * ps - grow,
+                ox + chosenBox.right * ps + grow, oy + chosenBox.bottom * ps + grow,
+            )
+            val round = dp(3f) / zoom
+            canvas.drawRoundRect(tmpRect, round, round, anchorFill)
+            anchorStroke.strokeWidth = dp(2f) / zoom
+            canvas.drawRoundRect(tmpRect, round, round, anchorStroke)
+        }
+
         if (page == anchorPage && anchorQuads.isNotEmpty()) {
             path.rewind()
             for (q in anchorQuads) addQuad(path, q, ox, oy, s)
@@ -758,6 +886,47 @@ class PdfPagesView @JvmOverloads constructor(
             for (q in selectionQuads) addQuad(path, q, ox, oy, s)
             canvas.drawPath(path, selectionPaint)
         }
+    }
+
+    /**
+     * Draws a tick box of the form as other viewers show it: its outline where the page has
+     * none, and a tick – the one the app also draws into boxes that are no form fields – or,
+     * for an option, a dot.
+     *
+     * @param ps pixels of document space for each point of the page
+     */
+    private fun drawStandIn(canvas: Canvas, box: BoxStandIn, ox: Float, oy: Float, ps: Float) {
+        val left = ox + box.left * ps
+        val top = oy + box.top * ps
+        val right = ox + box.right * ps
+        val bottom = oy + box.bottom * ps
+        val side = min(right - left, bottom - top)
+        if (!(side > 0f)) return
+        val cx = (left + right) / 2f
+        val cy = (top + bottom) / 2f
+        if (box.framed) {
+            standInLine.strokeWidth = max(FRAME_WIDTH * ps, 1f / zoom)
+            val half = standInLine.strokeWidth / 2f
+            if (box.round) {
+                canvas.drawCircle(cx, cy, side / 2f - half, standInLine)
+            } else {
+                canvas.drawRect(left + half, top + half, right - half, bottom - half, standInLine)
+            }
+        }
+        if (!box.checked) return
+        if (box.round) {
+            canvas.drawCircle(cx, cy, DOT_RADIUS * side, standInDot)
+            return
+        }
+        // in the largest square that fits, in the middle
+        val x0 = cx - side / 2f
+        val y0 = cy - side / 2f
+        path.rewind()
+        path.moveTo(x0 + TICK[0] * side, y0 + TICK[1] * side)
+        path.lineTo(x0 + TICK[2] * side, y0 + TICK[3] * side)
+        path.lineTo(x0 + TICK[4] * side, y0 + TICK[5] * side)
+        standInMark.strokeWidth = TICK_WIDTH * side
+        canvas.drawPath(path, standInMark)
     }
 
     private fun addQuad(p: Path, q: Quad, ox: Float, oy: Float, s: Float) {
@@ -989,5 +1158,31 @@ class PdfPagesView @JvmOverloads constructor(
         private const val DETAIL_FROM_ZOOM = 1.05f
         private const val DETAIL_DELAY_MS = 140L
         private const val MAX_BASE_PIXELS = 12_000_000L
+
+        /** What a fingertip covers around the point a tap is reported at, in dp (see [tapReach]). */
+        private const val TAP_REACH_DP = 14f
+
+        /** [tapReach] in points of the page, at the least and at the most. */
+        const val MIN_TAP_REACH = 3f
+        const val MAX_TAP_REACH = 18f
+
+        /** How far outside a chosen box its mark is drawn, in points of the page (at the least). */
+        private const val CHOSEN_GROW = 1.5f
+
+        /** What is drawn in place of a form's tick boxes is black, as the forms' own ticks nearly always are. */
+        private const val STAND_IN_COLOUR = 0xFF000000.toInt()
+
+        /** The outline of such a box, in points of the page. */
+        private const val FRAME_WIDTH = 0.8f
+
+        /** The dot of an option that is chosen, as a share of the box. */
+        private const val DOT_RADIUS = 0.25f
+
+        /**
+         * The tick, in a square of side 1 with y running down, and the width of its line: the
+         * same tick the engine draws into a box that is no form field (`BoxMark` in pdfcore).
+         */
+        private val TICK = floatArrayOf(0.20f, 0.54f, 0.40f, 0.75f, 0.81f, 0.24f)
+        private const val TICK_WIDTH = 0.115f
     }
 }

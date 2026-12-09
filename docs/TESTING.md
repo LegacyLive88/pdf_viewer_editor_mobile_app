@@ -4,13 +4,13 @@ There are four layers. Each catches things the others cannot.
 
 | Layer | What it proves | Command | Needs |
 |---|---|---|---|
-| Engine tests | The PDF engine reads, selects, highlights, edits, removes and adds pages, places pictures, undoes, and writes clean copies correctly, on a corpus from many PDF producers | `./gradlew :pdfcore:testDebugUnitTest` | JDK 21 |
+| Engine tests | The PDF engine reads, selects, highlights, edits, removes and adds pages, places pictures, ticks and clears boxes, undoes, and writes clean copies correctly, on a corpus from many PDF producers | `./gradlew :pdfcore:testDebugUnitTest` | JDK 21 |
 | App tests | The app's behaviour (every feature, saving back) with the real engine and real files | `./gradlew :app:testDebugUnitTest` | JDK 21 |
 | Cross-check | Files the engine wrote are valid and say the same thing to *other* PDF software | `python3 tools/cross_validate.py` | Python packages below |
 | Device tests | The real app on real Android: platform renderer, touch input, the file on disk | `./gradlew :app:connectedDebugAndroidTest` | emulator or phone |
 
-Everything except the device tests runs on any machine with a JDK, in about two minutes:
-160 engine tests and 156 app tests.
+Everything except the device tests runs on any machine with a JDK, in a few minutes:
+194 engine tests and 230 app tests.
 
 ```bash
 ./gradlew :pdfcore:testDebugUnitTest :app:testDebugUnitTest
@@ -35,6 +35,7 @@ JVM tests using Robolectric, because PdfBox-Android needs Android classes.
 | `PageInsertTest` | 18 | adding the pages of another PDF: where they go, every kind of file on both sides, a long document, a document added to itself, a page listed twice, a place that sets rotation or crop for its pages; what comes along (links, form fields, layers) and what stays behind (bookmarks, attachments, structure, signatures); refusals and rollback |
 | `ExportTest` | 17 | files to hand on: byte-for-byte while nothing was taken out; written from scratch after each kind of removal, in this session or an earlier one, with nothing of what was removed left anywhere; ranges of pages as documents of their own; pictures on lists that pages share; protected documents; verification; the document afterwards |
 | `ImagePlacementTest` | 19 | putting a picture on a page: where it lands and in which proportions, upright on turned and cropped pages, on pages that leave a transform, a clip, a text object or a layer open, on pages without content; pages that are refused; the picture stored once; colour and opacity kept exactly; what lies on top of a spot; undo; every kind of document; a large picture of fine lines drawn much smaller, in each of the app's eight sizes (what a real signature is); editing text on a signed page; handing a signed document on |
+| `BoxTest` | 34 | boxes to tick. Drawn boxes: a tick where it was asked for – upright on every quarter turn, cropped or not, on a scan, in the far corner of an A4 page, on pages that leave something open – and nothing else changed; the app's own tick found again and taken off, and nothing that only resembles one; a mark that came with the document covered with a patch of the inside's size, colour and rounding, written so that no renderer takes it for a rectangle; pages that cannot be added to; undo to the byte; protected documents. Form fields: every state of tick boxes and option groups, groups that must keep one chosen, boxes shown in several places, locked and hidden boxes, boxes without pictures of their states, a second (XFA) description, boxes found before the pages changed places |
 | `PageFramesTest` | 4 | how each page is turned and cut for display, as told to a renderer that has to be told (Android 7): plain pages, every quarter turn, crop boxes, boxes that do not begin at the origin; what cannot be read is not made up |
 | `TextLayoutTest` | 6 | word wrapping and text clean-up (plain JUnit) |
 | `GeometryTest` | 11 | page transforms, text frames, highlight trimming geometry (plain JUnit) |
@@ -62,6 +63,8 @@ each has its own habits:
 | `pool` | hand-written | three pages that all name one shared list of resources holding every picture of the document, and that nothing but the page list refers to – the way many invoice and report programs write files. After a page is deleted nothing in the document shows that it was there, and its picture is still on every other page's list |
 | `layers` | hand-written | content on a layer that is switched off and on one that is switched on, with a "print only" rule; says its PDF version in the catalog only |
 | `signed` | hand-written | a signature field holding something built like a digital signature (it would not verify): must be left exactly alone in a copy, left out when its pages are added elsewhere |
+| `boxes` | hand-written | boxes to tick that are only drawn. Page 1 (A4): a box of four lines, one of four thin bars, one ticked and one crossed by the sender, one that is a character of a symbol font, one with rounded corners, a faint one, a white one on a tinted band, the cells of a table, a box in the far corner of the page – and next to them what is *not* a box: letters and circles, a solid block, a field for a line of text, a large frame, a tiny square. Page 2 is displayed turned and has an empty and a ticked box. Page 3 is a scan (a picture, grey paper, grain) with three boxes, one ticked on paper |
+| `form_boxes`, `form_xfa` | hand-written | a fillable form of two pages: tick boxes off and on, a group of options one of which must stay chosen and one that can be left empty, a box the form locks, a box without pictures of its states, a box shown on both pages, and – to be left alone – a button to press and a field with a name typed into it. `form_xfa` is the same form with a second description of itself in XFA |
 
 Regenerate with `python3 tools/make_fixtures.py` (needs reportlab, pikepdf, fpdf2, matplotlib,
 LibreOffice, Chromium via Playwright, and poppler-utils; missing producers are skipped). The
@@ -80,7 +83,10 @@ every fixture (dates, identifiers); to rebuild only some, call their functions, 
 | `SignaturePictureTest` | 9 | taking the paper out of a photo of a signature: made-up photos with uneven and tinted light, a shadow and grain, compared with the known ink pixel by pixel; see-through pictures; pictures without a signature; size (plain JUnit) |
 | `SignatureStoreTest` | 5 | the signature kept on the device: exact, replaced, removed, a damaged file, a full device (plain JUnit) |
 | `JpegOrientationTest` | 4 | reading which way up a camera says its photo is, in both byte orders and from every kind of stream; damaged and random files do no harm (plain JUnit) |
-| `PdfPagesViewTest` | 26 | page layout, scrolling, pinch zoom (limits, focus, not a tap), render requests, pictures made for a page before its size was known, tap and double-tap reporting (also while signing), which page counts as the current one, pages being removed or added, keeping the reader's place when the phone is turned |
+| `PdfPagesViewTest` | 31 | page layout, scrolling, pinch zoom (limits, focus, not a tap), render requests, pictures made for a page before its size was known, tap and double-tap reporting (also while signing), how far a finger reaches on the page at each zoom, which page counts as the current one, pages being removed or added, keeping the reader's place when the phone is turned; what stands in for the tick boxes of a form and the frame around a box on offer, as drawn; a box on offer kept in view above the strip that offers it; every page in view rendered again when all may have changed |
+| `BoxFinderTest` | 31 | finding a box to tick in the picture of a page (plain JUnit): on PDFium's pictures of `boxes.pdf` and on made-up ones – boxes of lines, bars and symbol characters, rounded, faint, on tinted ground, cells, on scans, askew, from 5 to 40 points, with lines from a quarter of a point to two points, at every place on the pixels; marked or not; what is not a box; which of several boxes a tap means and how far it reaches; the colour of the paper; the rounding of corners |
+| `BoxesTest` | 31 | ticking and clearing from the tap to the user's file: the offer for each kind of box, Tick, Clear and Choose and what each writes, Undo, the offer going away for each reason, taps while something is being saved or before a page is measured, both ways a renderer may lay out a page, warnings and refusals, read-only and protected documents, pages that cannot be added to; the boxes of a form switched in the form, drawn by the app where the renderer leaves them out and by the renderer where it does not |
+| `PageFitTest` | 7 | whether the device's renderer draws a page that is not whole points fitted into them or true to size: the two as arithmetic, reading the picture of the small page the app renders to find out (also blank, wrong and ambiguous pictures), and that page itself |
 | `RenderComparisonTest` | 17 | the before/after picture comparison used to verify edits, and the check that a placed picture shows: recognised however a renderer scales it and wherever it falls on the pixels – also a signature of thin pen lines, in sixty sizes half a pixel apart, beside a printed line, and in the corner of an A4 page whichever way a renderer lays that page out; measured where it fits best when it would pass in two places; not recognised when missing, misplaced, mirrored, upside down, resized or partly covered (plain JUnit) |
 | `TurnedPagesTest` | 5 | what a renderer is told that forgets how a page is turned (Android 7): the defect as arithmetic, and told, every point of every turned or cut fixture page is where it is displayed; the small PDF the app renders to find out whether a device needs it |
 | `AnnotationProbeTest` | 3 | the small PDF the app renders to find out which annotations the device's renderer draws |
@@ -91,6 +97,28 @@ The view model tests use the **real engine and real files**; only the pixel rend
 replaced by `FakeRasterizer`, since Android's `PdfRenderer` does not exist on the JVM. After
 each edit the tests open the *user's* file with a fresh engine instance and check its content –
 they do not trust the app's own state.
+
+**Where the app has to see the page** – it finds boxes to tick by looking at the picture of
+a page, and it keeps a tick only if the renderer shows it – a blank stand-in will not do.
+`BoxesTest` gives the app a renderer that shows something (`PagePainter`):
+
+- the pages of `boxes.pdf` as **PDFium drew them**, stored as pictures in
+  `app/src/test/resources/pictures/` (`tools/render_boxes.py` makes them, six pixels to the
+  point, from the parts of the pages that have boxes; run it again after changing the
+  fixture);
+- on top of that, **whatever the app has added to the page since** – read from the user's
+  file by `DrawnShapes`, a small reader of page content written for the tests that shares
+  no code with the engine – so that the app is shown its own tick, or its own patch, where
+  the file really has it;
+- where a test says so, the tick boxes of a form as a renderer that draws form fields shows
+  them, and boxes drawn on otherwise empty pages of other fixtures.
+
+It lays a page out in either of the two ways Android's renderers do (fitted into whole
+points, or true to size), so both are tested on the JVM.
+
+Tests that look at what the *view* draws (the frame around a box on offer, what stands in
+for a form's boxes) run with Robolectric's native graphics (`@GraphicsMode(NATIVE)`), which
+really draws; the default mode records calls and leaves every pixel as it was.
 
 ## 3. Cross-check (`tools/cross_validate.py`)
 
@@ -128,6 +156,12 @@ implementations that share no code with the engine:
   one the app's save check uses, written a second time in Python (`check_picture`,
   `lay_over`, `shows_picture`, `picture_off`), on a drawing of the same size; what the
   renderers measure is printed at the end of a run and listed below;
+- a **tick** and a **patch** over a box are placed pictures like any other and are checked
+  in the same way by all three renderers, on every kind of page (turned, cropped, scans);
+- after a tick box or an option of a **form** was changed, the value of each field is what
+  the test expects as **pikepdf** reads it from the file and as **MuPDF** presents it;
+- beside every **patch**, the three renderers leave the lines of the box standing – measured,
+  see "What renderers make of a patch" below;
 - **layers** – their names and whether they are shown – as MuPDF presents them and as qpdf
   reads them from the file, **attachments** (MuPDF and pikepdf) and whether the file is
   **tagged**;
@@ -150,7 +184,8 @@ python3 tools/cross_validate.py --render /tmp/renders
 ```
 
 `--render` additionally writes a PNG of each page for looking at. `--pictures` prints, for
-every placed picture and every renderer, how far the drawing was from the expected one.
+every placed picture and every renderer, how far the drawing was from the expected one, and
+for every covered box how much of each of its four lines is left.
 
 ### What renderers make of a placed picture
 
@@ -170,6 +205,13 @@ corner, over print and along the lines of ruled paper.
 | Poppler | 10.1 % | 12.1 % | 13.5 % |
 
 None needed the pixel's benefit (looking one pixel around the place).
+
+From version 1.2 the same check also covers 40 **ticks and patches** in boxes (a tick or a
+patch is small and simple: half of them are within 0.1 to 0.2 % in every renderer, nine in
+ten within 0.6 % in PDFium, 0.9 % in MuPDF and 1.6 % in Poppler). The furthest off is the
+patch with rounded corners – 7.2 % in PDFium, 10.8 % in MuPDF, 20.0 % in Poppler, which
+draws the edge of a curve harder than the others – so the summary line of a run now ends
+"furthest off … MuPDF 10.8%, PDFium 11.2%, Poppler 20.0%" for 203 pictures.
 
 **Honest pictures, Android's renderer** (`theSaveVerifierSeesAPlacedPictureAndRefusesOneThatDoesNotShowAsItShould`,
 which writes its figures to `measurements.txt`): 200 placements on nine documents; the
@@ -213,6 +255,93 @@ misplaced – and the limit is not a fine instrument: a signature with a third o
 is refused, one with a fifth hidden is not. What the check is for are the cases that
 happen: a signature that a phone draws something over, or does not draw at all.
 
+### What renderers make of a patch
+
+When a box has a mark in it that came with the document, the app covers the inside of the
+box with a patch in the colour of the paper (FEATURES.md → Tick boxes). The patch ends where
+the lines of the box begin, and what happens to a line there is up to the renderer. The
+first on-device run showed that it matters: the bottom line of a box had lost 39 % of its
+ink. So it is measured on every run.
+
+**How.** For each covered box a test publishes (26 of them: `outlines` in the JSON beside
+the file; 24 come from `BoxTest.aPatchLeavesTheLinesOfTheBoxAlone` – lines of 1, 0.8, 0.5
+and 0.35 points, six boxes each, every one a little further along the pixels and crossed
+from corner to corner so that the patch has something to cover right up to the lines) the
+script draws the page before and after the patch with PDFium, MuPDF and Poppler, at 1.764
+pixels to the point – an A4 page across a phone's screen – and at 3. For each of the four
+sides it adds up the ink in a band along the line (the line without its ends, a pixel
+outside it, 0.15 points inside it) before and after. A side must keep **75 %**. Lines
+thinner than 0.85 pixels at the size drawn are measured and reported but not judged: a
+renderer has to decide which pixel such a line goes on, and Poppler decides differently
+from the others (below).
+
+**What is asked, and what the three renderers leave** (the least any side keeps; in
+brackets the average over all sides):
+
+| | MuPDF | PDFium | Poppler |
+|---|---|---|---|
+| the patches as the app writes them, lines of 0.85 pixels or more | 82 % (97 %) | 83 % (98 %) | 82 % (99 %) |
+| the same patches rewritten as plain rectangles (the control) | 82 % (98 %) | **58 %** (96 %) | 100 % (100 %) |
+| lines finer than a pixel (not judged) | 82 % (91 %) | 82 % (90 %) | **35 %** (90 %) |
+
+By width of line, at the size of a phone's screen (least kept / average):
+
+| Line | MuPDF | PDFium | Poppler |
+|---|---|---|---|
+| 1 pt | 94 % / 98 % | 94 % / 97 % | 94 % / 99 % |
+| 0.8 pt | 82 % / 95 % | 83 % / 95 % | 82 % / 96 % |
+| 0.5 pt | 88 % / 95 % | 88 % / 95 % | 88 % / 98 % |
+| 0.35 pt | 82 % / 91 % | 82 % / 90 % | 35 % / 90 % |
+
+(The 0.8-point row includes the two boxes of the other tests, one of them with rounded
+corners; its least figures are theirs. The six of this test keep 92 % or more.) At 3 pixels
+to the point every side of every box keeps 88 % or more in all three.
+
+**The control is the point of the second row.** The script rewrites every straight-sided
+patch as four corners (`patches_as_rectangles`) and measures again. PDFium – Android's
+renderer and Chrome's – draws a filled shape of four straight sides on whole pixels, up to
+a pixel larger than it is, and takes the inner edge of a line with it; given a point in the
+middle of each side it draws the same shape where it is, with a soft edge. That is why the
+app writes eight points. If a later PDFium treated the eight-point shape as a rectangle
+too, the first row would fall to the second and the run would fail.
+
+**How far from the line.** The other thing that was measured is the distance between patch
+and line – what the least-kept side keeps at 1.764 pixels to the point, with the patch
+written as eight points:
+
+| Clear of the line by | 1 pt line | 0.8 pt | 0.5 pt | 0.35 pt |
+|---|---|---|---|---|
+| 0.1 pt (MuPDF / PDFium / Poppler) | 90 / 90 / 82 % | 87 / 88 / 82 % | 80 / 80 / 65 % | 72 / 75 / 35 % |
+| **0.2 pt** | 93 / 94 / 94 % | 92 / 93 / 94 % | 88 / 88 / 87 % | 82 / 82 / 35 % |
+| 0.3 pt | 96 / 97 / 100 % | 96 / 96 / 100 % | 94 / 93 / 87 % | 89 / 89 / 65 % |
+
+The app uses 0.2 points: a tenth where the finder reports the inside of a box
+(`BoxFinder.INSET`) and a tenth where the patch is made (`DocumentViewModel.PATCH_CLEAR`).
+More would leave more of a mark showing beside the lines; of a cross that reaches into the
+corners, two tenths of a point – 0.07 mm – stay uncovered as it is. (These figures are from
+boxes placed as in the test; the first table is what a run prints today.)
+
+**Poppler and hairlines.** A line of 0.35 points is 0.6 pixels wide on a phone-sized
+drawing. Poppler puts such a line on whole pixels, moving it by up to half a pixel, and
+where that takes it into the place of the patch most of it is gone – 35 % kept at worst,
+whatever the distance and however the patch is written. One size up (3 pixels to the point)
+Poppler keeps 100 %. Poppler is what desktop Linux viewers use; it is not what a phone
+uses. It is reported so that it is known, and not judged because no way of writing the
+patch changes it.
+
+**On the device.** `aBoxOnThePageIsTickedWithATapAndClearedAgain` does the same with
+Android's own renderer and the screen: it takes a screenshot before and after the sender's
+tick is covered, adds up the ink along each line of the box, and requires every side to
+keep more than three quarters (and not to gain any). It writes what it measures to
+`measurements.txt`:
+
+| Emulator | Patch clear of the lines by (left, top, right, bottom) | Ink kept (top, bottom, left, right) |
+|---|---|---|
+| Android 14 (API 34) | 0.19, 0.21, 0.21, 0.19 pt | 100 %, 94 %, 92 %, 100 % |
+
+(Development build of 1.2; Android 7.0 and 16 follow with the release run.) Before the
+change the same box kept 61 % of its bottom line on that emulator.
+
 This layer has found real defects that the engine's own tests could not see: a trailer `/Size`
 that shrank (PDFium then ignores objects), a cross-reference stream without its own entry,
 "selectable" text that no viewer displays because its form's bounding box clips it, and – when
@@ -237,7 +366,7 @@ deleted page at all – it would have reported "gone" for a page that was plainl
 
 ## 4. Device tests (`app/src/androidTest`)
 
-`ViewerDeviceTest` (39 tests) launches the real activity through an "Open with" intent, sends
+`ViewerDeviceTest` (43 tests) launches the real activity through an "Open with" intent, sends
 real touch events and checks pixels on screen, the clipboard and the file on disk. Screenshots
 of the key moments are written to the app's `files/device-test-screens/`.
 
@@ -309,6 +438,15 @@ Notes:
   its notice back, taps, and looks; on a slow emulator the notice can be gone by then, and
   the test tries up to four times before it says that it never saw the message. "Never saw
   it" is a failure, not a pass.
+- **A wait must not pay for every look.** The tests wait for something on the screen by
+  looking again and again until it is there. Espresso, asked whether a view is there, does
+  more than answer when it is not: by default it takes a screenshot and writes out the
+  whole view tree, for the report of a failure – 7 to 17 seconds each time on these
+  emulators. A wait of ten seconds therefore looked exactly once, usually a moment too
+  early, and then reported that the text never came; two tests for tick boxes failed that
+  way while the app had done everything right (the log showed the message being sent, and
+  one failed look followed by the files of a failure report). Every wait now asks with a
+  failure handler that does nothing but pass the answer on (`quietly` in the test class).
 - All tests of a run share one app process. That is deliberate: it is how the Android 7 crash
   after a failed open was found (see FEATURES.md → Opening and viewing).
 - **A race is tested by fixing its order.** Pages are drawn as soon as a document is open
@@ -328,6 +466,14 @@ Release 1.1.0 – the signed APK itself, not a debug build – on three emulator
 | 7.0 (API 24), the oldest supported | `default`, x86_64 | 1080 × 1920 | 38 of 38 |
 | 14 (API 34) | `aosp_atd`, x86_64 | 1080 × 2340 with a camera cut-out at the top | 38 of 38 |
 | 16 (API 36) | `aosp_atd`, x86_64 | 1080 × 2340 | 38 of 38 |
+
+**Version 1.2, in development.** The four tests for tick boxes
+(`aBoxOnThePageIsTickedWithATapAndClearedAgain`,
+`boxesOnATurnedPageAndOnAScanAreTickedWhereTheyAreSeen`,
+`theTickBoxesOfAFormAreSwitchedInTheFormAndShownOnEveryDevice`,
+`theOfferForABoxFitsOnANarrowPhoneInLargePrint`) have been run on the Android 14 emulator
+only, against a debug build: 4 of 4. The whole suite on all three emulators, against the
+signed APK, is part of releasing 1.2.0 and has not been done yet.
 
 It has **not** been run on a physical phone, and not on the versions in between. The runs on
 old and new versions were worth their time. Android 7 exposed a crash in the platform's
@@ -392,6 +538,13 @@ above its title bar – empty in the screenshots, where a phone shows the clock.
 - Very large files (hundreds of MB) and memory pressure.
 - Real-world PDFs beyond the fixture corpus. The corpus is broad but synthetic; paragraph
   detection in particular is heuristic and will meet layouts it gets wrong.
+- Real forms. The finder of boxes to tick is tuned on one page of boxes drawn in the ways
+  that came to mind, and on made-up pictures; real documents will have boxes it does not
+  see and things it takes for boxes (FEATURES.md → Tick boxes lists the known ones). It
+  never changes anything by itself – it offers, and the reader decides.
+- What Acrobat and Apple's viewers make of the edge of a patch (the three renderers of the
+  cross-check and Android's own are measured), and a filled-in form opened in other
+  form-filling software (its values are read back by two libraries).
 
 ## When a feature changes
 

@@ -89,12 +89,35 @@
     <string name="spot_drawing">a drawing</string>
     <string name="spot_other">an annotation</string>
 
+    <!-- Boxes to tick -->
+    <string name="hint_box_empty">This looks like an empty box</string>
+    <string name="hint_box_marked">This box has something in it</string>
+    <string name="hint_form_box_empty">A tick box of the form: not ticked</string>
+    <string name="hint_form_box_ticked">A tick box of the form: ticked</string>
+    <string name="hint_form_option">An option of the form: not chosen</string>
+    <string name="hint_form_option_chosen">An option of the form: chosen</string>
+    <string name="action_tick">Tick</string>
+    <string name="action_clear_box">Clear</string>
+    <string name="action_choose">Choose</string>
+    <string name="action_leave_box">Leave the box as it is</string>
+    <string name="msg_box_ticked">Box ticked</string>
+    <string name="msg_box_cleared">Box cleared</string>
+    <string name="msg_option_chosen">Option chosen</string>
+    <string name="msg_box_covered">Box cleared. What was in it is covered with the colour of the paper; it is still in the file, underneath.</string>
+    <!-- %1$s is what lies at the spot, such as "a form field" or "a stamp and a note" -->
+    <string name="msg_box_under">Box ticked. Careful: at this spot the PDF has %1$s, which this app cannot display. Other PDF apps may show that on top of the tick.</string>
+    <string name="msg_box_hidden">A tick would not show here: the PDF has %1$s at this spot. Nothing was changed.</string>
+    <string name="msg_box_locked">The form does not allow this box to be changed</string>
+    <string name="msg_option_stays">One option of this group has to stay chosen. To change it, choose another one.</string>
+    <string name="msg_box_page_unreadable">This box cannot be changed: the way the page is written does not allow adding to it safely. The document was not changed.</string>
+
     <!-- Undo -->
     <string name="msg_nothing_to_undo">There is nothing to undo</string>
     <string name="msg_undone_highlight">Undone: the highlight is gone again</string>
     <string name="msg_undone_highlight_removed">Undone: the highlight is back</string>
     <string name="msg_undone_paragraph">Undone: the paragraph has its earlier text again</string>
     <string name="msg_undone_signature">Undone: the signature is gone again</string>
+    <string name="msg_undone_box">Undone: the box is as it was</string>
     <!-- %1$s is a page number -->
     <string name="msg_undone_page_deleted">Undone: page %1$s is back</string>
     <string name="msg_undone_pages_added">Undone: the added pages are gone again</string>

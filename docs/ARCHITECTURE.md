@@ -10,6 +10,8 @@ that reads or changes the *content* of a PDF is done by an engine module that ha
 │ DocumentViewModel     all behaviour; owns the open document   │
 │ view/PdfPagesView     scroll · zoom · taps · overlays         │
 │ render/PageRasterizer pixels (Android PdfRenderer)            │
+│ render/BoxFinder      a box to tick, found in the picture of  │
+│                       a page                                  │
 │ doc/DocumentSource    reads the document, writes edits back   │
 │ sign/                 the signature picture: read, freed of   │
 │                       its paper, kept on the device           │
@@ -26,7 +28,10 @@ that reads or changes the *content* of a PDF is done by an engine module that ha
 │ GraphCopy, PageImport bringing in the pages of another PDF    │
 │ Exporter              a clean file to hand on (all or some    │
 │                       pages)                                  │
-│ ContentEnd, ImageStamp a picture put on a page                │
+│ ContentEnd, ContentAppend, ImageStamp                         │
+│                       a picture put on a page                 │
+│ BoxMark, FormBoxes    a tick or a patch in a drawn box; the   │
+│                       tick boxes of a form                    │
 │ IncrementWriter       incremental save                        │
 └──────────────────────────────────────────────────────────────┘
         PdfBox-Android (Apache 2.0) · Liberation & DejaVu fonts
@@ -46,7 +51,8 @@ that reads or changes the *content* of a PDF is done by an engine module that ha
 | **The file that is edited and the file that is handed on are two things** | Appending makes saving safe and Undo exact, but leaves everything that was removed inside the file. So "Save copy" and "Share" write a new file from scratch once something has been taken out (`Exporter`), while the document's own file keeps its history. See [Copies to hand on](#copies-to-hand-on-exporter). |
 | **The release build is not code-shrunk** | With R8 on, the on-device tests cannot run against the release APK. Unshrunk, the APK that ships is the one the whole device suite ran against. Costs 3.5 MB. See BUILD_AND_RELEASE.md → Size. |
 | **All platform renderers are created in one place** (`RendererFactory`) | Android 7 crashes some time after a renderer fails to open a file. The workaround – one spare renderer kept open per failure – only works if every creation goes through it. |
-| **What a device's renderer does is measured, not looked up** (`AnnotationProbe`, `TurnedPages`) | The renderer is a system component with a history: it draws no annotations on one Android version and form fields on another, and on Android 7 it forgets how a page is turned when it is handed a transform. Each is found out once per run by drawing a tiny PDF the app carries in code and looking at the result. A table of versions would be wrong for the versions nobody tested. |
+| **What a device's renderer does is measured, not looked up** (`AnnotationProbe`, `TurnedPages`, `PageFit`) | The renderer is a system component with a history: it draws no annotations on one Android version and form fields on another, on Android 7 it forgets how a page is turned when it is handed a transform, and a page that does not measure whole points is drawn fitted into them by some versions and true to size by others. Each is found out once per run by drawing a tiny PDF the app carries in code and looking at the result. A table of versions would be wrong for the versions nobody tested. |
+| **Boxes to tick are found by looking at the page** (`BoxFinder`) | Most forms that reach a phone are not forms in the PDF sense, and nothing in the file says "this is a box": it is four lines, a character, a cell of a table, part of a scan. What all of them have in common is how they look, so the app searches the picture its renderer makes of the page. A box that *is* a form field is known to the engine and is switched in the form instead. See [Boxes to tick](#boxes-to-tick-boxfinder-pagefit-boxmark-formboxes). |
 | **No Bouncy Castle** | The PDF library's cryptography dependency (2 MB) is only used for certificate-encrypted PDFs, which Android's renderer cannot open anyway. It is excluded from the build. |
 
 ## The document life cycle
@@ -265,8 +271,9 @@ same, sample for sample. "One of ours" is not taken on trust from a name: a cand
 qualifies only if its dictionary says nothing beyond what this code writes and its data
 unpacks to exactly the bytes to be placed.
 
-**The state at the end of a page.** What is added behind the content of a page meets
-whatever that content left in force: a coordinate system that was scaled or flipped and
+**The state at the end of a page** (`ContentAppend`, shared with ticks and patches – see
+[Boxes to tick](#boxes-to-tick-boxfinder-pagefit-boxmark-formboxes)). What is added behind
+the content of a page meets whatever that content left in force: a coordinate system that was scaled or flipped and
 never set back (Chromium writes every page that way), a clipping area, a layer that was
 begun and not ended. `ContentEnd` reads the page's operators – without interpreting them –
 and reports what is still open: unclosed `q`, surplus `Q`, an unfinished text object, open
@@ -324,6 +331,97 @@ are only a pixel or two apart, so a picture passed where it was not, with little
 see the regression note in FEATURES.md → Sign.) The engine itself always works with the
 page's true size; desktop renderers draw true to size, which the cross-check confirms for
 the same pages.
+
+## Boxes to tick (`BoxFinder`, `PageFit`, `BoxMark`, `FormBoxes`)
+
+A tap with neither Select nor Sign switched on is a question: is there a box to tick here?
+`DocumentViewModel.onTap` → `lookForBox` answers it off the main thread and, if there is
+one, puts it on offer (`UiState.box`, a `BoxChoice`); nothing in the document changes until
+the button of the offer is pressed (`applyBox`). There are two kinds of box, and they have
+nothing in common but how they look.
+
+**A box that is a form field** is known to the engine. `FormBoxes` reads the widgets of
+button fields that are tick boxes or option buttons (not buttons to press; not fields the
+form hides) with where they are, whether they are on, whether the form locks them, and
+whether an option group must keep one chosen. `PdfSession.formBoxAt` finds the one at a
+point or nearest within reach; `setFormBox` changes it: the appearance state of every
+widget of the field, the field's value, the other options of a group, and – because some
+programs would otherwise go on showing the old value – it removes a second (XFA)
+description of the form. A widget that has no picture of itself ticked is given one. All of
+it is one incremental update, like every edit.
+
+**Any other box is a drawing**, and the app looks for it as the reader does. `lookAtPage`
+has the device's renderer draw the part of the page around the tap at six pixels to the
+point – just large enough to hold the largest box within reach of the finger – and hands the
+pixels to `BoxFinder`, which knows nothing about PDF or Android: a picture is an array of
+colours. In short (the file's header has the long version): changes of colour that run on
+straight become *bars*; four bars around a patch of paper may be a box; each candidate is
+measured (where its paper ends on each side, what colour the paper is, how its corners are
+rounded) and has to have corners, which a circle has not; of the boxes within reach, the one
+under the tap wins, then the nearest, and of two that lie inside one another the inner one.
+What is inside decides whether it counts as marked. The finder returns the *inside* of the
+box, a tenth of a point clear of its lines.
+
+Where a box found in the picture shares half its area with a field of the form, it *is*
+that field (many forms draw the outline on the page and put a field on top that draws only
+the tick). `findBox` settles that, and the refusals ("The form does not allow this box to be
+changed", and so on).
+
+**From the picture back to the file (`PageFit`).** The picture comes from a renderer that
+counts pages in whole points and either fits a page into them or draws it true to size
+(see [Putting a picture on a page](#putting-a-picture-on-a-page-contentend-imagestamp)). For
+a signature it is enough to look in both places. Here the direction is the other one – a
+place in the picture has to become a place in the file – and in the far corner of an A4 page
+the two readings are most of a point apart, a good part of a box. `PageFit.drawsFitted`
+finds out which it is, once per process, by rendering a page of 20.8 × 20.8 points with a
+black square on it and looking where the square ends; `PageFit.scale` is the arithmetic for
+both. `PlatformRasterizer.drawsPagesFitted` hands the answer to the view model, which uses
+it wherever picture and file meet (`sizeAsShown`, `lookAtPage`, the stand-ins below).
+
+**What is written for a drawn box (`BoxMark`, `ContentAppend`).** `PdfSession.tickBox`
+appends one small content stream that strokes a tick – two lines, black, round ends, in a
+square in the middle of the box – inside a marked-content section tagged `LSPTick`.
+`ContentAppend` is what `ImageStamp` used to do by itself and now shares: add a stream
+behind a page's content after closing whatever the content left open, in a stream of its
+own, so that what was added can be taken off the list again and leave the page in order.
+`PdfSession.clearBox` does one of two things. If there is a tick of this app in the box –
+recognised by being, operator for operator, what `BoxMark.tick` writes; the tag alone is not
+trusted – it is taken out again (`TICK_REMOVED`): its stream comes off the page's list, or,
+where an edit of the page's text has since written the content anew as one stream, exactly
+its operators are cut out of that. Otherwise a patch in the colour of the paper is appended
+(`COVERED`, tagged `LSPCover`), rounded as the box is.
+
+The patch is written as a path of **eight points** – every corner and the middle of every
+side – or, for a rounded box, four lines and four curves; never as `re` and never as four
+corners. PDFium draws a filled four-sided shape on whole pixels, up to a pixel larger than
+it is, which eats into the lines of the box; given the extra points it draws the shape where
+it is. And the patch the app asks for is a further tenth of a point inside what the finder
+reported (`DocumentViewModel.PATCH_CLEAR`), two tenths clear of the lines in all. Both
+numbers come out of measurements that are repeated on every run of the cross-check
+(TESTING.md → "What renderers make of a patch").
+
+**Verification** is the one for placed pictures: `BoxMark.tickPicture` and `coverPicture`
+give the save verifier what the page should show in the box, and Android's renderer is
+asked whether it does, and whether everything outside the box is as before. A tick under a
+form field that this device draws fails that check and is not kept (FEATURES.md → Tick
+boxes).
+
+**Showing form boxes where the renderer does not.** Up to Android 14 the renderer leaves
+form fields out, so a ticked box of a form would look empty. Where `AnnotationProbe` says
+so, `DocumentViewModel.boxStandIns` hands `PdfPagesView` what the form says about each box
+on a page – where, tick box or option, on or off, with or without an outline – and the view
+draws that on top of the page: a plain outline where the field would draw one, the app's
+tick or a dot. Where the renderer draws form fields, nothing is drawn by the app, and after
+a change every page in view is rendered again (`UiEvent.AllPagesChanged`), because a box may
+show on more than one. `PdfSession.otherAnnotationKinds(withoutTickBoxes = true)` is what
+the notice about content that cannot be shown goes by, so a form whose only fields are tick
+boxes opens without it.
+
+**The offer on the screen.** `MainActivity` shows the strip (`boxBar`: what the app takes
+the thing for, the button, ✕) above the tools; `PdfPagesView.setChosenBox` frames the box
+and `keepChosenBoxInView` scrolls just far enough that the strip does not cover it. How far
+a tap reaches is the view's to say, because it depends on the zoom: `tapReach` gives 14 dp
+in points of the page, between 3 and 18.
 
 ## The signature picture (`app`, package `sign`)
 

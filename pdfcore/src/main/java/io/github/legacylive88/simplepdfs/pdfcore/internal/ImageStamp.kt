@@ -1,6 +1,5 @@
 package io.github.legacylive88.simplepdfs.pdfcore.internal
 
-import com.tom_roush.pdfbox.cos.COSArray
 import com.tom_roush.pdfbox.cos.COSBoolean
 import com.tom_roush.pdfbox.cos.COSDictionary
 import com.tom_roush.pdfbox.cos.COSName
@@ -9,11 +8,9 @@ import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.pdmodel.PDPage
 import com.tom_roush.pdfbox.pdmodel.PDResources
 import io.github.legacylive88.simplepdfs.pdfcore.PageSize
-import io.github.legacylive88.simplepdfs.pdfcore.PdfEditException
 import io.github.legacylive88.simplepdfs.pdfcore.PdfPoint
 import io.github.legacylive88.simplepdfs.pdfcore.Quad
 import io.github.legacylive88.simplepdfs.pdfcore.StampImage
-import java.util.Locale
 import kotlin.math.min
 
 /**
@@ -23,20 +20,9 @@ import kotlin.math.min
  * an annotation: every PDF viewer shows page content, prints it, and offers no way to move or
  * remove it by accident.
  *
- * ## What is written
- * Nothing that is in the file is rewritten. The page gets a new list of content streams: the
- * ones it had, in the same order, and behind them one small new stream that draws the
- * picture. The picture itself is stored once per document and drawn from wherever it is
- * placed, so a second signature costs a few hundred bytes.
- *
- * ## Starting from a clean state
- * What is added behind the content of a page meets whatever that content left in force (see
- * [ContentEnd]). A picture drawn into a coordinate system that the page had scaled down and
- * mirrored would come out small and upside down somewhere else; one drawn inside a layer that
- * is switched off would not come out at all. So unless the content demonstrably leaves nothing
- * behind, it is put between a `q` in a new stream in front of it and a `Q` in the new stream
- * behind it, after everything it left open has been closed. After that `Q` the state is the
- * one a page starts with, whatever the content did.
+ * The picture itself is stored once per document and drawn from wherever it is placed, so a
+ * second signature costs a few hundred bytes. How it gets behind the page's content, and into
+ * a state that this content cannot have upset, is [ContentAppend]'s business.
  */
 internal object ImageStamp {
 
@@ -72,7 +58,8 @@ internal object ImageStamp {
      * is new. The content streams the page had are neither read into new ones nor changed.
      */
     fun place(doc: PDDocument, page: PDPage, geom: PageGeometry, box: Quad, image: StampImage) {
-        val end = ContentEnd.of(page)
+        // Read first: a page whose content cannot be added to must not get a picture object either.
+        ContentEnd.of(page)
 
         // 1. The picture, and a name for it on this page.
         val picture = pictureObject(doc, image)
@@ -80,10 +67,10 @@ internal object ImageStamp {
         val name = resources.nameOf(COSName.XOBJECT, picture)
             ?: resources.add(COSName.XOBJECT, IMAGE_PREFIX, picture)
 
-        // 2. What the new stream says: close what was left open, then draw. The picture's own
-        //    space is the unit square, bottom left to top right; the matrix lays that square
-        //    onto the box. The box is upright as the page is displayed, which on a page that
-        //    is shown turned means turned the other way in the page's own coordinates.
+        // 2. What is drawn. The picture's own space is the unit square, bottom left to top
+        //    right; the matrix lays that square onto the box. The box is upright as the page
+        //    is displayed, which on a page that is shown turned means turned the other way in
+        //    the page's own coordinates.
         val d2u = geom.displayToUser
         fun ux(x: Float, y: Float) = d2u.x(x.toDouble(), y.toDouble())
         fun uy(x: Float, y: Float) = d2u.y(x.toDouble(), y.toDouble())
@@ -94,50 +81,13 @@ internal object ImageStamp {
             ux(box.x1, box.y1) - ox, uy(box.x1, box.y1) - oy, // up the left edge
             ox, oy,
         )
-        val text = StringBuilder()
-        if (!end.clean) {
-            if (end.inText) text.append("ET\n")
-            repeat(end.openMarks) { text.append("EMC\n") }
-            repeat(end.unclosedSaves + 1) { text.append("Q\n") }
-        }
-        text.append("q\n")
-        for (v in matrix) text.append(number(v)).append(' ')
+        val text = StringBuilder("q\n")
+        for (v in matrix) text.append(ContentAppend.number(v)).append(' ')
         text.append("cm\n/").append(name.name).append(" Do\nQ\n")
 
-        // 3. The page's content: what it had, between the two new streams.
-        val contents = COSArray()
-        if (!end.clean) {
-            // One q for the Q above, and one for each surplus Q in the content (see ContentEnd).
-            contents.add(stream(doc, "q\n".repeat(end.strayRestores + 1)))
-        }
-        val had = page.cosObject.getDictionaryObject(COSName.CONTENTS)
-        when (had) {
-            // the reference rather than the stream, so that it is written as a reference
-            is COSStream -> contents.add(page.cosObject.getItem(COSName.CONTENTS) ?: had)
-            is COSArray -> for (i in 0 until had.size()) contents.add(had.get(i))
-            else -> Unit
-        }
-        contents.add(stream(doc, text.toString()))
-        page.cosObject.setItem(COSName.CONTENTS, contents)
+        // 3. Behind the page's content, whatever that left in force.
+        ContentAppend.behind(doc, page, text.toString())
         if (resources.modified) page.setResources(PDResources(resources.dict))
-
-        // 4. Whatever the content was, it must now end in the state a page starts with.
-        val now = ContentEnd.of(page)
-        if (!now.clean) throw PdfEditException(PdfEditException.Reason.FAILED, "The content of the page could not be closed")
-    }
-
-    private fun stream(doc: PDDocument, content: String): COSStream {
-        val stream = doc.document.createCOSStream()
-        // A few dozen bytes: packing them would make them longer.
-        stream.createOutputStream().use { it.write(content.toByteArray(Charsets.US_ASCII)) }
-        return stream
-    }
-
-    /** A number as content streams take it: plain decimals, no exponent, no needless zeros. */
-    private fun number(v: Double): String {
-        val s = String.format(Locale.US, "%.5f", v)
-        val trimmed = s.trimEnd('0').trimEnd('.')
-        return if (trimmed.isEmpty() || trimmed == "-" || trimmed == "-0") "0" else trimmed
     }
 
     // ---------------------------------------------------------------------------------------------

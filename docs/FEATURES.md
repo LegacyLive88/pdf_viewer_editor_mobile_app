@@ -5,7 +5,7 @@ tested, and what is tested today. Test names are given so they can be found with
 How to run the tests is in [TESTING.md](TESTING.md).
 
 Features 1 to 6 are the original specification (see the README). Those from 7 on were asked for
-afterwards and came with version 1.1.
+afterwards: 7 to 11 came with version 1.1, 12 with version 1.2.
 
 Test locations:
 
@@ -68,7 +68,9 @@ shown as one continuous vertical strip; the title bar shows the file name and "P
   empty, or a page missing its "Approved" stamp, would mislead its reader. So when a PDF
   contains such things, a message names them as it opens ("This PDF contains notes and
   stamps, which this app cannot display. Parts of a page may look empty."). Highlights,
-  underlines and strike-outs are drawn by the app itself and are always shown.
+  underlines and strike-outs are drawn by the app itself and are always shown – and, from
+  version 1.2, so are the tick boxes and option buttons of a form (feature 12): a form whose
+  only fields are those opens without the notice.
 - **A page that is to be shown turned is drawn turned on every Android version.** A page can
   say that it is displayed turned by a quarter or half (a scan fed in sideways, a landscape
   slide), and its boxes need not begin where its coordinates begin. Android 7's renderer takes
@@ -101,7 +103,9 @@ shown as one continuous vertical strip; the title bar shows the file name and "P
   used for testing, Android 7 and 14 draw none and Android 16 draws form fields only. A device
   test compares the measurement with what is really on the screen for a real document.
 - The app only detects that such annotations exist (`PdfSession.otherAnnotationKinds`); it
-  does not draw them. Drawing them itself is possible future work.
+  does not draw them. The one exception, from version 1.2, are the tick boxes and option
+  buttons of a form, which the app draws where the renderer leaves them out (feature 12).
+  Drawing the others itself – typed text, stamps, notes – is possible future work.
 - Password-protected PDFs are not supported yet and are reported as such. So are PDFs
   encrypted for the holder of a certificate.
 - The engine and the device's renderer mean the same by "the page as displayed": the crop box
@@ -1575,6 +1579,389 @@ wherever the page is tapped, as often as wanted.
 > on devices by `theSaveVerifierSees…`, whose rule that honest signatures stay under three
 > quarters of the limit is what failed.
 
+## 12. Tick boxes: tick and clear with a tap
+
+**What it does.** With neither Select nor Sign switched on, a tap on something that looks
+like a box to tick brings up a strip above the tools that says what the app sees and offers
+the one thing to do about it:
+
+- "This looks like an empty box" – **Tick**;
+- "This box has something in it" – **Clear**;
+- for the boxes of a fillable form, "A tick box of the form: not ticked" – **Tick** – or
+  "…ticked" – **Clear**; and for its option buttons "An option of the form: not chosen" –
+  **Choose**.
+
+The box that is meant is framed on the page in the app's colour. The button does it; the
+✕ beside it, Back, or a tap anywhere else on the page leaves the box as it is. A tap on
+anything that is not a box does nothing at all – most taps on a page are meant for nothing.
+
+What "tick" and "clear" do depends on what the box is:
+
+| The box is | Tick | Clear |
+|---|---|---|
+| **drawn on the page** – four lines, a character of a symbol font, a cell of a table, a square on a scan | a tick is drawn into it and becomes part of the page, like a signature | a tick this app drew is taken off again, and the page is as it was. A mark that came with the document is covered with a patch in the colour of the paper |
+| **a field of a form** (a real tick box or option button) | the form is switched to "ticked", as any program for filling in forms does it | the form is switched to "not ticked" |
+
+Every step can be taken back with **Undo**.
+
+**Decisions**
+- **A tap offers; a button does.** Nothing is changed by tapping a page: a finger that lands
+  on a box by accident, while scrolling or on the way to something else, costs a look at a
+  strip and nothing more. That the app says what it takes the thing for ("looks like an
+  empty box", "has something in it") is part of the same caution – it may be wrong, and the
+  reader can see so before anything happens.
+- **The app looks at the page, as the reader does.** Most forms that reach a phone are not
+  forms in the PDF sense: they were printed to PDF, laid out in a word processor, or
+  scanned. Their boxes are four lines, a character, a cell of a table or a white square on
+  a tinted band, and nothing in the file says "this is a box". So the part of the page
+  around the tap is drawn by the device's own renderer, six pixels to the point, and the
+  picture is searched for a box (`BoxFinder`). That is the same whatever the box is made
+  of – and it is what the reader sees.
+- **What counts as a box:** a patch of paper with a straight edge on each of its four sides
+  (a line, or a differently coloured surrounding), 5 to 40 points wide and high, and not
+  much longer than it is high (the shorter side at least six tenths of the longer). Its
+  corners may be rounded – up to a fifth of the side, a quarter from 8 points up – and it
+  may sit a few degrees askew, as on a scan. One corner may be missing (a fold, a label
+  printed over it), and so may one side, hidden by what is in the box.
+- **What does not:** a circle (print is full of them: O, 0, e), a solid block, a field to
+  write a line of text into, a frame larger than 40 points, anything smaller than a letter.
+  They are in the test page, next to the boxes.
+- **Of several boxes, the one that was tapped.** The box under the finger wins, then the
+  nearest within reach; of two that lie inside one another the inner one (a tick box may sit
+  in the cell of a table).
+- **A finger is not a pen.** A tap counts for a box that is within about 2 mm of it on the
+  screen (14 dp), which is between 3 and 18 points of the page depending on how far the page
+  is zoomed in. At the size a page opens in, that means a tap on the first letters of a
+  label beside a box is taken for the box – and the strip shows which box before anything
+  is done.
+- **"Something in it"** is ink that covers 8 % of the inside or more, or one connected mark
+  that reaches across a fair part of the box however thin it is (a hairline cross). The
+  outermost tenth of the inside is not looked at: the lines of a box blur into it, on a
+  scan by a pixel or two.
+- **A tick is part of the page**, like a signature (feature 11), and for the same reasons:
+  page content is shown and printed by every PDF program. It is drawn as two strokes of a
+  line – not as a character of a font, which would need the font – black, in the middle of
+  the box and as large as the box allows; in a box that is wider than high, as high as it
+  is. On a page that is shown turned, it is upright as the reader sees it.
+- **The app's own tick comes off again without a trace.** Clearing a box that this app
+  ticked removes the tick from the page; nothing is painted over anything. It qualifies as
+  "this app's" only if it says, stroke for stroke, what the app writes – a tag alone is not
+  taken on trust – so that taking it off takes away a tick and nothing but a tick. This also
+  works in a later session, and after the page's text was edited in between.
+- **What came with the document is covered, and the app says so.** A tick that was printed
+  or drawn by other software cannot be told from the rest of the page with any certainty –
+  it may be part of a longer drawing, a character in a line of text, a few pixels of a scan.
+  So it is not removed; a patch in the colour of the paper is laid over the inside of the
+  box. The message is plain about it: "Box cleared. What was in it is covered with the
+  colour of the paper; it is still in the file, underneath." (Somebody with a PDF editor can
+  lift the patch off. For a form that is to be filled in, that is as it should be; for
+  hiding something it is not the tool.)
+- **The colour of the paper is read off the box** – the middle one of its light pixels, per
+  colour – so the patch is white on white paper, tinted on a tinted band, and the grey of
+  the scan on a scan, where a white patch would stand out more than the tick did.
+- **The patch has the shape of the inside**: square for a square box, with rounded corners
+  for a rounded one (so that it does not cut the outline off at the corners).
+- **The patch leaves the lines of the box alone – which took measuring.** A patch that ends
+  exactly where a line begins shares a pixel with it on the screen, and what a renderer
+  makes of that pixel is up to the renderer. Two things were found on the first on-device
+  run, and both are dealt with:
+  - *A patch written as a plain rectangle is drawn on whole pixels* by PDFium – Android's
+    renderer, and Chrome's – and made up to a pixel larger on one side for that. The pixel
+    it takes is the inner edge of the line; on a phone's screen, where the line of a box is
+    a pixel and a half wide, that is most of the line. So the patch is written with a point
+    in the middle of each side: the same shape, but no longer a "rectangle" to the renderer,
+    which then gives it a soft edge where it is.
+  - *The patch stays two tenths of a point clear of the lines.* The nearer its edge, the
+    more of the line's ink it takes; at two tenths every side of a box keeps at least four
+    fifths of its ink at the size of a phone's screen, lines as fine as a third of a point
+    included, in PDFium and MuPDF alike. What that costs: of a mark that reaches the lines
+    (a cross from corner to corner) two tenths of a point stay uncovered beside them –
+    0.07 mm on paper.
+
+  The figures are in TESTING.md → "What renderers make of a patch", and they are measured on
+  every run of the cross-check.
+- **A box that was covered can be ticked afterwards**; the tick goes on top of the patch.
+  Cleared again, the tick comes off and the patch stays.
+- **Where the phone draws the page, not only where the file says** (see the same heading
+  under Sign). Android's renderer counts a page in whole points and, depending on its
+  version, draws the page fitted into them or true to size; in the far corner of an A4 page
+  the two are most of a point apart, which is a good part of a box. The picture the box was
+  found in comes from that renderer, so its coordinates have to be turned back into the
+  page's with the right one of the two. Which it is cannot be asked of the renderer, so the
+  app finds out once per run, by drawing a small page it carries in code and looking where
+  the square on it lands (`PageFit`). The tick is then in the middle of the box on every
+  device, in the file as on the screen.
+- **A tick box that is a form field is switched in the form.** The form keeps the state of
+  each box in the file; ticking means changing that, which every viewer that shows form
+  fields then displays. Drawing a tick on the page underneath would be wrong twice over: the
+  form would still say "not ticked", and the field's own picture, drawn on top of the page,
+  might hide the tick.
+  - A box that the form shows in several places (on two pages, say) changes in all of them.
+  - **Option buttons** share one field: choosing one switches the others off. Where the
+    form says that one has to stay chosen, a tap on the chosen one explains that ("One
+    option of this group has to stay chosen. To change it, choose another one."); where it
+    does not, the chosen one can be cleared.
+  - **A box the form locks** is not on offer: "The form does not allow this box to be
+    changed".
+  - A box without a picture of itself ticked gets one – a plain tick – because without it a
+    ticked box shows as an empty one in every viewer that does not make its own.
+  - Buttons to press and fields to write in are no boxes, and neither is a field the form
+    hides.
+  - Some forms carry a second description of themselves in another format (XFA), with its
+    own copy of every value, and programs that understand it show *that* copy. It is taken
+    out when a box is changed, as other form-filling software does; the first description
+    is complete without it.
+- **Form fields are shown on every device.** Android's renderer leaves form fields out up to
+  Android 14 and draws them from 15 on (see "Opening and viewing"). Where it leaves them
+  out, a ticked box of a form would look empty – and stay looking empty after it was
+  ticked. So there the app draws the tick boxes and option buttons itself, on top of the
+  page: the outline where the field draws one, a tick or a dot where the form says so.
+  Where the renderer draws them, that is left to the renderer, and every page in view is
+  drawn again after a change (a box may be on more than one). Because the app shows them, a
+  form whose only fields are tick boxes no longer opens with the notice that form fields
+  cannot be displayed.
+- **Where a drawn box and a field are in the same place, it is the field.** Many forms have
+  the outline of each box on the page and a field on top of it that draws only the tick. A
+  box found in the picture that shares half its area or more with a field of the form *is*
+  that field. Of a drawn box and a field next to each other, the one under the finger – or
+  nearer to it – is meant.
+- **A tick under something that lies on top of the page**, as under Sign: if this device
+  draws what is on top and it hides the tick, nothing is changed and the message says why
+  ("A tick would not show here: the PDF has a form field at this spot. Nothing was
+  changed."); if this device does not draw it, the tick is placed with a warning and an
+  Undo ("…Other PDF apps may show that on top of the tick."). A field that is only a place
+  to type into, with nothing in it, covers nothing.
+- **Checked like every edit, and for being visible.** Before a tick or a patch counts, the
+  engine reads the page again – every letter must be where it was – and the device's
+  renderer draws the page before and after: outside the box nothing may differ, and inside
+  it the page must show what was put there (the check that Sign uses).
+- **The offer is put away by whatever makes it stale**: another tap, Select or Sign being
+  switched on, Undo, a page being added or deleted, a paragraph being edited, the document
+  being closed. A tap that comes while an earlier box is still being saved is looked into
+  once that is through and the page is up to date.
+- **The strip never hides the box it is about.** When the strip comes up over the box that
+  was tapped, the page is moved up just far enough for the box to be seen above it. With the
+  tools hidden the strip still appears, alone, and goes again with the offer.
+- **Protected (encrypted) documents take no tick** – "This PDF is protected…", as
+  everywhere. A document that cannot be written to is ticked in the app's copy, with the
+  banner that says so.
+- **A page that cannot be added to safely takes neither tick nor patch.** A few pages are
+  written so that anything put after their content would come out somewhere else, or not at
+  all (content that breaks off, or that undoes a setting it never made; see Sign, where the
+  same pages are refused). Their boxes are still seen and offered – whether a page can be
+  added to shows only when it is tried – and the button then says "This box cannot be
+  changed: the way the page is written does not allow adding to it safely. The document was
+  not changed." The offer is put away with it.
+- **Handing on.** A tick takes nothing out of the document, and neither does a patch (what
+  it covers is still there, and that is said). A tick of the app that was cleared again was
+  taken out: Save copy and Share then write the file afresh, without it (feature 10).
+
+**Assumptions**
+- **Looking at a page finds most boxes, not all, and sometimes one that is none.** What the
+  finder is known not to see, or to see wrongly:
+  - a box filled so solidly that no paper is left cannot be told from a block, and is not
+    offered; a mark that hides more than one whole side hides the box;
+  - a straight stroke from one side to the other is read as a dividing line – two boxes,
+    not one box with a mark;
+  - a side that is hidden by a black mark may be placed at another line, if there is one
+    within about 3 points outside it;
+  - letters with square insides, and the light squares of a legend, may be taken for boxes;
+    the cells of a table are boxes to the finder, and one with something written in it looks
+    like a marked box;
+  - circles and option rings that are only drawn, `[ ]` typed with brackets, dashed
+    outlines, boxes on dark paper, and outlines fainter than about a tenth of full contrast
+    are not found;
+  - more than a few degrees of skew, or corners rounded further than said above, and the
+    thing is not a box.
+
+  None of these changes a document by itself: the strip says what was found, and the reader
+  decides.
+- **The finder goes by what this device's renderer draws.** Something the renderer leaves
+  out (a box that is the frame of a form field, on Android before 15) is found through the
+  form instead; something drawn only by an annotation the renderer does not show is not
+  found at all.
+- **A patch covers the inside of the box and nothing else.** A tick that sticks out over the
+  top of its box keeps the part outside. A rounded box without an outline (a white shape on
+  a tinted band) whose mark reaches into all four corners may keep specks there.
+- **A patch can be lifted off by whoever has a PDF editor**, and the text of a covered
+  character can still be found by a search. The message says the mark is still in the file.
+- **What is drawn in place of a form's boxes is the app's drawing, not the form's.** Where
+  the renderer leaves form fields out, a box is shown with a plain black outline and the
+  app's tick or a dot, whatever the form's own pictures look like (a cross, a filled
+  square, a coloured frame). The state is the form's; the look is not.
+- **A renderer lays out a page in one of two ways** (fitted into whole points, or true to
+  size), as under Sign. A renderer that did a third thing would put ticks beside their
+  boxes in the far corner of pages whose size is not whole points, by a fraction of a
+  point – visible at once, and Undo takes it back.
+- **Renderers the cross-check does not know** may treat the edge of a patch in yet another
+  way. The two things found (whole-pixel rectangles; soft edges mixing) are the ones
+  PDFium, MuPDF and Poppler show; Acrobat and Apple's Preview were not measured.
+- **Poppler draws a line finer than a pixel on whole pixels**, moving it by up to half a
+  pixel – into the place of the patch, if it goes that way. At the size of a phone's screen
+  a hairline of a third of a point can lose two thirds of its ink on one side in Poppler
+  (desktop Linux viewers), whichever way the patch is written; one size up it is as it
+  should be. Measured and reported by the cross-check, not judged.
+- Looking for a box takes a moment (the part of the page around the tap is drawn large and
+  searched); on the emulators used for testing, which are many times slower than a phone,
+  the strip appeared within a second or two. No real phone has been timed.
+
+**Should be tested**
+- The finder: every kind of box it should see – lines, bars, symbol characters, rounded,
+  faint, on tinted ground, cells, on scans, askew, at every size and line width, where it
+  falls on the pixels; marked or not for ticks, crosses, dots, hairlines, smudges; what is
+  not a box; which of several boxes; taps beside a box; the colour of the paper; the
+  rounding of corners.
+- The engine: a tick where it was asked for, upright on turned and cropped pages, in the
+  far corner of pages that are not whole points; nothing else on the page changed; the
+  app's tick found again and removed – also in a file that was not made in this session,
+  after an edit of the page's text, and never anything that only resembles one; a patch that is the inside of the box,
+  in its colour and shape, written so that renderers do not take it for a rectangle;
+  pages that leave something open or cannot be added to; undo to the byte; what lies on
+  top; protected documents; handing on.
+- The form: every state of tick boxes and option groups, groups that must keep one chosen
+  and groups that need not, boxes shown in several places, locked boxes, boxes without
+  pictures, hidden fields, buttons and text fields, XFA; undo; what other software reads
+  from the file afterwards.
+- The app: the offer for each kind of box, and its wording; Tick, Clear, Choose and what
+  each writes; the user's file after each step; the offer going away for each reason; taps
+  while something is being saved, on pages not yet measured, while selecting or signing;
+  both ways a renderer may lay out a page; warnings and refusals; read-only and protected
+  documents; what is drawn in place of form fields, and when; the notice for content that
+  is not shown.
+- The screen: the strip and its texts, also on a narrow phone and in large print; the frame
+  around the box; the box kept in view above the strip; with the tools hidden.
+- On devices: all of the above with the real renderer on real pages – drawn boxes, turned
+  pages, scans, the far corner, forms – and what the renderer leaves of the lines of a box
+  beside a patch.
+- The result in other PDF software, including what their renderers leave of the lines.
+
+**Tested today**
+- engine `BoxTest` (34 tests).
+  *Ticks:* `aTickIsDrawnIntoTheBoxAndNothingElseChanges` (also in the far corner of the A4
+  page), `aBoxThatIsWiderThanHighGetsATickAsHighAsItIs`,
+  `onATurnedPageTheTickIsUprightAsDisplayed`,
+  `onEveryQuarterTurnCroppedOrNotTheTickIsUprightInItsBox` (eight pages: each quarter turn,
+  whole and cut to a part that does not begin at the corner; the three points of the tick
+  are read from the file and turned back into what is seen with arithmetic written out in
+  the test), `aTickOnAScanGoesOnTopOfThePicture`,
+  `theTickIsWhereItShouldBeHoweverThePageLeftItsState`, `aBoxHasToBeOnThePageAndHaveASize`.
+  *The app's own tick:* `aTickOfThisAppIsTakenOffAgainAndThePageIsAsItWas` (found by a box
+  that is a few tenths of a point off, as a second look gives it; and a copy handed on
+  afterwards is written afresh without it), `ofTwoTicksOnlyTheOneInTheBoxIsTakenOff`,
+  `tickingAndClearingAgainAndAgainLeavesNothingBehind`,
+  `aStreamThatOnlyLooksLikeATickIsNotTakenOff` (four near misses stay; exactly what the app
+  writes comes off, also in a file made elsewhere),
+  `aParagraphNextToATickedBoxCanStillBeEdited` (and the tick comes off after the edit).
+  *Patches:* `aMarkThatCameWithTheDocumentIsCovered` (the inside of the box to a hundredth
+  of a point, written with eight points – not the way a rectangle is),
+  `aPatchLeavesTheLinesOfTheBoxAlone` (24 boxes with lines from 1 point down to a third of
+  a point, each a little further along the pixels and crossed from corner to corner, for
+  the cross-check to measure), `aBoxWithRoundedCornersIsCoveredWithAPatchRoundedTheSame`,
+  `thePictureOfARoundedPatchIsClearInItsCorners`, `thePatchHasTheColourOfThePaper`,
+  `aCoveredBoxCanBeTickedAndThatTickTakenOffAgain`.
+  *Both:* `undoTakesATickAndAPatchBackByteForByte`, `aProtectedDocumentTakesNoTick`,
+  `aPageThatCannotBeAddedToSafelyTakesNeitherTickNorPatch`.
+  *Forms:* `theBoxesOfAFormAreListedWithTheirState`, `tickingAFormBoxChangesTheFormItself`,
+  `clearingAFormBoxSwitchesItOff`, `settingABoxToWhatItIsWritesNothing`,
+  `choosingAnOptionSwitchesTheOthersOfItsGroupOff` (a group that must keep one chosen and
+  one that need not), `aBoxTheFormLocksIsNotChanged`, `aBoxTheFormHidesIsNotOffered` (both
+  ways a form has of hiding a field), `aBoxWithoutPicturesOfItsStatesIsGivenOne`,
+  `aBoxThatIsShownTwiceChangesInBothPlaces`,
+  `aSecondDescriptionOfTheFormIsTakenOutWhenABoxChanges`,
+  `aBoxFoundBeforeThePagesChangedPlacesIsNotChanged`, `aProtectedFormIsNotFilledIn`,
+  `tickBoxesCanBeLeftOutOfWhatAViewerDoesNotShow`.
+- app `BoxFinderTest` (31 tests), on pictures drawn by PDFium of `boxes.pdf` and on made-up
+  ones: every kind of box in the list above, at sizes from 5 to 40 points, line widths from
+  a quarter of a point to two points, at every place on the pixels; marks; what is not a
+  box; which box a tap means; reach; the colour of the paper (a median: white paper gives
+  exactly white); rounded corners.
+- app `PageFitTest` (7 tests): the two ways of laying out a page as arithmetic; reading the
+  probe's picture (fitted, true to size, hard and soft edges; no answer for a blank, wrong
+  or ambiguous picture); the probe document itself.
+- app `BoxesTest` (31 tests), with the real engine, the real finder and the user's file,
+  against a stand-in for the renderer that shows PDFium's pictures of the pages plus
+  whatever the app has added since (read from the file by code that shares nothing with the
+  engine), so that the app is shown its own tick:
+  `anEmptyBoxIsOfferedForTickingAndTheTickGoesIntoTheFile`,
+  `undoTakesTheTickBackAndThePageIsAsItWas`,
+  `whatCameWithTheDocumentIsCoveredWithPaperAndTheBoxCanBeTickedAfterThat` (the patch is
+  inside the box and two tenths of a point clear of its lines), `aCrossIsClearedLikeATick`,
+  `everyKindOfEmptyBoxOnThePageTakesATick`,
+  `aBoxWithRoundedCornersIsClearedWithAPatchRoundedTheSame`,
+  `onAPageThatIsDisplayedTurnedTheTickIsWhereTheBoxIsSeen`,
+  `onAScanTheTickGoesOnTopAndThePatchHasTheGreyOfTheScan`,
+  `whereTheRendererSqueezesThePageIntoWholePointsTheTickIsStillInTheMiddleOfTheBox`,
+  `whereTheRendererDrawsThePageTrueToSizeTheTickIsInTheMiddleOfTheBox`,
+  `aTapOnAnythingThatIsNotABoxDoesNothingAtAll`,
+  `aTapBesideABoxMeansTheBoxWhenItIsWithinReachOfTheFinger`,
+  `theOfferIsPutAwayByWhateverMakesItStale`, `whileSelectingOrSigningATapIsNotAboutBoxes`,
+  `aTapWhileABoxIsBeingSavedIsLookedIntoOnceThePageIsUpToDate`,
+  `aDocumentThatMayNotBeChangedTakesNoTickAndSaysSo`,
+  `aPageThatCannotBeAddedToSafelyIsLeftAsItIsAndTheReasonIsGiven`,
+  `aTickUnderSomethingThisDeviceDoesNotShowComesWithAWarning`,
+  `whereTheTickWouldNotShowNothingIsDrawnAndTheReasonIsGiven`,
+  `aTapOnAPageThatHasNotBeenMeasuredYetIsNotLost`,
+  `aTickBoxOfTheFormIsSwitchedInTheFormAndNothingIsDrawnOnThePage`,
+  `theAppDrawsWhatTheFormSaysWhereTheRendererLeavesFormFieldsOut`,
+  `tickBoxesTheAppDrawsItselfAreNotAnnouncedAsMissing`,
+  `whereTheRendererDrawsFormFieldsItIsLeftToTheRendererAndEveryPageIsDrawnAgain`,
+  `aBoxThatIsShownOnTwoPagesChangesOnBoth`, `ofAGroupOfOptionsOneIsChosenAndTheOthersGoOut`,
+  `aBoxTheFormLocksIsNotOnOfferAndTheReasonIsGiven`,
+  `aFieldWhoseOutlineIsDrawnOnThePageIsTheFormsBoxNotADrawing`,
+  `ofADrawnBoxAndABoxOfTheFormTheOneThatWasTappedIsMeant`,
+  `aButtonToPressAndAFieldToWriteInAreNoBoxes`, `undoGivesTheFormItsOldStateBack`
+- app `PdfPagesViewTest`: `howFarAFingerReachesOnThePageDependsOnHowLargeThePageIsOnTheScreen`,
+  `whatStandsInForTheBoxesOfAFormIsDrawnOnThePage`,
+  `theBoxThatIsOnOfferIsMarkedAndTheMarkGoesWithIt`,
+  `aBoxOnOfferIsNotLeftUnderTheStripThatOffersIt`,
+  `whenEveryPageMayHaveChangedEveryPageInViewIsRenderedAgain`
+- device: `aBoxOnThePageIsTickedWithATapAndClearedAgain` (real touches on `boxes.pdf`: the
+  offer and its frame on the screen, leaving it with ✕ and with Back, the tick in the file
+  and in the box on the screen, the app's tick taken off again, the sender's tick covered –
+  where the patch is, how it is written, and **how much of each line of the box the
+  device's renderer leaves beside it** – Undo, the offer with the tools hidden, and the box
+  in the far corner of the A4 page, seen where this device's way of laying out the page
+  puts it and ticked in its middle), `boxesOnATurnedPageAndOnAScanAreTickedWhereTheyAreSeen`,
+  `theTickBoxesOfAFormAreSwitchedInTheFormAndShownOnEveryDevice` (what the screen shows of
+  the form as it opens and after each change, whoever draws it; an option group; a locked
+  box; a box on two pages; Undo back to the first byte),
+  `theOfferForABoxFitsOnANarrowPhoneInLargePrint`
+- cross-check: for every file with a tick or a patch (40 of them, the eight turned and
+  cropped pages among them) – qpdf finds no problems, the original is an untouched prefix,
+  and PDFium, MuPDF and Poppler each draw the page inside the box as the earlier page with
+  the tick or patch laid over it and outside it pixel for pixel as before; for forms, pikepdf and MuPDF read the state of every tick box and option group
+  that was set; and **for every covered box the three renderers draw its lines before and
+  after, at the size of a phone's screen and zoomed in, and every side must keep three
+  quarters of its ink** – with the same patches rewritten as plain rectangles as a control
+  (TESTING.md → "What renderers make of a patch").
+- **Not automated:** real forms beyond the fixtures – the finder is tuned on one page of
+  boxes drawn in the ways the author could think of, and real documents will have others;
+  how a tick *looks* in each kind of box (by eye, from the screenshots the device tests
+  write); TalkBack reading the strip; how long looking for a box takes on a real phone;
+  Acrobat and Apple's renderers; a filled-in form opened afterwards in other form software
+  (the values are read back by two libraries, not by a form filler).
+
+> **Regression note (found before release).** The first run on a device ended with "the
+> outline of the box is whole" failing: after the sender's tick had been covered, the bottom
+> line of the box had lost 39 % of its ink and the left line some of its own. The patch was
+> exactly the inside of the box, to a hundredth of a point – every test up to then had asked
+> that, and it was true. What none had asked is what a renderer makes of a patch that ends
+> where a line begins. PDFium (Android, Chrome) draws a filled shape of four straight sides
+> on whole pixels and, for that, up to a pixel larger; the line of a box is a pixel and a
+> half wide on a phone. Read off the screenshots pixel by pixel, then measured on the desk in
+> three renderers for patches written four ways and at four distances from the line (the
+> figures are in TESTING.md → "What renderers make of a patch"). Two changes came of it: the
+> patch is written with a point in the middle of each side, and it stays two tenths of a
+> point clear of the lines. Guarded on four levels, each of which fails without the change:
+> engine `aMarkThatCameWithTheDocumentIsCovered` (eight points, no rectangle operator) and
+> `aPatchLeavesTheLinesOfTheBoxAlone`; the cross-check, which measures every side of every
+> covered box in three renderers and, as a control, the same patches rewritten as plain
+> rectangles (PDFium then leaves 58 % of a line instead of 83 %); app
+> `whatCameWithTheDocumentIsCoveredWithPaperAndTheBoxCanBeTickedAfterThat` (the clearance);
+> and on devices `aBoxOnThePageIsTickedWithATapAndClearedAgain`, where every line of the box
+> must keep more than three quarters of its ink beside the patch (Android 14 measured 100,
+> 94, 92 and 100 %).
+
 ---
 
 ## Messages
@@ -1627,7 +2014,9 @@ button.
   the notice is clear of the instructions when Sign is tapped under it.
 - device: `aSignatureUnderSomethingThisDeviceDoesNotShowComesWithAWarningOrIsNotPlaced` (the
   warning whole on the device's own display),
-  `deleteThisPageRemovesThePageOnTheScreenAndUndoBringsItBack` (Undo from the message).
+  `deleteThisPageRemovesThePageOnTheScreenAndUndoBringsItBack` (Undo from the message),
+  `theOfferForABoxFitsOnANarrowPhoneInLargePrint` (the longest thing said about a box – why
+  the chosen option of a group stays chosen – whole at 320 dp in large print).
 - **Not automated:** how long a message stays (the three durations are fixed values in
   `MainActivity`; no test holds a stopwatch); messages read out by TalkBack; a message while
   the tools are hidden.

@@ -9,9 +9,11 @@ import com.tom_roush.pdfbox.io.RandomAccessBufferedFileInputStream
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.pdmodel.encryption.InvalidPasswordException
 import com.tom_roush.pdfbox.pdmodel.font.PDType1Font
+import io.github.legacylive88.simplepdfs.pdfcore.internal.BoxMark
 import io.github.legacylive88.simplepdfs.pdfcore.internal.BundledFontMapper
 import io.github.legacylive88.simplepdfs.pdfcore.internal.Exporter
 import io.github.legacylive88.simplepdfs.pdfcore.internal.FontBook
+import io.github.legacylive88.simplepdfs.pdfcore.internal.FormBoxes
 import io.github.legacylive88.simplepdfs.pdfcore.internal.Glyph
 import io.github.legacylive88.simplepdfs.pdfcore.internal.ImageStamp
 import io.github.legacylive88.simplepdfs.pdfcore.internal.IncrementWriter
@@ -223,13 +225,16 @@ class PdfSession private constructor(
      * (with what was typed into them), notes, stamps, drawings. A viewer whose renderer leaves
      * some of these out – Android's does – can use this to tell the reader that something is
      * not being shown.
+     *
+     * @param withoutTickBoxes leave the form's tick boxes and option buttons out of account:
+     *   for a viewer that draws their state itself (from [formBoxes]), they are not missing
      */
-    fun otherAnnotationKinds(): Set<AnnotationKind> {
+    fun otherAnnotationKinds(withoutTickBoxes: Boolean = false): Set<AnnotationKind> {
         checkOpen()
         val kinds = java.util.EnumSet.noneOf(AnnotationKind::class.java)
         for (i in 0 until pageCount) {
             try {
-                Markup.otherAnnotationKinds(doc.getPage(i), kinds)
+                Markup.otherAnnotationKinds(doc.getPage(i), kinds, withoutTickBoxes)
             } catch (_: Exception) {
                 // a damaged annotation list is nothing the reader needs to hear about
             }
@@ -592,6 +597,159 @@ class PdfSession private constructor(
         }
     }
 
+    // --- boxes to tick ------------------------------------------------------------------------------
+
+    /**
+     * The tick boxes and option buttons on a page that are form fields, with their state.
+     * A viewer whose renderer does not draw form fields can use this to show which are ticked.
+     */
+    fun formBoxes(pageIndex: Int): List<FormBox> {
+        checkOpen(); checkPage(pageIndex)
+        val page = doc.getPage(pageIndex)
+        return try {
+            FormBoxes.read(page, PageGeometry.of(page)).map {
+                FormBox(pageIndex, it.box, it.checked, it.radio, it.locked, it.canBeCleared, it.framed, revisions[pageIndex], it.index)
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    /**
+     * The form field box at [point], or the nearest one within [reach] points of it; null when
+     * there is none.
+     */
+    fun formBoxAt(pageIndex: Int, point: PdfPoint, reach: Float): FormBox? {
+        var best: FormBox? = null
+        var bestDistance = Float.MAX_VALUE
+        for (box in formBoxes(pageIndex)) {
+            val q = box.box
+            val dx = maxOf(q.left - point.x, 0f, point.x - q.right)
+            val dy = maxOf(q.top - point.y, 0f, point.y - q.bottom)
+            val distance = kotlin.math.sqrt(dx * dx + dy * dy)
+            if (distance <= reach && distance < bestDistance) {
+                best = box
+                bestDistance = distance
+            }
+        }
+        return best
+    }
+
+    /**
+     * Ticks or clears a tick box that is a form field, or chooses an option button, and saves.
+     * The form's own state is changed, as any form-filling program would change it; choosing
+     * one option of a group switches the others of that group off.
+     *
+     * @return false when the box was in that state already (nothing was written)
+     * @throws PdfEditException with [PdfEditException.Reason.NOT_ALLOWED] when the form does
+     *   not let this box be changed that way, and with [PdfEditException.Reason.STALE] when the
+     *   box is no longer where [box] says
+     */
+    @Throws(PdfEditException::class)
+    fun setFormBox(box: FormBox, checked: Boolean): Boolean {
+        checkOpen()
+        requireAllowed(capabilities.canAnnotate)
+        requireFresh(box.pageIndex, box.pageRevision)
+        val size = pageSize(box.pageIndex)
+        fun find(): FormBoxes.Widget {
+            val page = doc.getPage(box.pageIndex)
+            val widget = FormBoxes.read(page, PageGeometry.of(page)).firstOrNull { it.index == box.annotationIndex }
+            if (widget == null || abs(widget.box.left - box.box.left) > 0.5f || abs(widget.box.top - box.box.top) > 0.5f) {
+                throw PdfEditException(PdfEditException.Reason.STALE, "The form has changed since this box was found")
+            }
+            return widget
+        }
+        if (find().checked == checked) return false
+        transact(if (checked) EditKind.BOX_TICKED else EditKind.BOX_CLEARED, box.pageIndex) {
+            dirty.addAll(FormBoxes.set(doc, doc.getPage(box.pageIndex), find(), checked))
+            onPage(Unit, PageChange(box.pageIndex, size, false, listOf(box.box)))
+        }
+        return true
+    }
+
+    /**
+     * Draws a tick into a box that is drawn on a page (and is not a form field), and saves.
+     * The tick becomes part of the page's content, like a picture placed with [placeImage].
+     *
+     * @param box the inside of the box, in display space
+     * @return the square the tick is in
+     */
+    @Throws(PdfEditException::class)
+    fun tickBox(pageIndex: Int, box: Quad): Quad {
+        checkOpen()
+        requireAllowed(capabilities.canEditContent)
+        val size = requireBox(pageIndex, box)
+        val before = pageText(pageIndex)
+        return transact(EditKind.BOX_TICKED, pageIndex) {
+            val page = doc.getPage(pageIndex)
+            BoxMark.tick(doc, page, PageGeometry.of(page), box)
+            dirty.add(page.cosObject)
+            revisions[pageIndex]++
+            textCache.remove(pageIndex)
+            verifySameText(before, pageText(pageIndex))
+            val square = BoxMark.tickSquare(box)
+            onPage(square, PageChange(pageIndex, size, true, listOf(box), PICTURE_OVERHANG, PlacedPicture(square, BoxMark.tickPicture())))
+        }
+    }
+
+    /**
+     * Clears a box that is drawn on a page, and saves.
+     *
+     * A tick that [tickBox] drew into the box is taken off the page again. Anything else in
+     * the box is covered with a patch of the colour [paperRgb] (`0xRRGGBB`): what came with
+     * the document cannot be told from the rest of the page reliably enough to remove it.
+     *
+     * @param box the inside of the box, in display space
+     * @param cornerRadius how far the corners of the box are rounded, in points; the patch is
+     *   rounded the same, so that it does not cover the outline where it curves
+     */
+    @Throws(PdfEditException::class)
+    fun clearBox(pageIndex: Int, box: Quad, paperRgb: Int, cornerRadius: Float = 0f): BoxCleared {
+        checkOpen()
+        requireAllowed(capabilities.canEditContent)
+        val size = requireBox(pageIndex, box)
+        val before = pageText(pageIndex)
+        return transact(EditKind.BOX_CLEARED, pageIndex) {
+            val page = doc.getPage(pageIndex)
+            val geom = PageGeometry.of(page)
+            val own = BoxMark.ownTick(page, geom, box)
+            val change: PageChange
+            val how: BoxCleared
+            if (own != null) {
+                BoxMark.removeTick(doc, page, own)
+                how = BoxCleared.TICK_REMOVED
+                // the tick may have been drawn into a larger box than the one that was found now
+                val area = listOf(box, own.square)
+                change = PageChange(
+                    pageIndex, size, true, area, PICTURE_OVERHANG, PlacedPicture(own.square, BoxMark.tickPicture(), removed = true),
+                )
+            } else {
+                BoxMark.cover(doc, page, geom, box, paperRgb, cornerRadius)
+                how = BoxCleared.COVERED
+                change = PageChange(
+                    pageIndex, size, true, listOf(box), PICTURE_OVERHANG,
+                    PlacedPicture(box, BoxMark.coverPicture(paperRgb, box, cornerRadius)),
+                )
+            }
+            dirty.add(page.cosObject)
+            revisions[pageIndex]++
+            textCache.remove(pageIndex)
+            verifySameText(before, pageText(pageIndex))
+            onPage(how, change)
+        }
+    }
+
+    /** A box must be on the page and have a size; returns the page's size. */
+    private fun requireBox(pageIndex: Int, box: Quad): PageSize {
+        if (pageIndex !in 0 until pageCount) throw PdfEditException(PdfEditException.Reason.STALE, "There is no such page")
+        val size = pageSize(pageIndex)
+        val ok = box.left.isFinite() && box.top.isFinite() && box.right.isFinite() && box.bottom.isFinite() &&
+            box.right - box.left >= MIN_BOX && box.bottom - box.top >= MIN_BOX &&
+            box.left >= -0.5f && box.top >= -0.5f && box.right <= size.width + 0.5f && box.bottom <= size.height + 0.5f
+        require(ok) { "A box has to be on the page and at least $MIN_BOX points wide and high" }
+        return size
+    }
+
     /**
      * Safety net for adding to a page: every glyph must still be there, in the same order and
      * in the same place. What is added goes behind the page's content and must not reach back
@@ -719,7 +877,8 @@ class PdfSession private constructor(
         tmp.delete()
         val history = history() or IncrementWriter.EDITED or when (kind) {
             EditKind.PAGE_DELETED -> IncrementWriter.HOLDS_REMOVED_CONTENT or IncrementWriter.HOLDS_REMOVED_PAGES
-            EditKind.PARAGRAPH_EDITED, EditKind.HIGHLIGHT_REMOVED -> IncrementWriter.HOLDS_REMOVED_CONTENT
+            // (a box that was cleared: the tick that was taken off, or the form's earlier state)
+            EditKind.PARAGRAPH_EDITED, EditKind.HIGHLIGHT_REMOVED, EditKind.BOX_CLEARED -> IncrementWriter.HOLDS_REMOVED_CONTENT
             else -> 0
         }
         val source = RandomAccessBufferedFileInputStream(baseFile)
@@ -1008,6 +1167,9 @@ class PdfSession private constructor(
 
         /** A picture is drawn inside its box; only the smoothing of its edges reaches beyond. */
         private const val PICTURE_OVERHANG = 1f
+
+        /** The smallest box that is ticked or cleared, in points: below that there is nothing to see. */
+        private const val MIN_BOX = 2f
 
         /** Up to [limit] of the numbers 0 until [count], evenly spread, with both ends. */
         private fun spread(count: Int, limit: Int): List<Int> =

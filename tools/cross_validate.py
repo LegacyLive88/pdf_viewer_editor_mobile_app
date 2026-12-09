@@ -32,6 +32,8 @@ PdfTestBase.publish) that states what must be true:
                        below the first, page -1 when it does not lead to a page
     links              "page>target" of every link; target is a page or "uri"
     fields             full names of the form fields, sorted
+    form_values        name of a tick box or option group -> the state it must be in: "Off",
+                       or the name of what is ticked or chosen
     absent             words that must not be anywhere in the file, however one looks
     single_revision    the file was written in one go: nothing appended, no note of this app
     layers             name of every layer -> whether it is shown when the document is opened
@@ -42,6 +44,9 @@ PdfTestBase.publish) that states what must be true:
                        {"page", "box": [left, top, right, bottom] in display space, "file"};
                        the file holds width and height (two 32-bit numbers) and then red,
                        green, blue and opacity of every pixel, row by row from the top
+    outlines           boxes drawn on a page whose inside was covered with a patch:
+                       {"page", "box": the rectangle its lines run along, in display space,
+                       "line": how wide those lines are, in points}
 
 Checks per artifact:
   * qpdf opens it without recovery and reports no structural problems
@@ -72,6 +77,13 @@ Checks per artifact:
     as Android's does in some versions. Here a picture is looked for where the file says
     and nowhere else - also on pages like A4, whose size is not whole points - so the
     engine's coordinates are held to the page's true size by three renderers
+  * a box whose inside was covered keeps its lines: PDFium, MuPDF and Poppler each draw the
+    box before and after - at the size of a phone's screen, where a line is a pixel or two
+    wide, and zoomed in - and every side must still have most of its ink. A patch ends where
+    a line begins, the two share a pixel, and what becomes of that pixel is up to the
+    renderer; a patch written as a plain rectangle is drawn on whole pixels by some, a pixel
+    larger than it is (see check_outline). The same files with their patches rewritten that
+    way are measured as well, to show that the check would notice
   * words that must be gone are looked for in the bytes of the file, in every stream found by
     scanning those bytes (so also in what an earlier revision held and nothing refers to any
     more), in every object qpdf and MuPDF list, and in the text PDFium, MuPDF and Poppler
@@ -83,7 +95,8 @@ Usage:
 
     --render out-dir   also writes a PNG of every page, for looking at
     --pictures         prints, for every placed picture and renderer, how far the drawing was
-                       from what was expected (the figures behind the summary line)
+                       from what was expected, and for every covered box how much of its
+                       lines is left (the figures behind the summary lines)
 
 Requirements (dev machine only): pip install pypdfium2 pymupdf pikepdf numpy ; poppler-utils
 """
@@ -145,6 +158,20 @@ PICTURE_FINEST = 8.0   # ... but no more than this many pixels to a point
 PICTURE_MARGIN = 4.0   # points drawn around the picture
 PICTURE_WINDOW = 16    # side of the squares whose sums are compared, in pixels
 PICTURE_LIMIT = 0.3    # further off than this, a picture does not count as shown
+
+# How the lines of a covered box are looked at (see check_outline).
+OUTLINE_SCALES = (1.764, 3.0)  # pixels to a point: A4 across a phone's screen (1080 pixels less a margin), and zoomed in
+OUTLINE_ENDS = 2.5             # points left out at both ends of a side: corners may be rounded, and marks reach into them
+OUTLINE_INSIDE = 0.15          # points looked at on the inner side of a line: where a patch begins
+OUTLINE_KEEPS = 0.75           # the share of its ink that every side of a box has to keep ...
+OUTLINE_PIXEL = 0.85           # ... where its line is at least this many pixels wide; a finer one is measured and reported
+# renderer -> [least share kept by any side, sum of shares, number of sides]: for the files as
+# they are, for lines finer than a pixel in them, and for the same files with every patch
+# rewritten as a plain rectangle
+outline_kept = {}
+outline_kept_fine = {}
+outline_kept_as_rectangles = {}
+outlines_checked = 0
 
 
 def norm(s):
@@ -475,6 +502,130 @@ def check_picture(name, item, picture, earlier_path, later_path):
             m.close()
 
 
+def outline_sides(b, line, s):
+    """
+    The four sides of a box whose lines run along `b`, as bands of the page (points): each
+    holds the line - without its ends - a pixel of what is outside it and a little of what
+    is inside, which is where a patch over the inside of the box begins.
+    """
+    out = line / 2.0 + 1.0 / s
+    inn = line / 2.0 + OUTLINE_INSIDE
+    e = OUTLINE_ENDS
+    return (("top", [b[0] + e, b[1] - out, b[2] - e, b[1] + inn]), ("bottom", [b[0] + e, b[3] - inn, b[2] - e, b[3] + out]),
+            ("left", [b[0] - out, b[1] + e, b[0] + inn, b[3] - e]), ("right", [b[2] - inn, b[1] + e, b[2] + out, b[3] - e]))
+
+
+def ink_in(part, band):
+    """How much ink a renderer drew in a band of a page: 1 for every pixel that is black, whole pixels only."""
+    x0, y0, x1, y1 = part.box(band)
+    x0, y0, x1, y1 = int(math.floor(x0 + 1e-6)), int(math.floor(y0 + 1e-6)), int(math.ceil(x1 - 1e-6)), int(math.ceil(y1 - 1e-6))
+    cut = part.pixels[max(y0, 0):y1, max(x0, 0):x1]
+    return float((255.0 - cut.mean(axis=2)).sum() / 255.0)
+
+
+def outline_parts(earlier_path, later_path, i, area, s):
+    docs = [pdfium.PdfDocument(earlier_path), pdfium.PdfDocument(later_path)]
+    mus = [pymupdf.open(earlier_path), pymupdf.open(later_path)]
+    try:
+        page = docs[0][i]
+        width, height = page.get_width(), page.get_height()
+        page.close()
+        parts = [("PDFium", part_pdfium(docs[0], i, area, s), part_pdfium(docs[1], i, area, s)),
+                 ("MuPDF", part_mupdf(mus[0], i, area, s), part_mupdf(mus[1], i, area, s))]
+        if PDFTOPPM:
+            parts.append(("Poppler", part_poppler(earlier_path, i, area, s, width, height),
+                          part_poppler(later_path, i, area, s, width, height)))
+        return parts
+    finally:
+        for d in docs + mus:
+            d.close()
+
+
+def check_outlines(name, items, earlier_path, later_path, into, fine_into, judged):
+    """
+    The lines of boxes whose inside was covered: every side must have kept most of its ink.
+
+    The patch that covers what was in a box ends where the lines of the box begin, a tenth of
+    a point from them. On a screen that is the same pixel, and a renderer has to make one
+    colour of a pixel that is part line and part patch. Renderers that give a shape a soft
+    edge mix the two, and the line loses a little. But a shape with four straight sides is
+    not a shape like any other to them: PDFium and Poppler draw a rectangle on whole pixels,
+    and PDFium makes it up to a pixel larger on one side for that - the pixel with the inner
+    edge of the line, which at this size is most of the line. That is why the patch is not
+    written as a rectangle (BoxMark.cover), and this is the check that it helps.
+
+    A line that is finer than a pixel at the size it is drawn in is measured and not judged.
+    Such a line is a row of grey pixels to begin with, and Poppler moves it onto whole pixels,
+    by up to half a pixel and so into the place of the patch, where no way of writing the
+    patch saves it. At the next size up the same line is judged like any other.
+
+    All boxes of a page are drawn in one go; `into` collects, per renderer, the least any
+    side kept (`fine_into` the same for lines finer than a pixel), and - when `judged` - a
+    side that kept too little is a failure.
+    """
+    pages = {}
+    for item in items:
+        pages.setdefault(int(item["page"]), []).append(item)
+    for i, boxes in pages.items():
+        area = [min(o["box"][0] for o in boxes) - 4, min(o["box"][1] for o in boxes) - 4,
+                max(o["box"][2] for o in boxes) + 4, max(o["box"][3] for o in boxes) + 4]
+        for s in OUTLINE_SCALES:
+            for engine, before, after in outline_parts(earlier_path, later_path, i, area, s):
+                if before.pixels.shape != after.pixels.shape:
+                    fail(name, "page %d changed size according to %s" % (i, engine))
+                    continue
+                for o in boxes:
+                    b, line = o["box"], float(o["line"])
+                    for side, band in outline_sides(b, line, s):
+                        was, now = ink_in(before, band), ink_in(after, band)
+                        if was < 0.5 * line * s * max(b[2] - b[0], b[3] - b[1]) * 0.3:
+                            if judged:
+                                fail(name, "page %d: %s draws no line on the %s side of the box at (%.0f, %.0f) pt to begin with" % (
+                                    i, engine, side, b[0], b[1]))
+                            continue
+                        kept = now / was
+                        fine = line * s < OUTLINE_PIXEL
+                        entry = (fine_into if fine else into).setdefault(engine, [kept, 0.0, 0])
+                        entry[0] = min(entry[0], kept)
+                        entry[1] += kept
+                        entry[2] += 1
+                        if judged and report_pictures:
+                            print("  %-8s %5.1f%% of the %s line (%.2f pt) is left  %s page %d, box at (%.1f, %.1f) pt, %.2f px/pt%s" % (
+                                engine, kept * 100, side, line, name, i, b[0], b[1], s, "  (finer than a pixel: not judged)" if fine else ""))
+                        if judged and not fine and kept < OUTLINE_KEEPS:
+                            fail(name, "page %d: in %s the %s line (%.2f pt) of the box at (%.1f, %.1f) pt keeps %.0f%% of its ink "
+                                       "under the patch, at %.2f pixels to a point" % (i, engine, side, line, b[0], b[1], kept * 100, s))
+
+
+COVER = re.compile(rb"/LSPCover BMC\s+q\s+([\d.]+ [\d.]+ [\d.]+ rg)\s+((?:[-\d.]+ [-\d.]+ [ml]\s+)+)h\s+f\s+Q\s+EMC\s*")
+
+
+def patches_as_rectangles(path, target):
+    """
+    Writes the file at `path` again with every patch of this app that has straight sides
+    turned into a plain rectangle - four corners and nothing in between. Returns how many
+    were rewritten. (For the control of check_outlines: this is how a patch must not be
+    written.)
+    """
+    count = 0
+    with pikepdf.open(path) as pdf:
+        for page in pdf.pages:
+            contents = page.obj.get("/Contents")
+            streams = list(contents) if isinstance(contents, pikepdf.Array) else [contents]
+            for stream in streams:
+                data = stream.read_bytes()
+                found = COVER.fullmatch(data)
+                if not found:
+                    continue
+                numbers = [float(v) for v in re.findall(rb"[-\d.]+", found.group(2))]
+                xs, ys = numbers[0::2], numbers[1::2]
+                stream.write(b"/LSPCover BMC\nq\n" + found.group(1) + ("\n%.4f %.4f m\n%.4f %.4f l\n%.4f %.4f l\n%.4f %.4f l\nh\nf\nQ\nEMC\n" % (
+                    min(xs), max(ys), max(xs), max(ys), max(xs), min(ys), min(xs), min(ys))).encode())
+                count += 1
+        pdf.save(target)
+    return count
+
+
 def unpacked_streams(data):
     """
     Whatever follows each `stream` keyword in the bytes of a file, unpacked (Flate, ASCII85, or
@@ -726,6 +877,21 @@ def check(json_path):
                     check_picture(name, item, loaded[item["file"]], earlier, later)
                     earlier = later
 
+    # --- boxes whose inside was covered ---------------------------------------------------------
+    outlines = spec.get("outlines", [])
+    if outlines and "original" not in spec:
+        fail(name, "outlines given without the document as it was")
+    elif outlines:
+        global outlines_checked
+        earlier = os.path.join(folder, spec["original"])
+        check_outlines(name, outlines, earlier, path, outline_kept, outline_kept_fine, True)
+        outlines_checked += len(outlines)
+        # The control: the same file, its patches written the way they must not be.
+        with tempfile.TemporaryDirectory() as tmp:
+            plain = os.path.join(tmp, "rectangles.pdf")
+            if patches_as_rectangles(path, plain):
+                check_outlines(name, outlines, earlier, plain, outline_kept_as_rectangles, {}, False)
+
     # --- pages that moved, and pages that came from another file ------------------------------
     def same_page(what, ours, theirs_doc, theirs):
         if ours >= len(doc) or theirs >= len(theirs_doc):
@@ -832,6 +998,47 @@ def check(json_path):
         shown = sorted(set(w.field_name for p in mu for w in p.widgets()))
         if shown != sorted(spec["fields"]):
             fail(name, "MuPDF shows form fields %s, expected %s" % (shown, sorted(spec["fields"])))
+
+    if "form_values" in spec:
+        # What the file says, and what a second program makes of it: a field's value, and for
+        # each place it is shown whether that place is on. They have to agree with each other
+        # too - a box whose field says "ticked" while its picture is the empty one is how a
+        # half-done change looks.
+        def button_fields(field):
+            kids = list(field.get("/Kids", []))
+            if "/T" in field and field.get("/FT") == "/Btn":
+                yield field
+            for k in kids:
+                if "/T" in k:
+                    yield from button_fields(k)
+        with pikepdf.open(path) as pdf:
+            form = pdf.Root.get("/AcroForm")
+            found = {}
+            for top in (form.get("/Fields", []) if form is not None else []):
+                for f in button_fields(top):
+                    widgets = [k for k in f.get("/Kids", []) if "/T" not in k] or [f]
+                    found[str(f["/T"])] = (str(f.get("/V", "/Off"))[1:], [str(w.get("/AS", "/Off"))[1:] for w in widgets],
+                                           [[k[1:] for k in w.get("/AP", {}).get("/N", {}).keys()] for w in widgets])
+        for title, wanted in spec["form_values"].items():
+            if title not in found:
+                fail(name, "the form has no tick box or option group called %s" % title)
+                continue
+            value, states, looks = found[title]
+            if value != wanted:
+                fail(name, "qpdf reads the field %s as %s, expected %s" % (title, value, wanted))
+            for state, look in zip(states, looks):
+                on = wanted != "Off" and wanted in look
+                if (state != "Off") != on or (on and state != wanted):
+                    fail(name, "the field %s is %s but one of its places shows %s (it has pictures for %s)" % (
+                        title, wanted, state, look))
+            shown = [w for p in mu for w in p.widgets() if w.field_name == title]
+            if not shown:
+                fail(name, "MuPDF shows no field called %s" % title)
+            else:
+                any_on = any(w.field_value not in ("Off", False, "", None) for w in shown)
+                if any_on != (wanted != "Off"):
+                    fail(name, "MuPDF shows the field %s as %s, expected %s" % (
+                        title, [w.field_value for w in shown], wanted))
 
     # --- what must not be in the file at all -----------------------------------------------------
     if spec.get("absent"):
@@ -1028,6 +1235,13 @@ def main():
                   pictures_checked, PICTURE_LIMIT * 100,
                   ", ".join("%s %.1f%%" % (k, v * 100) for k, v in sorted(picture_error.items())),
                   ", ".join("%s %d" % (k, pictures_looked_for.get(k, 0)) for k in sorted(picture_error))))
+    if outlines_checked:
+        def kept(table):
+            return ", ".join("%s %.0f%% (on average %.0f%%)" % (k, v[0] * 100, v[1] / v[2] * 100) for k, v in sorted(table.items()))
+        print("%d covered boxes: the least any side of a box keeps of its line beside the patch (at least %.0f%% is asked): %s. "
+              "Written as plain rectangles, the same patches would leave: %s. Lines finer than a pixel (not judged): %s." % (
+                  outlines_checked, OUTLINE_KEEPS * 100, kept(outline_kept), kept(outline_kept_as_rectangles) or "(not measured)",
+                  kept(outline_kept_fine) or "none"))
     if check_probe():
         print("The renderer self-test document behaves as designed in qpdf, PDFium and MuPDF.")
     else:

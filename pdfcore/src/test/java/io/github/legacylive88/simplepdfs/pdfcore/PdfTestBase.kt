@@ -132,10 +132,14 @@ abstract class PdfTestBase {
      * @param layers for layers, by name: whether the layer is shown when the document is opened
      * @param attachments the names of the files attached to the document
      * @param tagged whether the document carries a structure for screen readers
+     * @param formValues for tick boxes and option groups of the form, by name: the state the
+     *   field must be in ("Off", or the name of what is ticked or chosen)
      * @param pictures pictures that were put on pages since the earlier document, in the order
      *   they were placed and with nothing else done in between: the cross check cuts the file
      *   back to what it was before and after each of them, and the later page must look like
      *   the earlier one with the picture on it
+     * @param outlines boxes whose inside was covered: the cross check has every renderer draw
+     *   their lines before and after, and they must not have got lighter
      */
     protected fun publish(
         label: String,
@@ -162,6 +166,8 @@ abstract class PdfTestBase {
         attachments: List<String>? = null,
         tagged: Boolean? = null,
         pictures: List<Shown> = emptyList(),
+        formValues: Map<String, String>? = null,
+        outlines: List<Outline> = emptyList(),
     ) {
         val dir = artifactDir()
         val target = File(dir, "$label.pdf")
@@ -214,6 +220,9 @@ abstract class PdfTestBase {
             if (layers != null) append(",\"layers\":" + layers.entries.joinToString(",", "{", "}") { "\"${esc(it.key)}\":${it.value}" })
             if (attachments != null) append(",\"attachments\":${strings(attachments)}")
             if (tagged != null) append(",\"tagged\":$tagged")
+            if (formValues != null) {
+                append(",\"form_values\":" + formValues.entries.joinToString(",", "{", "}") { "\"${esc(it.key)}\":\"${esc(it.value)}\"" })
+            }
             if (pictures.isNotEmpty()) {
                 val files = IdentityHashMap<StampImage, String>()
                 append(",\"pictures\":" + pictures.joinToString(",", "[", "]") { shown ->
@@ -223,11 +232,20 @@ abstract class PdfTestBase {
                     "{\"page\":${shown.page},\"box\":[${quadBox(shown.box)}],\"file\":\"${esc(name)}\"}"
                 })
             }
+            if (outlines.isNotEmpty()) {
+                append(",\"outlines\":" + outlines.joinToString(",", "[", "]") { "{\"page\":${it.page},\"box\":[${quadBox(it.box)}],\"line\":${it.line}}" })
+            }
             append("}")
         }
         File(dir, "$label.json").writeText(json)
         expectations.add(json)
     }
+
+    /**
+     * A box drawn on a page whose lines must be as dark after an edit as they were before:
+     * the rectangle its lines run along (display space) and how wide they are, in points.
+     */
+    protected class Outline(val page: Int, val box: Quad, val line: Float)
 
     /** A picture that was put on a page: where it is, in display space. */
     protected class Shown(val page: Int, val box: Quad, val image: StampImage)

@@ -14,6 +14,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModelProvider
 import androidx.test.core.app.ActivityScenario
 import androidx.test.espresso.Espresso.onView
+import androidx.test.espresso.FailureHandler
 import androidx.test.espresso.UiController
 import androidx.test.espresso.ViewAction
 import androidx.test.espresso.action.ViewActions.click
@@ -54,6 +55,7 @@ import io.github.legacylive88.simplepdfs.pdfcore.Quad
 import io.github.legacylive88.simplepdfs.pdfcore.SaveCheck
 import io.github.legacylive88.simplepdfs.pdfcore.StampImage
 import io.github.legacylive88.simplepdfs.render.AnnotationProbe
+import io.github.legacylive88.simplepdfs.render.PageFit
 import io.github.legacylive88.simplepdfs.render.PlatformRasterizer
 import io.github.legacylive88.simplepdfs.render.RenderComparison
 import io.github.legacylive88.simplepdfs.render.RendererFactory
@@ -316,10 +318,20 @@ class ViewerDeviceTest {
         onView(withText(entry)).inRoot(isPlatformPopup()).perform(click())
     }
 
+    /**
+     * For looking at the screen again and again until something is there. Left to itself,
+     * Espresso answers every look that finds nothing by taking a screenshot and writing down
+     * every view on the screen for the test report. On a slow emulator that takes ten
+     * seconds and more – longer than a wait for a message lasts, which then looks once,
+     * finds that the message is not there *yet*, and never looks again. With this, a look
+     * that finds nothing just says so.
+     */
+    private val quietly = FailureHandler { error, _ -> throw error }
+
     /** Waits until a text is on the screen (messages slide in and stay for a few seconds). */
     private fun waitForText(text: String, timeoutMs: Long = 10_000) = waitFor("'$text' on the screen", timeoutMs) {
         try {
-            onView(withText(text)).check(matches(isDisplayed())); true
+            onView(withText(text)).withFailureHandler(quietly).check(matches(isDisplayed())); true
         } catch (_: Throwable) {
             false
         }
@@ -349,7 +361,7 @@ class ViewerDeviceTest {
 
     private fun waitForEditor() = waitFor("editor shown") {
         try {
-            onView(withId(R.id.editText)).inRoot(isDialog()).check(matches(isDisplayed())); true
+            onView(withId(R.id.editText)).inRoot(isDialog()).withFailureHandler(quietly).check(matches(isDisplayed())); true
         } catch (_: Throwable) {
             false
         }
@@ -687,7 +699,7 @@ class ViewerDeviceTest {
         val message = context.getString(R.string.msg_unsupported_chars, "中文")
         waitFor("error shown") {
             try {
-                onView(withText(message)).inRoot(isDialog()).check(matches(isDisplayed())); true
+                onView(withText(message)).inRoot(isDialog()).withFailureHandler(quietly).check(matches(isDisplayed())); true
             } catch (_: Throwable) {
                 false
             }
@@ -1208,7 +1220,7 @@ class ViewerDeviceTest {
         onView(withId(R.id.selHighlight)).perform(click())
         waitFor("the refusal is explained") {
             try {
-                onView(withText(R.string.msg_protected)).check(matches(isDisplayed())); true
+                onView(withText(R.string.msg_protected)).withFailureHandler(quietly).check(matches(isDisplayed())); true
             } catch (_: Throwable) {
                 false
             }
@@ -1231,7 +1243,7 @@ class ViewerDeviceTest {
         )
         waitFor("the notice names what is missing", 5_500) {
             try {
-                onView(withText(expected)).check(matches(isDisplayed())); true
+                onView(withText(expected)).withFailureHandler(quietly).check(matches(isDisplayed())); true
             } catch (_: Throwable) {
                 false
             }
@@ -1364,7 +1376,7 @@ class ViewerDeviceTest {
         waitFor("Undo offered in the message", 10_000) {
             try {
                 onView(allOf(withId(com.google.android.material.R.id.snackbar_action), withText(R.string.action_undo_short), isDisplayed()))
-                    .perform(click())
+                    .withFailureHandler(quietly).perform(click())
                 true
             } catch (_: Throwable) {
                 false
@@ -2608,7 +2620,8 @@ class ViewerDeviceTest {
         screenshot("24-signed-under-a-stamp")
         waitFor("Undo offered with the warning", 10_000) {
             try {
-                onView(allOf(withId(com.google.android.material.R.id.snackbar_action), withText(R.string.action_undo_short), isDisplayed())).perform(click())
+                onView(allOf(withId(com.google.android.material.R.id.snackbar_action), withText(R.string.action_undo_short), isDisplayed()))
+                    .withFailureHandler(quietly).perform(click())
                 true
             } catch (_: Throwable) {
                 false
@@ -2812,6 +2825,496 @@ class ViewerDeviceTest {
         waitFor("document and text engine ready", 240_000) { val s = state(); s.phase == Phase.READY && s.textReady }
         waitForIdleEngine()
         SystemClock.sleep(pause)
+    }
+
+    // --- boxes to tick ------------------------------------------------------------------------------
+
+    /** The first page of boxes.pdf is A4; the fixture gives places from the bottom of the page, as PDF does. */
+    private fun fromTop(y: Float) = 841.89f - y
+
+    private fun area(left: Float, top: Float, right: Float, bottom: Float) = Quad(left, top, right, top, right, bottom, left, bottom)
+
+    /**
+     * Every tick the app has written into the file, in the order they were written – also
+     * those it has taken off a page again, which stay in the file unused: the width of the
+     * line, then the three points of the tick, in the page's own coordinates (y running up).
+     */
+    private fun ticksIn(f: File = file): List<FloatArray> =
+        Regex("""/LSPTick BMC\s+q\s+0 G\s+([\d.]+) w\s+1 J\s+1 j\s+\[\s*] 0 d\s+([-\d.]+) ([-\d.]+) m\s+([-\d.]+) ([-\d.]+) l\s+([-\d.]+) ([-\d.]+) l\s+S\s+Q\s+EMC""")
+            .findAll(bytesAsText(f)).map { m -> m.groupValues.drop(1).map { it.toFloat() }.toFloatArray() }.toList()
+
+    /**
+     * Every patch the app has written into the file, in the order they were written: red,
+     * green and blue (0…1), then left, bottom, right and top of the patch in the page's own
+     * coordinates, then how many of its sides are curves.
+     */
+    private fun patchesIn(f: File = file): List<FloatArray> =
+        Regex("""/LSPCover BMC\s+q\s+([\d.]+) ([\d.]+) ([\d.]+) rg\s+(.*?)h\s+f\s+Q\s+EMC""", RegexOption.DOT_MATCHES_ALL)
+            .findAll(bytesAsText(f)).map { m ->
+                val words = m.groupValues[4].trim().split(Regex("\\s+"))
+                val xs = ArrayList<Float>()
+                val ys = ArrayList<Float>()
+                val numbers = ArrayList<Float>()
+                var curves = 0
+                for (word in words) {
+                    val number = word.toFloatOrNull()
+                    if (number != null) {
+                        numbers.add(number)
+                        continue
+                    }
+                    // the place a line or a curve ends at is the last pair before its operator
+                    xs.add(numbers[numbers.size - 2])
+                    ys.add(numbers[numbers.size - 1])
+                    if (word == "c") curves++
+                    numbers.clear()
+                }
+                floatArrayOf(m.groupValues[1].toFloat(), m.groupValues[2].toFloat(), m.groupValues[3].toFloat(), xs.min(), ys.min(), xs.max(), ys.max(), curves.toFloat())
+            }.toList()
+
+    /** How many pixels of the screen inside a box of a page have a colour: are neither black, white nor grey. */
+    private fun tintedPixelsIn(page: Int, box: Quad): Int {
+        val a = toView(page, floatArrayOf(box.left, box.top))
+        val b = toView(page, floatArrayOf(box.right, box.bottom))
+        val origin = IntArray(2)
+        onActivity { pagesView(it).getLocationOnScreen(origin) }
+        val bitmap = instrumentation.uiAutomation.takeScreenshot()
+        try {
+            var tinted = 0
+            for (y in (origin[1] + minOf(a[1], b[1])).toInt()..(origin[1] + maxOf(a[1], b[1])).toInt()) {
+                for (x in (origin[0] + minOf(a[0], b[0])).toInt()..(origin[0] + maxOf(a[0], b[0])).toInt()) {
+                    if (x !in 0 until bitmap.width || y !in 0 until bitmap.height) continue
+                    val c = bitmap.getPixel(x, y)
+                    val parts = intArrayOf((c shr 16) and 0xFF, (c shr 8) and 0xFF, c and 0xFF)
+                    if (parts.max() - parts.min() > 24) tinted++
+                }
+            }
+            return tinted
+        } finally {
+            bitmap.recycle()
+        }
+    }
+
+    /**
+     * How much ink the screen shows in a part of a page: 1 for every pixel that is black, a
+     * share of that for a grey one. (Unlike [darkPixelsIn] this also weighs the soft edges of
+     * a fine line – which are all there is of a line that is a pixel and a half wide.)
+     */
+    private fun inkIn(page: Int, box: Quad): Float {
+        val a = toView(page, floatArrayOf(box.left, box.top))
+        val b = toView(page, floatArrayOf(box.right, box.bottom))
+        val origin = IntArray(2)
+        onActivity { pagesView(it).getLocationOnScreen(origin) }
+        val bitmap = instrumentation.uiAutomation.takeScreenshot()
+        try {
+            var ink = 0f
+            for (y in kotlin.math.floor(origin[1] + minOf(a[1], b[1])).toInt()..kotlin.math.ceil(origin[1] + maxOf(a[1], b[1])).toInt()) {
+                for (x in kotlin.math.floor(origin[0] + minOf(a[0], b[0])).toInt()..kotlin.math.ceil(origin[0] + maxOf(a[0], b[0])).toInt()) {
+                    if (x !in 0 until bitmap.width || y !in 0 until bitmap.height) continue
+                    val c = bitmap.getPixel(x, y)
+                    ink += 1f - (((c shr 16) and 0xFF) + ((c shr 8) and 0xFF) + (c and 0xFF)) / 765f
+                }
+            }
+            return ink
+        } finally {
+            bitmap.recycle()
+        }
+    }
+
+    /**
+     * The four lines of a box of 12 points whose lines, [line] wide, run along the square
+     * that begins at ([left], [top]) of a page as displayed: for each side the part of the
+     * page that holds the line – without its ends, where marks reach into the corners – a
+     * pixel of what is outside it and the beginning of what is inside.
+     */
+    private fun linesOfBox(left: Float, top: Float, line: Float = 0.8f): List<Pair<String, Quad>> {
+        val pixel = onActivity { 1f / (pagesView(it).pageToScreen(0, 1f, 0f)[0] - pagesView(it).pageToScreen(0, 0f, 0f)[0]) }
+        val out = line / 2f + pixel
+        val inn = line / 2f + 0.15f
+        return listOf(
+            "top" to area(left + 2.5f, top - out, left + 9.5f, top + inn),
+            "bottom" to area(left + 2.5f, top + 12f - inn, left + 9.5f, top + 12f + out),
+            "left" to area(left - out, top + 2.5f, left + inn, top + 9.5f),
+            "right" to area(left + 12f - inn, top + 2.5f, left + 12f + out, top + 9.5f),
+        )
+    }
+
+    /** Waits for the strip that offers to tick or clear the box that was tapped, and returns what it offers. */
+    private fun awaitOffer(): BoxChoice {
+        waitFor("a box is on offer", 120_000) { state().box != null }
+        onView(withId(R.id.boxBar)).check(matches(isDisplayed()))
+        return state().box!!
+    }
+
+    /** The button of the offer, and the wait until what it did is saved and the page is drawn again. */
+    private fun pressTheOffer(what: String) {
+        onView(withId(R.id.boxApply)).perform(click())
+        waitFor(what, 240_000) { val s = state(); !s.working && s.box == null }
+        waitForIdleEngine()
+        SystemClock.sleep(2500)
+    }
+
+    @Test
+    fun aBoxOnThePageIsTickedWithATapAndClearedAgain() {
+        launch("boxes.pdf")
+        val original = file.readBytes()
+        // What the app found out about this device's renderer when it opened the document.
+        val fitted = PageFit.lastMeasured
+        note("a page that does not measure whole points is drawn " + when (fitted) { true -> "fitted into them"; false -> "true to size"; null -> "in a way the probe could not make out" })
+        assertNotNull("the probe of how this renderer fits a page gave an answer", fitted)
+        if (android.os.Build.VERSION.SDK_INT <= 25) assertEquals("Android 7 draws pages true to size", false, fitted)
+        if (android.os.Build.VERSION.SDK_INT >= 34) assertEquals("Android 14 and newer fit pages into whole points", true, fitted)
+
+        // The plain box near the top of the page: empty, and offered for ticking when tapped.
+        val top = fromTop(750f)
+        val inside = area(74f, top + 2f, 82f, top + 10f)
+        val around = area(64f, top - 8f, 92f, top + 20f)
+        assertEquals("the box is empty", 0, darkPixelsIn(0, inside))
+        assertEquals("and nothing on the page is in colour", 0, tintedPixelsIn(0, around))
+        tap(0, floatArrayOf(78f, top + 6f))
+        var offer = awaitOffer()
+        assertFalse(offer.marked)
+        assertFalse(offer.form)
+        assertEquals(0, offer.pageIndex)
+        onView(withId(R.id.boxHint)).check(matches(allOf(withText(R.string.hint_box_empty), isDisplayed())))
+        onView(withId(R.id.boxApply)).check(matches(allOf(withText(R.string.action_tick), isEnabled())))
+        onView(withId(R.id.toolBar)).check(matches(isDisplayed()))
+        assertTrue("the box that is meant is marked on the page", tintedPixelsIn(0, around) > 30)
+        screenshot("28-box-offered")
+        assertTrue("looking writes nothing", file.readBytes().contentEquals(original))
+
+        // Left as it is: with the button for that, and with Back.
+        onView(withId(R.id.boxLeave)).perform(click())
+        waitFor("the offer is put away") { state().box == null }
+        onView(withId(R.id.boxBar)).check(matches(withEffectiveVisibility(Visibility.GONE)))
+        assertEquals("with its mark", 0, tintedPixelsIn(0, around))
+        tap(0, floatArrayOf(78f, top + 6f))
+        awaitOffer()
+        onActivity { it.onBackPressedDispatcher.onBackPressed() }
+        waitFor("Back puts the offer away") { state().box == null }
+        assertEquals("and leaves the document open", Phase.READY, state().phase)
+
+        // Ticked.
+        tap(0, floatArrayOf(78f, top + 6f))
+        awaitOffer()
+        onView(withId(R.id.boxApply)).perform(click())
+        waitFor("tick saved", 240_000) { !state().working && state().canUndo }
+        assertMessageWhole(context.getString(R.string.msg_box_ticked))
+        assertNull(state().box)
+        onView(withId(R.id.boxBar)).check(matches(withEffectiveVisibility(Visibility.GONE)))
+        var ticks = ticksIn()
+        assertEquals(1, ticks.size)
+        assertEquals("the tick is in the middle of the box, across", 78f, (minOf(ticks[0][1], ticks[0][3], ticks[0][5]) + maxOf(ticks[0][1], ticks[0][3], ticks[0][5])) / 2f, 0.3f)
+        assertEquals("and down", top + 6f, fromTop((minOf(ticks[0][2], ticks[0][4], ticks[0][6]) + maxOf(ticks[0][2], ticks[0][4], ticks[0][6])) / 2f), 0.3f)
+        val grown = file.readBytes()
+        assertTrue("added to the file as it was", grown.size > original.size && grown.copyOfRange(0, original.size).contentEquals(original))
+        SystemClock.sleep(2500) // the page is drawn again from the new file
+        assertTrue("the tick shows in the box", darkPixelsIn(0, inside) > 8)
+        assertEquals("the mark around the box is gone", 0, tintedPixelsIn(0, around))
+        screenshot("28-box-ticked")
+
+        // Tapped again it is a box with something in it, and the app's own tick comes off the page.
+        tap(0, floatArrayOf(78f, top + 6f))
+        offer = awaitOffer()
+        assertTrue("the app sees its tick", offer.marked)
+        onView(withId(R.id.boxHint)).check(matches(withText(R.string.hint_box_marked)))
+        onView(withId(R.id.boxApply)).check(matches(withText(R.string.action_clear_box)))
+        pressTheOffer("tick taken off")
+        assertEquals("no patch is needed for that", 0, patchesIn().size)
+        assertEquals("the box is empty again", 0, darkPixelsIn(0, inside))
+
+        // What the sender ticked cannot be taken off the page: it is covered with paper.
+        val sent = fromTop(678f)
+        val sentInside = area(74f, sent + 2f, 82f, sent + 10f)
+        assertTrue("the sender's tick shows", darkPixelsIn(0, sentInside) > 8)
+        val sides = linesOfBox(72f, sent)
+        val inkBefore = sides.map { inkIn(0, it.second) }
+        assertTrue("every side of the box has its line: $inkBefore", inkBefore.all { it > 6f })
+        tap(0, floatArrayOf(78f, sent + 6f))
+        offer = awaitOffer()
+        assertTrue(offer.marked)
+        onView(withId(R.id.boxApply)).perform(click())
+        waitFor("patch saved", 240_000) { !state().working && patchesIn().size == 1 }
+        assertMessageWhole(context.getString(R.string.msg_box_covered))
+        screenshot("28-box-covered")
+        val patch = patchesIn()[0]
+        assertTrue("the patch is white", patch[0] == 1f && patch[1] == 1f && patch[2] == 1f)
+        assertEquals("a square patch for a square box", 0f, patch[7], 0f)
+        // The inside of the box is 72.4…83.6 across and as far down from its top. The patch
+        // is in it and stays clear of the lines: about two tenths of a point.
+        val clear = floatArrayOf(patch[3] - 72.4f, fromTop(patch[6]) - (sent + 0.4f), 83.6f - patch[5], sent + 11.6f - fromTop(patch[4]))
+        note("the patch over the sender's tick is %s points clear of the lines of the box (left, top, right, bottom)".format(clear.joinToString(", ") { "%.2f".format(it) }))
+        assertTrue("the patch is inside the box, clear of its lines and close to them: ${clear.toList()}", clear.all { it in 0.1f..0.35f })
+        assertEquals("it is written with a point in the middle of every side, so that the renderer does not take it for a rectangle",
+            1, Regex("""/LSPCover BMC\s+q\s+1 1 1 rg\s+(?:[-\d.]+ [-\d.]+ [ml]\s+){8}h\s+f""").findAll(bytesAsText(file)).count())
+        SystemClock.sleep(2500)
+        assertEquals("the tick is covered", 0, darkPixelsIn(0, sentInside))
+        // What the patch leaves of the lines beside it, as this device's renderer draws them.
+        val inkAfter = sides.map { inkIn(0, it.second) }
+        val kept = sides.indices.map { inkAfter[it] / inkBefore[it] }
+        note("beside the patch the lines of the box keep %s of their ink (top, bottom, left, right)".format(kept.joinToString(", ") { "%.0f %%".format(it * 100) }))
+        assertTrue("the lines of the box are as they were, or nearly: $kept", kept.all { it > 0.75f && it < 1.1f })
+
+        // Undo brings the sender's tick back.
+        onView(withId(R.id.toolUndo)).perform(click())
+        waitForText(context.getString(R.string.msg_undone_box), 240_000)
+        waitForIdleEngine()
+        SystemClock.sleep(2500)
+        assertTrue("the sender's tick shows again", darkPixelsIn(0, sentInside) > 8)
+
+        // With the tools hidden, the offer still comes up – and goes again.
+        onView(withId(R.id.toolHide)).perform(click())
+        waitFor("tools hidden") { !state().toolsVisible }
+        onView(withId(R.id.bottomArea)).check(matches(withEffectiveVisibility(Visibility.GONE)))
+        tap(0, floatArrayOf(78f, top + 6f))
+        awaitOffer()
+        onView(withId(R.id.toolBar)).check(matches(withEffectiveVisibility(Visibility.GONE)))
+        screenshot("28-box-offered-tools-hidden")
+        onView(withId(R.id.boxLeave)).perform(click())
+        waitFor("the offer is put away") { state().box == null }
+        onView(withId(R.id.bottomArea)).check(matches(withEffectiveVisibility(Visibility.GONE)))
+        onView(withId(R.id.showTools)).perform(click())
+        waitFor("tools shown") { state().toolsVisible }
+
+        // The box in the far corner of the page. A sheet of A4 measures 595.276 × 841.89
+        // points and the renderer counts 595 × 841: down there, the two ways of fitting the
+        // page are most of a point apart. (It is not on the screen: the tap is handed to the
+        // app as the page view would hand it on.)
+        val corner = fromTop(52f)
+        onActivity { viewModel(it).onTap(0, 546f, corner + 6f, 3f) }
+        offer = awaitOffer()
+        val across = if (fitted == true) 595f / 595.276f else 1f
+        val down = if (fitted == true) 841f / 841.89f else 1f
+        note("the box in the far corner is seen at %.2f…%.2f down (fitted %.2f, true to size %.2f)".format(offer.top, offer.bottom, (corner + 0.4f) * 841f / 841.89f, corner + 0.4f))
+        assertEquals("the box is seen where the probe says this renderer draws it", (corner + 0.4f) * down, offer.top, 0.25f)
+        assertEquals((corner + 11.6f) * down, offer.bottom, 0.25f)
+        assertEquals(540.4f * across, offer.left, 0.25f)
+        assertEquals(551.6f * across, offer.right, 0.25f)
+        waitFor("the box that is on offer is brought into view") { onActivity { a -> pagesView(a).pageToScreen(0, 546f, offer.bottom)[1] < pagesView(a).height } }
+        screenshot("28-box-in-the-far-corner")
+        onView(withId(R.id.boxApply)).perform(click())
+        waitFor("tick saved", 240_000) { !state().working && ticksIn().size == 2 }
+        ticks = ticksIn()
+        assertEquals("the tick is in the middle of the box on the page, across", 546f, (minOf(ticks[1][1], ticks[1][3], ticks[1][5]) + maxOf(ticks[1][1], ticks[1][3], ticks[1][5])) / 2f, 0.3f)
+        assertEquals("and down", corner + 6f, fromTop((minOf(ticks[1][2], ticks[1][4], ticks[1][6]) + maxOf(ticks[1][2], ticks[1][4], ticks[1][6])) / 2f), 0.3f)
+        waitForIdleEngine()
+        SystemClock.sleep(2500)
+        onActivity { viewModel(it).onTap(0, 546f, corner + 6f, 3f) }
+        assertTrue("and the app sees it there", awaitOffer().marked)
+    }
+
+    @Test
+    fun boxesOnATurnedPageAndOnAScanAreTickedWhereTheyAreSeen() {
+        launch("boxes.pdf")
+        waitFor("pages measured") { onActivity { viewModel(it).pageSize(1)[0] == 792f && viewModel(it).pageSize(2)[0] == 612f } }
+
+        // Page 2 lies on its side: its boxes are displayed at 100…112 across, 100…112 and 140…152 down.
+        bringToTop(1)
+        val inside = area(102f, 102f, 110f, 110f)
+        assertEquals("the box is empty", 0, darkPixelsIn(1, inside))
+        tap(1, floatArrayOf(106f, 106f))
+        var offer = awaitOffer()
+        assertEquals(1, offer.pageIndex)
+        assertFalse(offer.marked)
+        assertEquals(100.4f, offer.left, 0.3f)
+        assertEquals(100.4f, offer.top, 0.3f)
+        pressTheOffer("tick saved")
+        // In the page's own coordinates the page is upright: what is displayed x across and y down is at (y, x) there.
+        val tick = ticksIn().single()
+        val shownX = floatArrayOf(tick[2], tick[4], tick[6])
+        val shownY = floatArrayOf(tick[1], tick[3], tick[5])
+        assertEquals("the tick is in the middle of the box as it is displayed, across", 106f, (shownX.min() + shownX.max()) / 2f, 0.3f)
+        assertEquals("and down", 106f, (shownY.min() + shownY.max()) / 2f, 0.3f)
+        assertTrue("it is upright on the screen: its short stroke on the left, its long one up to the right", shownX[0] < shownX[1] && shownX[1] < shownX[2] && shownY[1] > shownY[0] && shownY[0] > shownY[2])
+        assertTrue("the tick shows in the box", darkPixelsIn(1, inside) > 8)
+        screenshot("28-box-on-a-turned-page")
+
+        // The box below it came ticked: covered.
+        val below = area(102f, 142f, 110f, 150f)
+        assertTrue(darkPixelsIn(1, below) > 8)
+        tap(1, floatArrayOf(106f, 146f))
+        offer = awaitOffer()
+        assertTrue(offer.marked)
+        pressTheOffer("patch saved")
+        assertEquals(1, patchesIn().size)
+        assertEquals("the tick is covered", 0, darkPixelsIn(1, below))
+
+        // Page 3 is a scan, 0.72 points to the pixel: frames of 18 pixels at 100 across and 150, 210 and 270 down, the second ticked.
+        bringToTop(2)
+        val pixel = 0.72f
+        fun box(i: Int) = area(100 * pixel + 4 * pixel, (150 + 60 * i) * pixel + 4 * pixel, 100 * pixel + 14 * pixel, (150 + 60 * i) * pixel + 14 * pixel)
+        fun middle(i: Int) = floatArrayOf(100 * pixel + 9 * pixel, (150 + 60 * i) * pixel + 9 * pixel)
+        assertEquals("the first box of the scan is empty", 0, darkPixelsIn(2, box(0)))
+        tap(2, middle(0))
+        offer = awaitOffer()
+        assertEquals(2, offer.pageIndex)
+        assertFalse(offer.marked)
+        pressTheOffer("tick saved")
+        assertEquals(2, ticksIn().size)
+        assertTrue("the tick shows on the scan", darkPixelsIn(2, box(0)) > 8)
+
+        assertTrue("the second came ticked", darkPixelsIn(2, box(1)) > 8)
+        tap(2, middle(1))
+        offer = awaitOffer()
+        assertTrue(offer.marked)
+        pressTheOffer("patch saved")
+        val patch = patchesIn().last()
+        assertEquals(2, patchesIn().size)
+        assertTrue(
+            "the patch has the grey of the scan's paper, not white: ${patch[0]}, ${patch[1]}, ${patch[2]}",
+            patch.take(3).all { it > 0.90f && it < 0.995f } && kotlin.math.abs(patch[0] - patch[2]) < 0.02f,
+        )
+        assertEquals("the tick on the scan is covered", 0, darkPixelsIn(2, box(1)))
+        screenshot("28-boxes-on-a-scan")
+        tap(2, middle(1))
+        assertFalse("under its patch the box looks empty to the app as well", awaitOffer().marked)
+    }
+
+    @Test
+    fun theTickBoxesOfAFormAreSwitchedInTheFormAndShownOnEveryDevice() {
+        launch("form_boxes.pdf")
+        val original = file.readBytes()
+        val drawn = AnnotationProbe.drawnKinds(dir)
+        note("form fields are " + (if (AnnotationKind.FORM_FIELD in drawn) "drawn by the renderer" else "left out by the renderer: the app draws the tick boxes"))
+        SystemClock.sleep(6500) // a notice about what is not shown has gone
+
+        // Rows of the form as displayed: "agree" 79 down, "newsletter" 109, the colours 139
+        // (Red 72 across, Green 142), "locked" 199, "both" 259; every box is 13 points.
+        fun middleOf(left: Float, top: Float) = area(left + 3.5f, top + 3.5f, left + 9.5f, top + 9.5f)
+        fun centre(left: Float, top: Float) = floatArrayOf(left + 6.5f, top + 6.5f)
+        fun checked(page: Int, left: Float, top: Float) = readFile { s ->
+            s.formBoxes(page).single { kotlin.math.abs(it.box.left - left) < 0.5f && kotlin.math.abs(it.box.top - top) < 0.5f }.checked
+        }
+
+        // As the document opens, what the form says is on the screen – whoever draws it.
+        assertTrue("the box that is ticked shows its tick", darkPixelsIn(0, middleOf(72f, 109f)) > 5)
+        assertEquals("the box that is not shows none", 0, darkPixelsIn(0, middleOf(72f, 79f)))
+        assertTrue("and has its outline", darkPixelsIn(0, area(75f, 78.4f, 82f, 80.2f)) > 3)
+        assertTrue("the chosen option has its dot", darkPixelsIn(0, middleOf(142f, 139f)) > 5)
+        assertEquals("the others have none", 0, darkPixelsIn(0, middleOf(72f, 139f)))
+        screenshot("29-form-as-opened")
+
+        // Ticked: the form is changed, not the page.
+        tap(0, centre(72f, 79f))
+        var offer = awaitOffer()
+        assertTrue(offer.form && !offer.marked && !offer.option)
+        onView(withId(R.id.boxHint)).check(matches(withText(R.string.hint_form_box_empty)))
+        onView(withId(R.id.boxApply)).check(matches(withText(R.string.action_tick)))
+        screenshot("29-form-box-offered")
+        pressTheOffer("form saved")
+        assertTrue("the form says it is ticked", checked(0, 72f, 79f))
+        assertTrue("no tick is drawn on the page", ticksIn().isEmpty())
+        assertTrue("the screen shows it ticked", darkPixelsIn(0, middleOf(72f, 79f)) > 5)
+
+        // An option is chosen, and the one that was goes out.
+        tap(0, centre(72f, 139f))
+        offer = awaitOffer()
+        assertTrue(offer.form && offer.option && !offer.marked)
+        onView(withId(R.id.boxHint)).check(matches(withText(R.string.hint_form_option)))
+        onView(withId(R.id.boxApply)).check(matches(withText(R.string.action_choose)))
+        pressTheOffer("form saved")
+        assertTrue(checked(0, 72f, 139f))
+        assertFalse(checked(0, 142f, 139f))
+        assertTrue("Red has the dot now", darkPixelsIn(0, middleOf(72f, 139f)) > 5)
+        assertEquals("and Green has none", 0, darkPixelsIn(0, middleOf(142f, 139f)))
+        // of this group one has to stay chosen
+        tap(0, centre(72f, 139f))
+        assertMessageWhole(context.getString(R.string.msg_option_stays))
+        assertNull(state().box)
+
+        // A box that came ticked is cleared.
+        tap(0, centre(72f, 109f))
+        offer = awaitOffer()
+        assertTrue(offer.form && offer.marked)
+        onView(withId(R.id.boxHint)).check(matches(withText(R.string.hint_form_box_ticked)))
+        onView(withId(R.id.boxApply)).check(matches(withText(R.string.action_clear_box)))
+        pressTheOffer("form saved")
+        assertFalse(checked(0, 72f, 109f))
+        assertEquals("its tick is gone from the screen", 0, darkPixelsIn(0, middleOf(72f, 109f)))
+        screenshot("29-form-filled-in")
+
+        // A box the form locks is not on offer, and why is said.
+        SystemClock.sleep(3000)
+        tap(0, centre(72f, 199f))
+        assertMessageWhole(context.getString(R.string.msg_box_locked))
+        assertNull(state().box)
+
+        // A box that the form shows on two pages changes on both.
+        assertFalse(checked(1, 72f, 79f))
+        tap(0, centre(72f, 259f))
+        awaitOffer()
+        pressTheOffer("form saved")
+        assertTrue(checked(0, 72f, 259f))
+        assertTrue(checked(1, 72f, 79f))
+        bringToTop(1)
+        assertTrue("page 2 shows it ticked as well", darkPixelsIn(1, middleOf(72f, 79f)) > 5)
+        screenshot("29-form-second-page")
+
+        // Undo, step by step, back to the form as it came.
+        repeat(4) { step ->
+            onView(withId(R.id.toolUndo)).perform(click())
+            waitFor("undone, step ${step + 1}", 240_000) { val s = state(); !s.working && s.canUndo == (step < 3) }
+        }
+        assertTrue("the file is what it was, byte for byte", file.readBytes().contentEquals(original))
+        bringToTop(0)
+        SystemClock.sleep(1500)
+        assertEquals(0, darkPixelsIn(0, middleOf(72f, 79f)))
+        assertTrue(darkPixelsIn(0, middleOf(72f, 109f)) > 5)
+        assertTrue(darkPixelsIn(0, middleOf(142f, 139f)) > 5)
+        assertEquals(0, darkPixelsIn(0, middleOf(72f, 139f)))
+    }
+
+    @Test
+    fun theOfferForABoxFitsOnANarrowPhoneInLargePrint() {
+        val width = shell("wm size").let { Regex("(\\d+)x(\\d+)").findAll(it).last().groupValues[1].toInt() }
+        launch("form_boxes.pdf")
+        val own = onActivity { Pair(it.resources.configuration.screenWidthDp, it.resources.configuration.fontScale) }
+        try {
+            // a phone 320 dp wide with print a third larger: the least room there is
+            assertTrue("the screen in front is made again for this display", changeDisplay((width * 160 / 320).toString(), 1.3f, 320))
+            openAgain()
+            SystemClock.sleep(6500) // a notice about what is not shown has gone
+
+            // the longest of the lines that say what a box is, with the longest of the buttons
+            tap(0, floatArrayOf(78.5f, 145.5f))
+            awaitOffer()
+            onActivity { activity ->
+                val density = activity.resources.displayMetrics.density
+                val hint = activity.findViewById<TextView>(R.id.boxHint)
+                val said = activity.getString(R.string.hint_form_option)
+                assertEquals(said, hint.text.toString())
+                val lines = hint.layout
+                assertTrue("what the box is, is said whole", lines.getLineEnd(lines.lineCount - 1) == said.length && lines.getEllipsisCount(lines.lineCount - 1) == 0)
+                assertTrue("and fits its strip", lines.height + hint.paddingTop + hint.paddingBottom <= hint.height)
+                val button = activity.findViewById<TextView>(R.id.boxApply)
+                val label = activity.getString(R.string.action_choose)
+                assertEquals(label, button.text.toString())
+                assertEquals("the button's word is on one line", 1, button.layout.lineCount)
+                assertTrue("and whole", button.layout.getEllipsisCount(0) == 0 && button.layout.getLineEnd(0) == label.length)
+                assertTrue("the button is large enough to touch", button.height >= (48 * density).toInt())
+                val leave = activity.findViewById<View>(R.id.boxLeave)
+                assertTrue("so is the one that leaves the box", leave.isShown && leave.height >= (48 * density).toInt() && leave.width >= (48 * density).toInt())
+                val bar = activity.findViewById<View>(R.id.boxBar)
+                val place = IntArray(2)
+                leave.getLocationOnScreen(place)
+                val barPlace = IntArray(2)
+                bar.getLocationOnScreen(barPlace)
+                assertTrue("and all of it is on the screen", place[0] + leave.width <= barPlace[0] + bar.width)
+                assertTrue("the tools are below the strip", activity.findViewById<View>(R.id.toolBar).isShown)
+            }
+            screenshot("30-box-offer-320dp-large-print")
+            pressTheOffer("form saved")
+            // the longest thing that is said about a box
+            tap(0, floatArrayOf(78.5f, 145.5f))
+            assertMessageWhole(context.getString(R.string.msg_option_stays))
+            screenshot("30-box-message-320dp-large-print")
+        } finally {
+            changeDisplay("reset", own.second, own.first)
+        }
+        scenario?.close()
+        scenario = null
+        val device = UiDevice.getInstance(instrumentation)
+        device.launcherPackageName?.let { home -> device.wait(Until.hasObject(By.pkg(home).depth(0)), 60_000) }
+        device.waitForIdle(5_000)
     }
 
     /** The notice that form_stamp.pdf opens with on this device: it names what the device does not draw. */

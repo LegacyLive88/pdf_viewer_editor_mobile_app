@@ -61,12 +61,13 @@ internal object Markup {
      * text markup: form fields, notes, stamps, drawings… Links and pop-ups draw nothing, and
      * hidden or empty annotations cannot be seen anyway.
      */
-    fun otherAnnotationKinds(page: PDPage, into: MutableSet<AnnotationKind>) {
+    fun otherAnnotationKinds(page: PDPage, into: MutableSet<AnnotationKind>, withoutTickBoxes: Boolean = false) {
         val array = annotations(page) ?: return
         for (i in 0 until array.size()) {
             val dict = array.getObject(i) as? COSDictionary ?: continue
             val kind = otherKind(dict) ?: continue
             if (kind in into || !canBeSeen(dict)) continue
+            if (withoutTickBoxes && kind == AnnotationKind.FORM_FIELD && FormBoxes.isBox(dict)) continue
             into.add(kind)
         }
     }
@@ -171,7 +172,8 @@ internal object Markup {
             when (val value = node.getDictionaryObject(COSName.V)) {
                 null -> Unit
                 is COSString -> return value.bytes.isNotEmpty()
-                is COSName -> return value != COSName.OFF
+                // ("Off" as PDF writes it; the library's COSName.OFF is another name, in capitals)
+                is COSName -> return value.name != "Off"
                 is COSArray -> return value.size() > 0
                 else -> return true
             }

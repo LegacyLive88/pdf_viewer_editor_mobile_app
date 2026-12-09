@@ -32,6 +32,13 @@ interface PageRasterizer : Closeable {
      */
     val drawnAnnotationKinds: Set<AnnotationKind>
 
+    /**
+     * Where [render] puts what is on a page whose size is not a whole number of the points
+     * [pageSize] counts in: fitted into that size (true), or true to size with the fraction
+     * left off (false). See [PageFit].
+     */
+    val drawsPagesFitted: Boolean get() = true
+
     /** Page size in points as displayed (rotation applied). Returns width, height. */
     fun pageSize(pageIndex: Int): FloatArray
 
@@ -63,6 +70,7 @@ class PlatformRasterizer private constructor(
      * (Android 7, see [TurnedPages]); null where it works that out itself.
      */
     private val frames: PageFrames?,
+    override val drawsPagesFitted: Boolean,
 ) : PageRasterizer {
 
     override val pageCount: Int = renderer.pageCount
@@ -112,8 +120,12 @@ class PlatformRasterizer private constructor(
                 // On success the renderer owns the descriptor and closes it.
                 val renderer = RendererFactory.create(pfd, scratchDir)
                 // What this device's renderer draws besides page content is measured, not assumed;
-                // and so is whether it has to be told how a page is turned.
-                return PlatformRasterizer(renderer, AnnotationProbe.drawnKinds(scratchDir), framesFor(file, scratchDir, renderer.pageCount))
+                // and so is whether it has to be told how a page is turned, and where exactly
+                // it puts a page that does not measure whole points.
+                return PlatformRasterizer(
+                    renderer, AnnotationProbe.drawnKinds(scratchDir), framesFor(file, scratchDir, renderer.pageCount),
+                    PageFit.drawsFitted(scratchDir),
+                )
             } catch (e: SecurityException) {
                 closeQuietly(pfd)
                 throw PasswordProtectedException()
@@ -200,12 +212,22 @@ class PlatformRasterizer private constructor(
                         }
                         val picture = change.picture
                         if (picture != null) {
-                            val off = pictureError(old, after, change.pageIndex, picture, change.pageSize, unitScale)
+                            // Something that was taken off the page is looked for the other way
+                            // round: the page as it was is the page as it is now with that on it.
+                            val off = if (picture.removed) {
+                                pictureError(after, old, change.pageIndex, picture, change.pageSize, unitScale)
+                            } else {
+                                pictureError(old, after, change.pageIndex, picture, change.pageSize, unitScale)
+                            }
                             lastPictureError = off
                             // (written so that a figure that is no number does not pass either)
                             if (!(off <= RenderComparison.PICTURE_TOLERANCE)) {
                                 throw IOException(
-                                    "The picture would not show on page ${change.pageIndex + 1} as it should (off by ${(off * 100).toInt()}%)",
+                                    if (picture.removed) {
+                                        "What was taken off page ${change.pageIndex + 1} would still show, or more than that would be gone (off by ${(off * 100).toInt()}%)"
+                                    } else {
+                                        "The picture would not show on page ${change.pageIndex + 1} as it should (off by ${(off * 100).toInt()}%)"
+                                    },
                                 )
                             }
                         }
@@ -248,6 +270,7 @@ class PlatformRasterizer private constructor(
         private fun pictureError(
             old: PlatformRasterizer, new: PlatformRasterizer, pageIndex: Int, picture: PlacedPicture, pageSize: PageSize, unitScale: Float,
         ): Float {
+            // ([old] is the page without the picture and [new] the page with it, whichever of the two was written last)
             val began = SystemClock.elapsedRealtime()
             val size = new.pageSize(pageIndex)
             val box = picture.box

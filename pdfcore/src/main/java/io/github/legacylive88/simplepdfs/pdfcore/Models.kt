@@ -151,6 +151,40 @@ enum class AnnotationKind {
     OTHER,
 }
 
+/**
+ * A tick box or option button that is a form field of the document, as [PdfSession.formBoxes]
+ * lists them.
+ *
+ * @property box where it is, in display space
+ * @property checked it is ticked (chosen) now
+ * @property radio it is one of a group of options of which one is chosen at a time
+ * @property locked the form does not allow it to be changed
+ * @property canBeCleared false for an option of a group in which one has to stay chosen: such
+ *   a one is changed by choosing another
+ * @property framed the field draws its own outline, so a renderer that leaves form fields out
+ *   shows nothing where it is
+ */
+class FormBox internal constructor(
+    val pageIndex: Int,
+    val box: Quad,
+    val checked: Boolean,
+    val radio: Boolean,
+    val locked: Boolean,
+    val canBeCleared: Boolean,
+    val framed: Boolean,
+    internal val pageRevision: Int,
+    internal val annotationIndex: Int,
+)
+
+/** How [PdfSession.clearBox] cleared a box. */
+enum class BoxCleared {
+    /** A tick this app had drawn was taken off the page: the page is as it was before the tick. */
+    TICK_REMOVED,
+
+    /** What was in the box was covered with the colour of the paper. It is still in the file, underneath. */
+    COVERED,
+}
+
 /** Result of [PdfSession.replaceParagraph]. */
 class ParagraphEditResult internal constructor(
     /** False when the text was identical and nothing was written. */
@@ -298,8 +332,11 @@ class StampImage(val width: Int, val height: Int, val pixels: IntArray) {
 /**
  * A picture that an edit has put on a page, as told to a [SaveVerifier]: inside [box] the page
  * must now look like the page as it was with [image] laid over it.
+ *
+ * @property removed the edit took the picture *off* the page instead: the page as it was must
+ *   look like the page as it is now with [image] laid over it
  */
-class PlacedPicture(val box: Quad, val image: StampImage)
+class PlacedPicture(val box: Quad, val image: StampImage, val removed: Boolean = false)
 
 /**
  * Two pages that must look the same: page [before] of the document as it was and page [after]
@@ -357,7 +394,15 @@ fun interface SaveVerifier {
 class ExportResult internal constructor(val pageCount: Int, val exactCopy: Boolean)
 
 /** What kind of change an edit made; lets the app say what Undo has taken back. */
-enum class EditKind { HIGHLIGHT_ADDED, HIGHLIGHT_REMOVED, PARAGRAPH_EDITED, PAGE_DELETED, PAGES_ADDED, IMAGE_PLACED }
+enum class EditKind {
+    HIGHLIGHT_ADDED, HIGHLIGHT_REMOVED, PARAGRAPH_EDITED, PAGE_DELETED, PAGES_ADDED, IMAGE_PLACED,
+
+    /** A box was ticked: a tick was drawn into it, or a form field was switched on. */
+    BOX_TICKED,
+
+    /** A box was cleared: a tick was taken off or covered, or a form field was switched off. */
+    BOX_CLEARED,
+}
 
 /**
  * An edit that [PdfSession.undo] has taken back.

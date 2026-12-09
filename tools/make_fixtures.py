@@ -1031,6 +1031,273 @@ def make_incremental(src, dst):
         f.write(buf)
 
 
+# --------------------------------------------------------------------------------------------
+# Boxes to tick
+# --------------------------------------------------------------------------------------------
+def circle_path(cx, cy, r):
+    k = 0.5523 * r
+    return ("%.3f %.3f m %.3f %.3f %.3f %.3f %.3f %.3f c %.3f %.3f %.3f %.3f %.3f %.3f c "
+            "%.3f %.3f %.3f %.3f %.3f %.3f c %.3f %.3f %.3f %.3f %.3f %.3f c h" % (
+                cx + r, cy, cx + r, cy + k, cx + k, cy + r, cx, cy + r,
+                cx - k, cy + r, cx - r, cy + k, cx - r, cy,
+                cx - r, cy - k, cx - k, cy - r, cx, cy - r,
+                cx + k, cy - r, cx + r, cy - k, cx + r, cy))
+
+
+def scan_image(width=850, height=1100):
+    """
+    A page as a scanner delivers it: grey values with a little noise, here with a few boxes on
+    it, one of them ticked. Returns the samples and the boxes as (left, top, right, bottom,
+    ticked) in pixels – the outer edge of their lines.
+    """
+    seed = [12345]
+
+    def noise():
+        seed[0] = (seed[0] * 1103515245 + 12345) & 0x7FFFFFFF
+        return (seed[0] >> 16) % 9 - 4
+
+    # (noisy only where the boxes are: noise does not pack, and the file is kept in the repository)
+    rows = [bytearray((max(0, min(255, 246 + noise())) if 60 <= y < 340 and 60 <= x < 520 else 246) for x in range(width))
+            for y in range(height)]
+
+    def dark(x, y, value=45):
+        if 0 <= x < width and 0 <= y < height:
+            rows[y][x] = max(0, min(255, value + noise() * 3))
+
+    def frame(left, top, side, line=2):
+        for t in range(line):
+            for i in range(side):
+                dark(left + i, top + t)
+                dark(left + i, top + side - 1 - t)
+                dark(left + t, top + i)
+                dark(left + side - 1 - t, top + i)
+
+    def stroke(x1, y1, x2, y2, pen=2):
+        steps = int(max(abs(x2 - x1), abs(y2 - y1)) * 2) + 1
+        for i in range(steps + 1):
+            x = x1 + (x2 - x1) * i / steps
+            y = y1 + (y2 - y1) * i / steps
+            for dx in range(pen):
+                for dy in range(pen):
+                    dark(int(x) + dx, int(y) + dy)
+
+    def words(left, top, count):
+        # grey bars where a line of print would be
+        x = left
+        for i in range(count):
+            w = 18 + (i * 37) % 40
+            for yy in range(top, top + 9):
+                for xx in range(x, x + w):
+                    if (xx + yy * 3 + i) % 5:
+                        dark(xx, yy, 70)
+            x += w + 9
+
+    boxes = []
+    for i, ticked in enumerate((False, True, False)):
+        left, top, side = 100, 150 + i * 60, 18
+        frame(left, top, side)
+        if ticked:
+            stroke(left + 4, top + 9, left + 7, top + 13)
+            stroke(left + 7, top + 13, left + 14, top + 4)
+        words(left + 34, top + 5, 6)
+        boxes.append((left, top, left + side, top + side, ticked))
+    words(100, 90, 9)
+    return b"".join(bytes(r) for r in rows), boxes
+
+
+def make_boxes():
+    """
+    boxes.pdf: boxes to tick that are drawn on the page – nothing here is a form field.
+
+      page 1 (A4)        boxes drawn in every usual way, some of them marked, and things
+                         that are no boxes
+      page 2 (turned)    two boxes on a page that is displayed turned by 90 degrees
+      page 3 (a scan)    a picture of a page with three boxes, the second one ticked
+
+    The comments name each box; BOXES in the tests lists where they are.
+    """
+    pdf = RawPdf()
+    catalog = pdf.reserve()
+    root = pdf.reserve()
+    f1 = pdf.add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>")
+    f2 = pdf.add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>")
+    zd = pdf.add("<< /Type /Font /Subtype /Type1 /BaseFont /ZapfDingbats >>")
+    fonts = "<< /Font << /F1 %d 0 R /F2 %d 0 R /ZD %d 0 R >> >>" % (f1, f2, zd)
+
+    def label(x, y, text, size=11, font="F1"):
+        return "BT /%s %g Tf %g %g Td (%s) Tj ET\n" % (font, size, x, y, esc(text))
+
+    c = []
+    c.append(label(72, 790, "Registration form", 16, "F2"))
+    # plain: one rectangle, stroked
+    c.append("0.8 w 72 738 12 12 re S\n" + label(96, 740, "I agree to the terms (a box of four lines)"))
+    # four thin filled bars
+    c.append("72 702 10 0.6 re f 72 711.4 10 0.6 re f 72 702 0.6 10 re f 81.4 702 0.6 10 re f\n"
+             + label(96, 703, "Send me the newsletter (a box of four thin bars)"))
+    # ticked by whoever made the document
+    c.append("0.8 w 72 666 12 12 re S 1.2 w 74.5 671.5 m 77.5 668.5 l 82 676 l S\n"
+             + label(96, 668, "Ticked by the sender"))
+    # crossed, corner to corner
+    c.append("0.8 w 72 630 12 12 re S 72 630 m 84 642 l S 72 642 m 84 630 l S\n"
+             + label(96, 632, "Crossed by the sender"))
+    # a character of a symbol font
+    c.append("BT /ZD 14 Tf 72 595 Td (o) Tj ET\n" + label(96, 596, "A box that is a character of a symbol font"))
+    # rounded corners
+    c.append("0.8 w 73.5 557 m 82.5 557 l 84.5 557 85 557.5 85 559.5 c 85 568.5 l 85 570.5 84.5 571 82.5 571 c "
+             "73.5 571 l 71.5 571 71 570.5 71 568.5 c 71 559.5 l 71 557.5 71.5 557 73.5 557 c h S\n"
+             + label(96, 560, "A box with rounded corners"))
+    # faint lines
+    c.append("0.75 G 0.5 w 72 522 12 12 re S 0 G\n" + label(96, 524, "A box drawn faintly"))
+    # white on a tinted band
+    c.append("0.85 0.92 1 rg 60 480 320 28 re f 1 g 72 486 12 12 re f 0.3 G 0.8 w 72 486 12 12 re S 0 g 0 G\n"
+             + label(96, 488, "A white box on a tinted band"))
+    # cells of a table
+    c.append("0.6 w 72 432 54 18 re S 90 432 m 90 450 l S 108 432 m 108 450 l S\n"
+             + label(74, 453, "Yes", 7) + label(93, 453, "No", 7) + label(109, 453, "Maybe", 6)
+             + label(140, 437, "Cells of a table"))
+    # no boxes: a letter, a filled square, a circle, a field to write in
+    c.append(label(72, 384, "O", 24) + "110 386 9 9 re f\n0.8 w " + circle_path(150, 391, 6) + " S\n"
+             + "0.8 w 200 384 150 16 re S\n" + label(360, 388, "(none of these is a box to tick)", 9))
+    # too large, and too small
+    c.append("0.8 w 72 290 60 60 re S\n" + label(140, 316, "A frame, not a box to tick"))
+    c.append("0.4 w 72 262 4 4 re S\n" + label(96, 261, "Too small to be one"))
+    # text to edit, for what the two features make of each other
+    c.append(para_stream(["The boxes above are drawn with lines; none of them is a form field.",
+                          "Ticking one draws a tick into it, and that is all it does."], 72, 215, size=11, leading=14))
+    # in the far corner of the page, where a renderer's rounding shows most
+    c.append("0.8 w 540 40 12 12 re S\n" + label(478, 43, "Far corner", 10))
+    page1 = pdf.stream("".join(c), compress=True)
+
+    # Page 2 is displayed turned by 90 degrees; what is upright on screen is written turned back.
+    def turned_label(display_x, display_baseline, text):
+        return "BT /F1 11 Tf 0 1 -1 0 %g %g Tm (%s) Tj ET\n" % (display_baseline, display_x, esc(text))
+
+    t = [turned_label(100, 60, "A page that is displayed turned")]
+    t.append("0.8 w 100 100 12 12 re S\n" + turned_label(124, 110, "An empty box on a turned page"))
+    t.append("0.8 w 140 100 12 12 re S 1.2 w 146.5 102.4 m 149 104.8 l 142.9 109.7 l S\n"
+             + turned_label(124, 150, "A ticked box on a turned page"))
+    page2 = pdf.stream("".join(t))
+
+    samples, _ = scan_image()
+    image = pdf.stream(samples, " /Type /XObject /Subtype /Image /Width 850 /Height 1100 /ColorSpace /DeviceGray "
+                                "/BitsPerComponent 8", compress=True)
+    page3 = pdf.stream("q 612 0 0 792 0 0 cm /Im0 Do Q\n")
+
+    a4 = "[0 0 595.276 841.89]"
+    kids = [
+        pdf.add("<< /Type /Page /Parent %d 0 R /MediaBox %s /Resources %s /Contents %d 0 R >>" % (root, a4, fonts, page1)),
+        pdf.add("<< /Type /Page /Parent %d 0 R /MediaBox [0 0 612 792] /Rotate 90 /Resources %s /Contents %d 0 R >>" % (root, fonts, page2)),
+        pdf.add("<< /Type /Page /Parent %d 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /Im0 %d 0 R >> >> "
+                "/Contents %d 0 R >>" % (root, image, page3)),
+    ]
+    pdf.set(root, "<< /Type /Pages /Count 3 /Kids [%s] >>" % " ".join("%d 0 R" % k for k in kids))
+    pdf.set(catalog, "<< /Type /Catalog /Pages %d 0 R >>" % root)
+    pdf.write(out("boxes.pdf"), catalog)
+
+
+def make_form_boxes(name="form_boxes.pdf", xfa=False):
+    """
+    form_boxes.pdf: tick boxes and option buttons that are real form fields.
+
+      agree        tick box, not ticked; its states are called Yes and Off
+      newsletter   tick box, ticked; its "on" state is called Checked
+      colour       three options (Red, Green, Blue), Green chosen; one has to stay chosen
+      size         three options (S, M, L), none chosen; may be cleared again
+      locked       tick box the form does not allow to be changed
+      bare         tick box without any picture of its states (the page draws its outline)
+      both         one tick box shown twice: on page 1 and on page 2
+      send         a push button, and "name", a text field: neither is a box to tick
+
+    form_xfa.pdf is the same form carrying a second description of itself (XFA).
+    """
+    pdf = RawPdf()
+    catalog = pdf.reserve()
+    root = pdf.reserve()
+    f1 = pdf.add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>")
+    pages = [pdf.reserve(), pdf.reserve()]
+    form = pdf.reserve()
+
+    def look(content, size=13):
+        return pdf.stream(content, " /Type /XObject /Subtype /Form /BBox [0 0 %d %d] /Resources << >>" % (size, size))
+
+    box_off = look("q 0.8 w 0.4 0.4 12.2 12.2 re S Q\n")
+    box_on = look("q 0.8 w 0.4 0.4 12.2 12.2 re S 1.3 w 1 J 1 j 3 6.5 m 5.5 3.5 l 10 10 l S Q\n")
+    ring = "q 0.8 w " + circle_path(6.5, 6.5, 5.8) + " S Q\n"
+    radio_off = look(ring)
+    radio_on = look(ring + "q " + circle_path(6.5, 6.5, 3) + " f Q\n")
+
+    fields = []
+    annots = [[], []]
+
+    def widget(page, rect, body):
+        obj = pdf.add("<< /Type /Annot /Subtype /Widget /Rect %s /P %d 0 R /F 4 %s >>" % (rect, pages[page], body))
+        annots[page].append(obj)
+        return obj
+
+    def tick_box(title, rect, on, checked, extra="", with_look=True):
+        ap = " /AP << /N << /%s %d 0 R /Off %d 0 R >> >>" % (on, box_on, box_off) if with_look else ""
+        state = on if checked else "Off"
+        obj = widget(0, rect, "/FT /Btn /T (%s) /V /%s /AS /%s%s %s" % (title, state, state, ap, extra))
+        fields.append(obj)
+        return obj
+
+    def options(title, names, rects, chosen, flags):
+        parent = pdf.reserve()
+        kids = []
+        for n, rect in zip(names, rects):
+            state = n if n == chosen else "Off"
+            kids.append(widget(0, rect, "/Parent %d 0 R /AS /%s /AP << /N << /%s %d 0 R /Off %d 0 R >> >>" % (
+                parent, state, n, radio_on, radio_off)))
+        pdf.set(parent, "<< /FT /Btn /Ff %d /T (%s) /V /%s /Kids [%s] >>" % (
+            flags, title, chosen or "Off", " ".join("%d 0 R" % k for k in kids)))
+        fields.append(parent)
+
+    tick_box("agree", "[72 700 85 713]", "Yes", False)
+    tick_box("newsletter", "[72 670 85 683]", "Checked", True)
+    options("colour", ["Red", "Green", "Blue"], ["[72 640 85 653]", "[142 640 155 653]", "[212 640 225 653]"], "Green", 32768 + 16384)
+    options("size", ["S", "M", "L"], ["[72 610 85 623]", "[142 610 155 623]", "[212 610 225 623]"], None, 32768)
+    tick_box("locked", "[72 580 85 593]", "Yes", False, extra="/Ff 1")
+    tick_box("bare", "[72 550 85 563]", "Yes", False, with_look=False)
+    # one field, two places
+    both = pdf.reserve()
+    both_kids = [
+        widget(0, "[72 520 85 533]", "/Parent %d 0 R /AS /Off /AP << /N << /On %d 0 R /Off %d 0 R >> >>" % (both, box_on, box_off)),
+        widget(1, "[72 700 85 713]", "/Parent %d 0 R /AS /Off /AP << /N << /On %d 0 R /Off %d 0 R >> >>" % (both, box_on, box_off)),
+    ]
+    pdf.set(both, "<< /FT /Btn /T (both) /V /Off /Kids [%s] >>" % " ".join("%d 0 R" % k for k in both_kids))
+    fields.append(both)
+    button_look = look("q 0.9 g 0 0 60 16 re f Q BT /Helv 9 Tf 0 g 18 4 Td (Send) Tj ET\n")
+    fields.append(widget(0, "[72 480 132 496]", "/FT /Btn /Ff 65536 /T (send) /AP << /N %d 0 R >>" % button_look))
+    fields.append(widget(0, "[72 440 300 462]", "/FT /Tx /T (name) /V (Alice Example) /DA (/Helv 12 Tf 0 g)"))
+
+    def label(x, y, text, size=11):
+        return "BT /F1 %g Tf %g %g Td (%s) Tj ET\n" % (size, x, y, esc(text))
+
+    c1 = [label(72, 740, "A form with boxes to tick", 16)]
+    c1.append(label(96, 703, "I agree to the terms"))
+    c1.append(label(96, 673, "Send me the newsletter"))
+    c1.append(label(92, 643, "Red") + label(162, 643, "Green") + label(232, 643, "Blue"))
+    c1.append(label(92, 613, "Small") + label(162, 613, "Medium") + label(232, 613, "Large"))
+    c1.append(label(96, 583, "Cannot be changed"))
+    c1.append("0.8 w 72.4 550.4 12.2 12.2 re S\n" + label(96, 553, "A field without a picture of its own"))
+    c1.append(label(96, 523, "Shown here and on the next page"))
+    c2 = [label(72, 740, "The second page of the form", 16), label(96, 703, "The same box as on page one")]
+    contents = [pdf.stream("".join(c1)), pdf.stream("".join(c2))]
+    for i, page in enumerate(pages):
+        pdf.set(page, "<< /Type /Page /Parent %d 0 R /Contents %d 0 R /Annots [%s] >>" % (
+            root, contents[i], " ".join("%d 0 R" % a for a in annots[i])))
+    pdf.set(root, "<< /Type /Pages /Count 2 /Kids [%s] /MediaBox [0 0 612 792] /Resources << /Font << /F1 %d 0 R >> >> >>" % (
+        " ".join("%d 0 R" % p for p in pages), f1))
+    extra = ""
+    if xfa:
+        packet = pdf.stream('<xdp:xdp xmlns:xdp="http://ns.adobe.com/xdp/"><template/></xdp:xdp>')
+        extra = " /XFA %d 0 R" % packet
+    pdf.set(form, "<< /Fields [%s] /DA (/Helv 12 Tf 0 g) /DR << /Font << /Helv %d 0 R >> >>%s >>" % (
+        " ".join("%d 0 R" % f for f in fields), f1, extra))
+    pdf.set(catalog, "<< /Type /Catalog /Pages %d 0 R /AcroForm %d 0 R >>" % (root, form))
+    pdf.write(out(name), catalog)
+
+
 def main():
     print("Writing fixtures to", OUT)
     make_reportlab()
@@ -1041,6 +1308,9 @@ def main():
     make_extras()
     make_pool()
     make_signed()
+    make_boxes()
+    make_form_boxes()
+    make_form_boxes("form_xfa.pdf", xfa=True)
     if make_libreoffice():
         make_cairo()
     make_chromium()
