@@ -120,14 +120,22 @@ It is expected to report no errors and only the "newer version available" notes.
    ./gradlew -PtestRelease :app:connectedReleaseAndroidTest
    ```
 
-3. Tag and push:
+3. Check that the new APK installs over the previous release and keeps what it kept – the
+   list of recent documents – on an emulator that allows `adb root` (it exits with 0 only
+   if the document is still listed and opens, and the app did not crash):
 
    ```bash
-   git tag v1.1.0
+   tools/upgrade-check.sh dist/LegacysSimplePDFs-1.1.0.apk dist/LegacysSimplePDFs-1.2.0.apk build/upgrade-check
+   ```
+
+4. Tag and push:
+
+   ```bash
+   git tag v1.2.0
    ```
 
    ```bash
-   git push origin v1.1.0
+   git push origin v1.2.0
    ```
 
    CI runs the tests (including the device suite, on an emulator), builds the APK – signed if
@@ -145,7 +153,7 @@ adb install -r app-release.apk
 
 ## Size and minification
 
-The release APK is about 10.7 MB (version 1.1.0; 1.0.1 was 10.5 MB). Roughly: 4.6 MB code
+The release APK is about 10.8 MB (version 1.2.0; 1.1.0 was 10.7 MB, 1.0.1 10.5 MB). Roughly: 4.6 MB code
 (the PDF library, AndroidX, Material, Kotlin), 2.8 MB fonts that are written into edited
 PDFs, 1.6 MB character maps and font metrics of the PDF library, 1.5 MB resources.
 

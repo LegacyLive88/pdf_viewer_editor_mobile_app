@@ -122,8 +122,9 @@ Needs JDK 21 and the Android SDK (platform 36). Everything else is downloaded by
 app/        the Android app: screen, page view, document handling
 pdfcore/    the PDF engine (no UI): text, selection, highlights, paragraph editing, pages,
             pictures on pages, saving, clean copies
-tools/      fixture generator, the cross-validation script used by the tests, and the
-            script that draws the pictures the box finder is tested on
+tools/      fixture generator, the cross-validation script used by the tests, the
+            script that draws the pictures the box finder is tested on, and the check that
+            a new release installs over the previous one (upgrade-check.sh)
 docs/       documentation
 ```
 

@@ -1498,8 +1498,9 @@ wherever the page is tapped, as often as wanted.
   the emulators used for testing – which run without hardware acceleration and are many
   times slower than a phone – placing a signature took 2.3 seconds on average on Android 7
   (at most 5.7), 3.5 on Android 14 (at most 6.3) and 3.7 on Android 16 (at most 7.4). From
-  one run of the suite to the next the averages have moved by a few tenths of a second, and
-  a single placement has taken as long as 12 seconds. No real phone has been timed (see
+  one run of the suite to the next the averages have moved by up to about a second (the
+  runs of release 1.2.0: 2.4, 4.6 and 4.7 seconds; at most 6.2, 9.2 and 8.8), and a single
+  placement has taken as long as 12 seconds. No real phone has been timed (see
   "Not automated").
 
 **Should be tested**

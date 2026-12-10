@@ -10,7 +10,7 @@ There are four layers. Each catches things the others cannot.
 | Device tests | The real app on real Android: platform renderer, touch input, the file on disk | `./gradlew :app:connectedDebugAndroidTest` | emulator or phone |
 
 Everything except the device tests runs on any machine with a JDK, in a few minutes:
-376 engine tests and 231 app tests.
+377 engine tests and 242 app tests.
 
 ```bash
 ./gradlew :pdfcore:testDebugUnitTest :app:testDebugUnitTest
@@ -265,7 +265,7 @@ furthest off in each group.
 | Android 14 (API 34) | 6.1 % | 9.8 % | 6.8 % | none of 200 | fitted into whole points |
 | Android 16 (API 36) | 6.2 % | 10.8 % | 6.9 % | none of 200 | fitted into whole points |
 
-(Release 1.1.0, the runs listed under "Where the suite has been run".) The last column is
+(Releases 1.1.0 and 1.2.0 measured the same, in the runs listed under "Where the suite has been run".) The last column is
 why the check looks in two places (FEATURES.md → Sign, "Where the phone draws the page"):
 Android 7 lays out an A4 page differently from the other two, by up to seven pixels of this
 check.
@@ -381,9 +381,10 @@ keep more than three quarters (and not to gain any). It writes what it measures 
 |---|---|---|
 | Android 7.0 (API 24) | 0.19, 0.21, 0.19, 0.20 pt | 96 %, 100 %, 97 %, 100 % |
 | Android 14 (API 34) | 0.19, 0.21, 0.21, 0.19 pt | 100 %, 94 %, 92 %, 100 % |
-| Android 16 (API 36) | 0.19, 0.21, 0.21, 0.19 pt | 100 %, 95 %, 92 %, 100 % |
+| Android 16 (API 36) | 0.19, 0.21, 0.21, 0.19 pt | 100 %, 94 %, 92 %, 100 % |
 
-(Development build of 1.2.) Before the change the same box kept 61 % of its bottom line on
+(Release 1.2.0; a development build measured 95 % for the bottom line on Android 16, the
+rest the same.) Before the change the same box kept 61 % of its bottom line on
 the Android 14 emulator. Android 7.0 draws the page a fraction of a pixel differently from
 the other two – true to size, where they fit a page that does not measure whole points into
 whole points – and so it is other sides that lose a little there.
@@ -510,32 +511,51 @@ Notes:
 
 ### Where the suite has been run
 
-Release 1.1.0 – the signed APK itself, not a debug build – on three emulators:
+Release 1.2.0 – the signed APK itself (`LegacysSimplePDFs-1.2.0.apk`), not a debug build – on
+three emulators:
 
 | Android | Image | Screen | Result |
 |---|---|---|---|
-| 7.0 (API 24), the oldest supported | `default`, x86_64 | 1080 × 1920 | 38 of 38 |
-| 14 (API 34) | `aosp_atd`, x86_64 | 1080 × 2340 with a camera cut-out at the top | 38 of 38 |
-| 16 (API 36) | `aosp_atd`, x86_64 | 1080 × 2340 | 38 of 38 |
+| 7.0 (API 24), the oldest supported | `default`, x86_64 | 1080 × 1920 | 45 of 45 (second run; see below) |
+| 14 (API 34) | `aosp_atd`, x86_64 | 1080 × 2340 with a camera cut-out at the top | 45 of 45 |
+| 16 (API 36) | `aosp_atd`, x86_64 | 1080 × 2340 | 45 of 45 |
 
-**Version 1.2, in development.** The four tests for tick boxes
+The 45 are the 38 tests of 1.1.0 and seven new ones: the link at the end of About
+(`aboutEndsWithALinkToLegacyLiveWebThatATapHandsToTheBrowser`), four for tick boxes
 (`aBoxOnThePageIsTickedWithATapAndClearedAgain`,
 `boxesOnATurnedPageAndOnAScanAreTickedWhereTheyAreSeen`,
 `theTickBoxesOfAFormAreSwitchedInTheFormAndShownOnEveryDevice`,
-`theOfferForABoxFitsOnANarrowPhoneInLargePrint`) have been run on all three emulators,
-against a debug build: 4 of 4 on Android 7.0, 14 and 16. They show both ways a form's tick
-boxes reach the screen: Android 7.0 and 14 leave form fields out and the app draws the
-boxes, Android 16 draws them itself. The two tests for moving text
+`theOfferForABoxFitsOnANarrowPhoneInLargePrint`) and two for moving text
 (`theSaveVerifierChecksThatWhatWasMovedLooksAsItDidAndThatAnAddedPageHoldsNothingElse`,
-`feature13_whatFollowsAnEditedParagraphMovesWithItAndGoesOnToANewPageWhenThePageIsFull`)
-and the tests of editing whose edits now move text
-(`theSaveVerifierAcceptsACleanEditAndRejectsOneThatChangesSomethingElse`,
-`feature6_doubleTapOpensTheParagraphEditorAndSavingRewritesTheFile`,
-`aDocumentOpenedThroughAContentUriIsEditedInPlaceThroughItsProvider`) have passed on
-Android 7.0, 14 and 16 against a debug build: 5 of 5 on each. The whole suite on all three
-emulators, against the signed APK, is part of releasing 1.2.0 and has not been done yet.
+`feature13_whatFollowsAnEditedParagraphMovesWithItAndGoesOnToANewPageWhenThePageIsFull`).
+The tick-box tests show both ways a form's tick boxes reach the screen: Android 7.0 and 14
+leave form fields out and the app draws the boxes, Android 16 draws them itself. The
+figures in the tables above are those of these runs; those of placed pictures and of drawing
+came out exactly as they had for 1.1.0. Only times differ from run to run (FEATURES.md →
+Sign, "The check costs time"). A run took 32 minutes on Android 7.0, 47 on Android 14 and 57
+on Android 16.
 
-It has **not** been run on a physical phone, and not on the versions in between. The runs on
+**The first run on Android 7.0 did not finish.** After 28 tests the test runner reported
+"INSTRUMENTATION_ABORTED: System has crashed": Android's own system process had died – a
+null pointer in a copy of a full-screen picture (1080 × 1920) on its display thread, in
+`libc` (`memcpy`), as the log shows. It happened while
+`theOfferForABoxFitsOnANarrowPhoneInLargePrint` was closing the app's screen, right after it
+had put the display density and print size back. The app's process was not the one that
+failed, and none of the app's code runs in the system process; Android 7 makes a small
+picture of a screen that goes to the background (for the list of recent apps) on that
+thread, and the display had just been made again at another size. On a freshly started
+emulator the whole suite was run again and passed, that test included; the same test had
+also passed on Android 7.0 in the earlier runs of the tick-box tests. It is recorded here as
+a fault of the platform on that emulator, seen once. If it is seen again, the test can wait
+for the display to settle before it closes the screen; the app has nothing to change.
+
+**Installing 1.2.0 over 1.1.0** (`tools/upgrade-check.sh`, BUILD_AND_RELEASE.md → Releasing
+a version): passed on the Android 7.0 emulator, and on the Android 14 emulator with an earlier
+form of the script (see "What is not covered" below).
+
+Release 1.1.0 was run the same way: 38 of 38 on each of the three emulators.
+
+The suite has **not** been run on a physical phone, and not on the versions in between. The runs on
 old and new versions were worth their time. Android 7 exposed a crash in the platform's
 renderer that newer versions do not have, and that its renderer draws turned pages wrongly
 when asked for a part of one. Android 16 exposed the rotation problem and showed that newer
@@ -545,14 +565,14 @@ regression note "Up to version 1.0.1, a page of another size than the first…" 
 Opening and viewing) were found: an earlier build of 1.1.0 had passed all its tests on
 Android 16 and then failed one on Android 14.
 
-The build that followed passed on Android 14 and 16 and failed two tests on Android 7.
+For 1.1.0, the build that followed passed on Android 14 and 16 and failed two tests on Android 7.
 Both were faults of the tests (the notes above on the display test and on the darkest
 pixel); the app had done what it should both times. Reading the logs and screenshots of
 those two failures all the same turned up two things in the app that no test had asked
 about: a message lying over the line of instructions, and the working copy of one screen
 being removed by another (FEATURES.md → Messages; Opening and viewing). Both were put
-right, each with a test that fails without the change. **The results here are from the
-build after that – the APK that is handed out – and every run was done again with it.**
+right, each with a test that fails without the change. **The results of 1.1.0 are from the
+build after that – the APK that was handed out – and every run was done again with it.**
 
 **The emulators ran without hardware acceleration** – none is available on the machine this
 was done on – so everything a virtual phone does runs on one thread of the host, many times
@@ -560,11 +580,13 @@ slower than a real phone. Two things follow. The times in this document are emul
 and say nothing about a phone. And Android 16 does not always get through its own start-up
 at that speed: a system service that is allowed 20 seconds to start takes longer, Android
 ends it, the system process goes down with it and everything starts over, again and again.
-That happened before the last run, twice in a row, with no app of ours installed yet.
+That happened before the run of 1.1.0, twice in a row, with no app of ours installed yet.
 Android has a setting for hardware this slow, `ro.hw_timeout_multiplier`, which stretches
-the system's own time limits. For the run on Android 16 listed here it was set to 5 (as
+the system's own time limits. For the run of 1.1.0 on Android 16 it was set to 5 (as
 root on the test image: `setprop ro.hw_timeout_multiplier 5`, then `stop` and `start`, so
-that Android's framework starts again and reads it; the system has stayed up since). It
+that Android's framework starts again and reads it). It was also written to
+`/data/local.prop` on that emulator, which its debuggable image reads at every start: a fresh
+start reports 5, so the run of 1.2.0 had the same setting. It
 changes how long Android waits before it gives up on a process, and nothing about how an
 app runs. Android would also have waited five times as long before calling this app
 unresponsive; the suite does not rely on that, and on Android 7 and 14 the same suite ran
@@ -589,11 +611,15 @@ above its title bar – empty in the screenshots, where a phone shows the clock.
 - Returning to the app after Android has killed it in the background. The document is
   re-opened from its remembered address; this was checked by hand on the Android 14 emulator
   (`am kill`, then back to the app: same document, same screen) but has no automated test.
-- Installing a new version over an older one. Checked by hand for 1.1.0 over 1.0.1 on the
-  Android 16 emulator: 1.0.1 installed, a document opened in it; 1.1.0 installed over it
-  (same signing key); the app starts, the document is still in the list of recent documents
-  and opens from there. What 1.0.1 keeps between sessions – that list – is read by 1.1.0 as
-  it is; the code that reads and writes it has not changed.
+- Installing a new version over an older one is not part of any suite; it is a step of each
+  release, done with `tools/upgrade-check.sh` (BUILD_AND_RELEASE.md → Releasing a version):
+  the older APK installed, a document opened in it; the newer one installed over it (same
+  signing key); the app must start, still list the document among the recent documents and
+  open it from there. Done for 1.1.0 over 1.0.1 on the Android 16 emulator (by hand, the
+  steps the script now takes), and for 1.2.0 over 1.1.0 on the Android 14 emulator (with an
+  earlier form of the script, which found the document in the list but tapped beside it; the
+  tap was done by hand) and on the Android 7.0 emulator with the script as it is. What the app keeps between sessions – that list – is stored as 1.0.1 stored it;
+  the code that reads and writes it has not changed since.
 - Power loss during a save.
 - Very large files (hundreds of MB) and memory pressure.
 - Real-world PDFs beyond the fixture corpus. The corpus is broad but synthetic; paragraph
