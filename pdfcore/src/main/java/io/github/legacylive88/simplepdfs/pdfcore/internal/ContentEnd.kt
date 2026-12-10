@@ -44,38 +44,9 @@ internal class ContentEnd private constructor(
          *   be put right from outside (see [SURPLUS]).
          */
         fun of(page: PDPage): ContentEnd {
-            var depth = 0
-            var stray = 0
-            var inText = false
-            var marks = 0
-            var changed = false
-            // A surplus Q came after the state had been changed outside every pair.
-            var resetPending = false
             try {
                 val parser = PDFStreamParser(page)
-                while (true) {
-                    val token = parser.parseNextToken() ?: break
-                    if (token !is Operator) continue
-                    when (val name = token.name) {
-                        "q" -> depth++
-                        "Q" -> if (depth > 0) {
-                            depth--
-                        } else {
-                            stray++
-                            if (changed) resetPending = true
-                        }
-                        "BT" -> inText = true
-                        "ET" -> inText = false
-                        "BMC", "BDC" -> marks++
-                        "EMC" -> if (marks > 0) marks--
-                        else -> {
-                            if (resetPending && name in PAINTING) {
-                                throw PdfEditException(PdfEditException.Reason.PAGE_CONTENT_UNREADABLE, SURPLUS)
-                            }
-                            if (depth == 0 && name !in HARMLESS) changed = true
-                        }
-                    }
-                }
+                return scan { parser.parseNextToken() }
             } catch (e: PdfEditException) {
                 throw e
             } catch (e: Exception) {
@@ -83,6 +54,45 @@ internal class ContentEnd private constructor(
                     PdfEditException.Reason.PAGE_CONTENT_UNREADABLE,
                     "The content of this page cannot be read: ${e.message}", e,
                 )
+            }
+        }
+
+        /** The same for content that has been read already (see [ContentTokens.parse]), or for a part of it. */
+        fun of(tokens: List<Any>): ContentEnd {
+            val each = tokens.iterator()
+            return scan { if (each.hasNext()) each.next() else null }
+        }
+
+        private inline fun scan(next: () -> Any?): ContentEnd {
+            var depth = 0
+            var stray = 0
+            var inText = false
+            var marks = 0
+            var changed = false
+            // A surplus Q came after the state had been changed outside every pair.
+            var resetPending = false
+            while (true) {
+                val token = next() ?: break
+                if (token !is Operator) continue
+                when (val name = token.name) {
+                    "q" -> depth++
+                    "Q" -> if (depth > 0) {
+                        depth--
+                    } else {
+                        stray++
+                        if (changed) resetPending = true
+                    }
+                    "BT" -> inText = true
+                    "ET" -> inText = false
+                    "BMC", "BDC" -> marks++
+                    "EMC" -> if (marks > 0) marks--
+                    else -> {
+                        if (resetPending && name in PAINTING) {
+                            throw PdfEditException(PdfEditException.Reason.PAGE_CONTENT_UNREADABLE, SURPLUS)
+                        }
+                        if (depth == 0 && name !in HARMLESS) changed = true
+                    }
+                }
             }
             return ContentEnd(depth, stray, inText, marks, changed)
         }
@@ -111,7 +121,8 @@ internal class ContentEnd private constructor(
          * showing and positioning text, and the brackets that carry no state. Everything else
          * – also what this list does not know – counts as a change.
          */
-        private val HARMLESS = hashSetOf(
+        @JvmField
+        val HARMLESS: Set<String> = hashSetOf(
             "m", "l", "c", "v", "y", "h", "re", "n",
             "S", "s", "f", "F", "f*", "B", "B*", "b", "b*", "sh", "Do", "BI",
             "Tj", "TJ", "'", "Td", "Tm", "T*",

@@ -47,6 +47,29 @@
     <string name="msg_paragraph_saved">Paragraph saved</string>
     <string name="msg_paragraph_saved_smaller">Saved. The text was made smaller to fit the space.</string>
     <string name="msg_paragraph_saved_overflow">Saved, but the text is longer than the space available and may overlap what follows.</string>
+    <!-- After a paragraph was saved and what follows it on the page was moved to suit its new length -->
+    <string name="msg_paragraph_moved_down">Saved. What follows was moved down to make room.</string>
+    <string name="msg_paragraph_moved_up">Saved. What follows was moved up to close the gap.</string>
+    <!-- %1$s is the number of the last page that what follows reaches now -->
+    <string name="msg_paragraph_moved_on">Saved. What follows was moved down to make room, on to page %1$s.</string>
+    <!-- %1$s is a page number -->
+    <string name="msg_paragraph_continues">Saved. The paragraph now goes on at the top of page %1$s, and what followed it was moved along.</string>
+    <!-- %1$d is how many pages were added, %2$s the number of the first of them -->
+    <plurals name="msg_paragraph_pages_added">
+        <item quantity="one">Saved. What no longer fitted went on to a new page, page %2$s.</item>
+        <item quantity="other">Saved. What no longer fitted went on to %1$d new pages, from page %2$s.</item>
+    </plurals>
+    <!-- %1$s is one of the flow_reason_ texts below -->
+    <string name="msg_paragraph_saved_smaller_kept">Saved. The text was made smaller to fit, because what follows could not be moved: %1$s</string>
+    <string name="msg_paragraph_saved_overflow_kept">Saved, but the text is longer than the space available and may overlap what follows, which could not be moved: %1$s</string>
+    <string name="flow_reason_not_body">this text is not part of what runs down the page (a heading or foot of the page, a page number, or text at an angle).</string>
+    <string name="flow_reason_entangled">other things overlap the end of the paragraph.</string>
+    <string name="flow_reason_column_full">the paragraph is in a column, or beside something, with no room left below it.</string>
+    <string name="flow_reason_frame_full">the paragraph is in a box or table that cannot grow.</string>
+    <string name="flow_reason_page_full">the page is full, and what no longer fits would not show on a page of its own.</string>
+    <string name="flow_reason_page_layout">this page is put together in a way that does not let parts of it be moved safely.</string>
+    <string name="flow_reason_too_far">it would take more new pages than one edit may add.</string>
+    <string name="flow_reason_failed">moving it was tried, but the result did not pass the checks, so it was taken back.</string>
     <string name="msg_unsupported_chars">These characters cannot be written with the built-in fonts: %1$s</string>
     <string name="reason_invisible">This is the text layer of a scan and cannot be edited</string>
     <string name="reason_unreadable">This PDF does not say which characters these are, so the paragraph cannot be edited</string>
@@ -89,12 +112,35 @@
     <string name="spot_drawing">a drawing</string>
     <string name="spot_other">an annotation</string>
 
+    <!-- Boxes to tick -->
+    <string name="hint_box_empty">This looks like an empty box</string>
+    <string name="hint_box_marked">This box has something in it</string>
+    <string name="hint_form_box_empty">A tick box of the form: not ticked</string>
+    <string name="hint_form_box_ticked">A tick box of the form: ticked</string>
+    <string name="hint_form_option">An option of the form: not chosen</string>
+    <string name="hint_form_option_chosen">An option of the form: chosen</string>
+    <string name="action_tick">Tick</string>
+    <string name="action_clear_box">Clear</string>
+    <string name="action_choose">Choose</string>
+    <string name="action_leave_box">Leave the box as it is</string>
+    <string name="msg_box_ticked">Box ticked</string>
+    <string name="msg_box_cleared">Box cleared</string>
+    <string name="msg_option_chosen">Option chosen</string>
+    <string name="msg_box_covered">Box cleared. What was in it is covered with the colour of the paper; it is still in the file, underneath.</string>
+    <!-- %1$s is what lies at the spot, such as "a form field" or "a stamp and a note" -->
+    <string name="msg_box_under">Box ticked. Careful: at this spot the PDF has %1$s, which this app cannot display. Other PDF apps may show that on top of the tick.</string>
+    <string name="msg_box_hidden">A tick would not show here: the PDF has %1$s at this spot. Nothing was changed.</string>
+    <string name="msg_box_locked">The form does not allow this box to be changed</string>
+    <string name="msg_option_stays">One option of this group has to stay chosen. To change it, choose another one.</string>
+    <string name="msg_box_page_unreadable">This box cannot be changed: the way the page is written does not allow adding to it safely. The document was not changed.</string>
+
     <!-- Undo -->
     <string name="msg_nothing_to_undo">There is nothing to undo</string>
     <string name="msg_undone_highlight">Undone: the highlight is gone again</string>
     <string name="msg_undone_highlight_removed">Undone: the highlight is back</string>
     <string name="msg_undone_paragraph">Undone: the paragraph has its earlier text again</string>
     <string name="msg_undone_signature">Undone: the signature is gone again</string>
+    <string name="msg_undone_box">Undone: the box is as it was</string>
     <!-- %1$s is a page number -->
     <string name="msg_undone_page_deleted">Undone: page %1$s is back</string>
     <string name="msg_undone_pages_added">Undone: the added pages are gone again</string>
@@ -162,6 +208,9 @@
     <!-- About -->
     <string name="about_title">About</string>
     <string name="about_body">%1$s %2$s\n\nA simple, free PDF viewer with a few tricks: select, copy and highlight text, edit paragraphs, sign, delete pages and add the pages of another PDF. Changes are saved straight into the PDF, and Undo takes them back.\n\nBuilt with PdfBox-Android (Apache License 2.0). Edited text is written with Liberation Fonts (SIL Open Font License 1.1) and DejaVu Fonts.</string>
+    <!-- The last line of About. The link is opened in the device's browser. -->
+    <string name="about_credit">Brought to you with love by <a href="https://legacy.live/?SRC=pdf_app">Legacy Live Web</a></string>
+    <string name="about_link_no_app">No app on this device can open web pages. The address is legacy.live</string>
     <string name="action_ok">OK</string>
     <string name="action_licences">Open-source licences</string>
     <string name="licences_title">Open-source licences</string>

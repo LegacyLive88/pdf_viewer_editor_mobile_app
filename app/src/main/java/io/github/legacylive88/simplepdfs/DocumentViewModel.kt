@@ -6,6 +6,7 @@ import android.graphics.Bitmap
 import android.net.Uri
 import androidx.annotation.PluralsRes
 import androidx.annotation.StringRes
+import androidx.core.graphics.createBitmap
 import androidx.core.content.edit
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -13,9 +14,14 @@ import io.github.legacylive88.simplepdfs.doc.DocumentSource
 import io.github.legacylive88.simplepdfs.doc.PageRange
 import io.github.legacylive88.simplepdfs.doc.RecentDocuments
 import io.github.legacylive88.simplepdfs.pdfcore.AnnotationKind
+import io.github.legacylive88.simplepdfs.pdfcore.BoxCleared
 import io.github.legacylive88.simplepdfs.pdfcore.EditKind
+import io.github.legacylive88.simplepdfs.pdfcore.FlowObstacle
+import io.github.legacylive88.simplepdfs.pdfcore.FormBox
 import io.github.legacylive88.simplepdfs.pdfcore.MarkupInfo
 import io.github.legacylive88.simplepdfs.pdfcore.NotEditableReason
+import io.github.legacylive88.simplepdfs.pdfcore.PageSize
+import io.github.legacylive88.simplepdfs.pdfcore.ParagraphEditResult
 import io.github.legacylive88.simplepdfs.pdfcore.ParagraphInfo
 import io.github.legacylive88.simplepdfs.pdfcore.PdfEditException
 import io.github.legacylive88.simplepdfs.pdfcore.PdfPoint
@@ -23,7 +29,10 @@ import io.github.legacylive88.simplepdfs.pdfcore.PdfSession
 import io.github.legacylive88.simplepdfs.pdfcore.Quad
 import io.github.legacylive88.simplepdfs.pdfcore.SaveVerifier
 import io.github.legacylive88.simplepdfs.pdfcore.StampImage
+import io.github.legacylive88.simplepdfs.pdfcore.TextFlow
 import io.github.legacylive88.simplepdfs.pdfcore.TextSelection
+import io.github.legacylive88.simplepdfs.render.BoxFinder
+import io.github.legacylive88.simplepdfs.render.PageFit
 import io.github.legacylive88.simplepdfs.render.PageRasterizer
 import io.github.legacylive88.simplepdfs.render.PasswordProtectedException
 import io.github.legacylive88.simplepdfs.render.PlatformRasterizer
@@ -42,6 +51,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -53,7 +63,11 @@ import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import kotlin.math.abs
+import kotlin.math.ceil
+import kotlin.math.floor
+import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.sqrt
 
 private const val TAG = "SimplePdfs"
 
@@ -89,14 +103,54 @@ data class UiState(
     val markupVersion: Int = 0,
     /** There is an edit that Undo can take back. */
     val canUndo: Boolean = false,
-    /** Bumped when pages were added or removed; [showPage] is the page to bring into view then. */
+    /**
+     * Bumped when pages were added or removed; [showPage] is the page to bring into view then:
+     * to the top of the screen, or, with [keepPlace], only if it is not in view.
+     */
     val structureVersion: Int = 0,
     val showPage: Int = 0,
+    /** The reader stays where they are: pages were added or removed behind what they look at. */
+    val keepPlace: Boolean = false,
+    /** How many pages at the front are where they were: their old pictures may stay up until the new ones are drawn. */
+    val keepPictures: Int = 0,
     /** Sign is switched on: a tap on a page puts the signature there. */
     val signMode: Boolean = false,
     /** Which of [DocumentViewModel.SIGNATURE_SIZES] a signature is placed in. */
     val signSize: Int = DocumentViewModel.DEFAULT_SIGNATURE_SIZE,
+    /** The box on a page that was tapped last, while it is on offer to be ticked or cleared. */
+    val box: BoxChoice? = null,
 )
+
+/** What can be done with a box that was tapped. */
+enum class BoxAction { TICK, CLEAR, CHOOSE }
+
+/**
+ * A box to tick that the reader tapped.
+ *
+ * @property left where its inside is on the page, in the page view's page coordinates (with
+ *   [top], [right] and [bottom])
+ * @property marked it looks ticked: there is something in it, or the form says it is on
+ * @property form it is a field of the document's form; otherwise it is only drawn on the page
+ * @property option it is one of a group of options of which one is chosen at a time
+ */
+data class BoxChoice(
+    val pageIndex: Int,
+    val left: Float,
+    val top: Float,
+    val right: Float,
+    val bottom: Float,
+    val marked: Boolean,
+    val form: Boolean = false,
+    val option: Boolean = false,
+) {
+    /** What is on offer: a box with something in it is cleared, an empty one ticked, an option chosen. */
+    val action: BoxAction
+        get() = when {
+            marked -> BoxAction.CLEAR
+            option -> BoxAction.CHOOSE
+            else -> BoxAction.TICK
+        }
+}
 
 /**
  * What the "Your signature" dialog shows.
@@ -141,6 +195,8 @@ sealed interface UiEvent {
     data class Share(val file: File) : UiEvent
     /** The picture of a page is out of date. @property reveal scroll to the page if it is not in view */
     data class PageChanged(val pageIndex: Int, val reveal: Boolean = false) : UiEvent
+    /** The pictures of all pages are out of date (a form field can show on more pages than one). */
+    data object AllPagesChanged : UiEvent
     /** Scroll to a page if it is not in view (something on it has just changed). */
     data class RevealPage(val pageIndex: Int) : UiEvent
     /** Result of saving a paragraph, for the editor dialog: null means success. */
@@ -208,8 +264,15 @@ class DocumentViewModel(
         val markups = ConcurrentHashMap<Int, List<MarkupInfo>>()
         val markupsRequested = HashSet<Int>()
 
-        /** How wide the engine says each page is that it has been asked about (see [ratio]). */
-        val engineWidths = ConcurrentHashMap<Int, Float>()
+        /** How large the engine says each page is that it has been asked about (see [ratio]). */
+        val engineSizes = ConcurrentHashMap<Int, PageSize>()
+
+        /** The tick boxes of the form on each page that has been asked about (see [boxStandIns]). */
+        val formBoxes = ConcurrentHashMap<Int, List<FormBox>>()
+        val formBoxesRequested = HashSet<Int>()
+
+        /** What is drawn in their place, as worked out last. Main thread only. */
+        val standIns = HashMap<Int, StandIns>()
         var writable = false
         var remoteLength = 0L
         val syncLock = Mutex()
@@ -235,6 +298,12 @@ class DocumentViewModel(
         /** The signature that was placed last, for as long as it is the last edit. Engine thread only. */
         var lastSignature: Signed? = null
     }
+
+    /**
+     * What the page view draws for the form's tick boxes on a page, and what it was made from:
+     * made again when the form's state or the page's measure has changed.
+     */
+    private class StandIns(val from: List<FormBox>, val across: Float, val down: Float, val list: List<PdfPagesView.BoxStandIn>)
 
     /**
      * A signature on a page.
@@ -393,9 +462,11 @@ class DocumentViewModel(
                         sizes[i] = now
                         if (other) {
                             moved = true
-                        } else if (ratio(now, d.engineWidths[i]) != 1f) {
+                        } else if (ratio(now, d.engineSizes[i]?.width) != 1f || d.formBoxes[i]?.isNotEmpty() == true) {
                             // The page is where it was taken to be, but what the app draws on
-                            // it is now known to be measured in other units than the page.
+                            // it is now known to be measured in other units than the page – or
+                            // can be drawn only now: what stands in for the form's tick boxes
+                            // is placed to the fraction of a point (see [exactScale]).
                             redraw = true
                         }
                     }
@@ -445,7 +516,9 @@ class DocumentViewModel(
     private suspend fun warnAboutContentThatIsNotShown(d: OpenDocument, session: PdfSession) {
         val present = withContext(engineThread) {
             try {
-                session.otherAnnotationKinds()
+                // (the form's tick boxes are not among what is missing: where the renderer
+                // leaves them out, the app draws them itself – see [boxStandIns])
+                session.otherAnnotationKinds(withoutTickBoxes = true)
             } catch (_: Exception) {
                 emptySet() // closed in the meantime
             }
@@ -480,6 +553,7 @@ class DocumentViewModel(
         }
         doc = null
         d.closed = true
+        dismissBox()
         _state.update { it.fresh() }
         release(d)
     }
@@ -582,7 +656,46 @@ class DocumentViewModel(
 
     override fun overlayScale(pageIndex: Int): Float {
         val d = doc ?: return 1f
-        return ratio(d.sizes.getOrNull(pageIndex), d.engineWidths[pageIndex])
+        return ratio(d.sizes.getOrNull(pageIndex), d.engineSizes[pageIndex]?.width)
+    }
+
+    /**
+     * What to draw where the form has tick boxes and option buttons, on a device whose
+     * renderer leaves form fields out: without it, a box that is ticked in the form looks
+     * empty, and ticking one changes nothing that can be seen.
+     */
+    override fun boxStandIns(pageIndex: Int): List<PdfPagesView.BoxStandIn> {
+        val d = doc ?: return emptyList()
+        if (AnnotationKind.FORM_FIELD in d.rasterizer.drawnAnnotationKinds) return emptyList()
+        val boxes = d.formBoxes[pageIndex]
+        if (boxes == null) {
+            // Not known yet: fetch once, then tell the view to draw again.
+            if (_state.value.textReady && d.formBoxesRequested.add(pageIndex)) {
+                viewModelScope.launch {
+                    val session = d.session.await() ?: return@launch
+                    val list = withContext(engineThread) {
+                        if (d.closed || pageIndex >= session.pageCount) emptyList() else {
+                            coordinateScale(d, session, pageIndex)
+                            // (stored on the engine thread, like the highlights and for the same reason)
+                            session.formBoxes(pageIndex).also { d.formBoxes[pageIndex] = it }
+                        }
+                    }
+                    if (doc === d && list.isNotEmpty()) _state.update { it.copy(markupVersion = it.markupVersion + 1) }
+                }
+            }
+            return emptyList()
+        }
+        if (boxes.isEmpty()) return emptyList()
+        val k = exactScale(d, pageIndex) ?: return emptyList()
+        d.standIns[pageIndex]?.let { if (it.from === boxes && it.across == k.across && it.down == k.down) return it.list }
+        val list = boxes.filter { it.checked || it.framed }.map {
+            PdfPagesView.BoxStandIn(
+                it.box.left * k.across, it.box.top * k.down, it.box.right * k.across, it.box.bottom * k.down,
+                checked = it.checked, round = it.radio, framed = it.framed,
+            )
+        }
+        d.standIns[pageIndex] = StandIns(boxes, k.across, k.down, list)
+        return list
     }
 
     /**
@@ -590,8 +703,22 @@ class DocumentViewModel(
      * two disagree about the page size (a PDF `UserUnit`, for instance). Engine thread only.
      */
     private fun coordinateScale(d: OpenDocument, session: PdfSession, pageIndex: Int): Float {
-        val engine = d.engineWidths[pageIndex] ?: session.pageSize(pageIndex).width.also { d.engineWidths[pageIndex] = it }
-        return ratio(d.sizes.getOrNull(pageIndex), engine)
+        val engine = d.engineSizes[pageIndex] ?: session.pageSize(pageIndex).also { d.engineSizes[pageIndex] = it }
+        return ratio(d.sizes.getOrNull(pageIndex), engine.width)
+    }
+
+    /**
+     * The same to the fraction of a point, across the page and down: where the renderer puts
+     * a page that does not measure whole points is taken into account (see [PageFit]). Used
+     * where the app has looked at the picture of a page and tells the engine what it saw, or
+     * draws something of its own that has to sit in a box a few points wide.
+     *
+     * @return null while the renderer's or the engine's size of the page is not known
+     */
+    private fun exactScale(d: OpenDocument, pageIndex: Int, size: ShownSize? = d.sizes.getOrNull(pageIndex)): PageFit.Scale? {
+        val shown = size?.takeIf { it.measured } ?: return null
+        val engine = d.engineSizes[pageIndex] ?: return null
+        return PageFit.scale(shown.width, shown.height, engine.width, engine.height, d.rasterizer.drawsPagesFitted)
     }
 
     /**
@@ -623,6 +750,7 @@ class DocumentViewModel(
         if (s.selectMode != SelectMode.OFF) {
             _state.update { it.copy(selectMode = SelectMode.OFF, anchorPage = -1, anchorQuads = emptyList()) }
         } else {
+            dismissBox()
             _state.update {
                 it.copy(
                     selectMode = SelectMode.FIRST_POINT, selection = null, anchorPage = -1, anchorQuads = emptyList(),
@@ -647,14 +775,16 @@ class DocumentViewModel(
      * second tap that comes in while the first is still being worked on is therefore still
      * understood as the second tap.
      */
-    fun onTap(pageIndex: Int, x: Float, y: Float) {
+    fun onTap(pageIndex: Int, x: Float, y: Float, reach: Float = DEFAULT_REACH) {
         val s = _state.value
         if (s.signMode) {
             placeSignature(pageIndex, x, y)
             return
         }
         if (s.selectMode == SelectMode.OFF) {
-            if (s.selection != null) clearSelection()
+            // With neither Select nor Sign switched on, a tap puts a selection away – or, when
+            // there is none, asks whether what was tapped is a box to tick.
+            if (s.selection != null) clearSelection() else lookForBox(pageIndex, x, y, reach)
             return
         }
         withText { d, session ->
@@ -733,6 +863,7 @@ class DocumentViewModel(
             onTap(pageIndex, x, y)
             return
         }
+        dismissBox()
         withText { d, session ->
             val k = coordinateScale(d, session, pageIndex)
             val paragraph = session.paragraphAt(pageIndex, PdfPoint(x / k, y / k))
@@ -763,15 +894,69 @@ class DocumentViewModel(
             if (missing.isNotEmpty()) {
                 throw PdfEditException(PdfEditException.Reason.UNSUPPORTED_CHARACTERS, missing)
             }
-            val result = session.replaceParagraph(paragraph, text)
-            when {
-                !result.changed -> {}
-                result.overflowed -> message(R.string.msg_paragraph_saved_overflow, long = true)
-                result.fontScale < 0.999f -> message(R.string.msg_paragraph_saved_smaller, long = true)
-                else -> message(R.string.msg_paragraph_saved)
-            }
-            if (result.changed) Refresh.Content(paragraph.pageIndex) else null
+            // What is below the paragraph moves down or up with it, on to the next page and to
+            // new pages if need be. That goes by page number, so it is only done while the
+            // engine and the screen agree on the pages (see requireSamePages); otherwise the
+            // paragraph is changed in the room it has.
+            val result = session.replaceParagraph(paragraph, text, reflow = session.pageCount == doc?.sizes?.size)
+            if (!result.changed) return@edit null
+            tellHowItWent(paragraph.pageIndex, result)
+            refreshAfter(paragraph.pageIndex, result)
         }
+    }
+
+    /** The message after a paragraph was saved: what moved, or why nothing could. */
+    private fun tellHowItWent(page: Int, result: ParagraphEditResult) {
+        val last = maxOf(page, result.lastPageChanged)
+        when {
+            result.flow == TextFlow.MOVED && result.pagesAdded > 0 -> send(
+                UiEvent.Counted(R.plurals.msg_paragraph_pages_added, result.pagesAdded, (result.pageAdded + 1).toString(), undoable = true),
+            )
+            result.flow == TextFlow.MOVED && result.linesOnNextPage > 0 ->
+                message(R.string.msg_paragraph_continues, (page + 2).toString(), undoable = true)
+            result.flow == TextFlow.MOVED && last > page ->
+                message(R.string.msg_paragraph_moved_on, (last + 1).toString(), undoable = true)
+            result.flow == TextFlow.MOVED && result.movedBy > 0f -> message(R.string.msg_paragraph_moved_down, undoable = true)
+            result.flow == TextFlow.MOVED && result.movedBy < 0f -> message(R.string.msg_paragraph_moved_up, undoable = true)
+            result.flow == TextFlow.MOVED -> message(R.string.msg_paragraph_saved, undoable = true)
+            else -> {
+                // Changed in the room it had. Where that made a difference, say why nothing moved.
+                val why = whyNothingMoved(result.flowObstacle)
+                when {
+                    result.overflowed && why != 0 -> message(R.string.msg_paragraph_saved_overflow_kept, getApplication<Application>().getString(why), long = true)
+                    result.overflowed -> message(R.string.msg_paragraph_saved_overflow, long = true)
+                    result.fontScale < 0.999f && why != 0 -> message(R.string.msg_paragraph_saved_smaller_kept, getApplication<Application>().getString(why), long = true)
+                    result.fontScale < 0.999f -> message(R.string.msg_paragraph_saved_smaller, long = true)
+                    else -> message(R.string.msg_paragraph_saved)
+                }
+            }
+        }
+    }
+
+    /** Why what is below a paragraph stayed where it was, in words; 0 when there is nothing to tell. */
+    @StringRes
+    private fun whyNothingMoved(obstacle: FlowObstacle?): Int = when (obstacle) {
+        null, FlowObstacle.SWITCHED_OFF -> 0
+        FlowObstacle.NOT_BODY_TEXT -> R.string.flow_reason_not_body
+        FlowObstacle.ENTANGLED -> R.string.flow_reason_entangled
+        FlowObstacle.COLUMN_FULL -> R.string.flow_reason_column_full
+        FlowObstacle.FRAME_FULL -> R.string.flow_reason_frame_full
+        FlowObstacle.PAGE_FULL -> R.string.flow_reason_page_full
+        FlowObstacle.PAGE_LAYOUT -> R.string.flow_reason_page_layout
+        FlowObstacle.TOO_FAR -> R.string.flow_reason_too_far
+        FlowObstacle.FAILED -> R.string.flow_reason_failed
+    }
+
+    /**
+     * What the screen has to redraw after a paragraph was saved: its page and those that what
+     * was below it went on to; where pages were put in, the pages from there on are laid out
+     * afresh, and the reader stays where they are.
+     */
+    private fun refreshAfter(page: Int, result: ParagraphEditResult): Refresh = when {
+        // (pages are only ever put in behind the paragraph's own; were it otherwise, the page
+        // the reader looks at would no longer be where it was)
+        result.pagesAdded > 0 -> Refresh.Structure(at = result.pageAdded.coerceAtLeast(0), showPage = page, keepPlace = result.pageAdded > page)
+        else -> Refresh.Content(page, lastPage = maxOf(page, result.lastPageChanged))
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -817,11 +1002,15 @@ class DocumentViewModel(
         }
     }
 
-    private fun startSigning() = _state.update {
-        if (it.phase != Phase.READY || signature == null) {
-            it
-        } else {
-            it.copy(signMode = true, selectMode = SelectMode.OFF, anchorPage = -1, anchorQuads = emptyList(), selection = null)
+    private fun startSigning() {
+        if (_state.value.phase != Phase.READY || signature == null) return
+        dismissBox()
+        _state.update {
+            if (it.phase != Phase.READY || signature == null) {
+                it
+            } else {
+                it.copy(signMode = true, selectMode = SelectMode.OFF, anchorPage = -1, anchorQuads = emptyList(), selection = null)
+            }
         }
     }
 
@@ -1091,11 +1280,340 @@ class DocumentViewModel(
     }
 
     // ---------------------------------------------------------------------------------------------
+    // Boxes to tick
+    // ---------------------------------------------------------------------------------------------
+
+    /**
+     * What [UiState.box] stands for. Main thread only.
+     *
+     * @property form the form's own box, when it is one
+     * @property inside the inside of a box that is only drawn on the page, in the engine's page coordinates
+     * @property paper the colour of the paper in such a box, `0xRRGGBB`
+     * @property corner how far its corners are rounded, in the engine's points
+     */
+    private class ChosenBox(val choice: BoxChoice, val form: FormBox?, val inside: Quad?, val paper: Int, val corner: Float)
+
+    private var chosenBox: ChosenBox? = null
+    private var boxSearch: Job? = null
+
+    /**
+     * Whether a tap is still being looked into. Nothing on the screen says so – most taps on
+     * a page mean nothing, and the page must not flicker for them – so this is for tests,
+     * which have to know when a tap that came to nothing has come to nothing.
+     */
+    internal val lookingForBox: Boolean get() = boxSearch?.isActive == true
+
+    /** For tests as well: whether what the form has on a page has been read (see [boxStandIns]). */
+    internal fun formBoxesKnown(pageIndex: Int): Boolean = doc?.formBoxes?.containsKey(pageIndex) == true
+
+    /** What looking for a box at a tap came to. */
+    private sealed interface Looked {
+        class Found(val box: ChosenBox) : Looked
+
+        /** There is a box, and this is why it is not on offer. */
+        class Refused(@param:StringRes val text: Int) : Looked
+    }
+
+    /** A box as [BoxFinder] saw it in the picture of a page, in the page view's page coordinates. */
+    private class SeenBox(
+        val left: Float, val top: Float, val right: Float, val bottom: Float, val marked: Boolean, val paper: Int, val corner: Float,
+    )
+
+    /** Puts the box that is on offer away, and a tap whose box is still being looked for. */
+    fun dismissBox() {
+        boxSearch?.cancel()
+        boxSearch = null
+        chosenBox = null
+        _state.update { if (it.box == null) it else it.copy(box = null) }
+    }
+
+    /**
+     * A tap on a page with neither Select nor Sign switched on: if there is a box to tick
+     * where the page was tapped, or within [reach] of it, it is put on offer ([UiState.box]).
+     * If there is none, nothing happens at all – most taps on a page are meant for nothing.
+     *
+     * A box can be one of two things. A *form field* is known to the engine: where it is and
+     * whether it is on. Any other box is a drawing and nothing more, and the app has to do
+     * what the reader does: look at the page, at the picture the renderer makes of it
+     * ([BoxFinder]).
+     */
+    private fun lookForBox(pageIndex: Int, x: Float, y: Float, reach: Float) {
+        val d = doc ?: return
+        // whatever comes of this tap, the box that was tapped before is no longer what is meant
+        dismissBox()
+        if (pageIndex !in 0 until d.sizes.size || !(reach >= 0f)) return
+        val structure = d.structure
+        boxSearch = viewModelScope.launch {
+            val looked = try {
+                // The page may be about to change: look once that is saved and on the screen.
+                state.first { !it.working }
+                findBox(d, pageIndex, x, y, min(reach, MAX_REACH), structure)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                logFailure("look for a box", e)
+                null
+            } catch (e: OutOfMemoryError) {
+                logFailure("look for a box", e)
+                null
+            }
+            val s = _state.value
+            if (doc !== d || looked == null || s.signMode || s.selectMode != SelectMode.OFF || s.selection != null || s.working) return@launch
+            when (looked) {
+                is Looked.Refused -> message(looked.text, long = true)
+                is Looked.Found -> {
+                    chosenBox = looked.box
+                    _state.update { it.copy(box = looked.box.choice) }
+                }
+            }
+        }
+    }
+
+    private suspend fun findBox(d: OpenDocument, pageIndex: Int, x: Float, y: Float, reach: Float, structure: Int): Looked? {
+        // While the engine is still reading the document, the tap waits for it like any other.
+        val waiting = !d.session.isCompleted
+        if (waiting) {
+            textRequests++
+            _state.update { it.copy(textBusy = true) }
+        }
+        val session = try {
+            d.session.await()
+        } finally {
+            if (waiting) {
+                textRequests--
+                if (textRequests == 0) _state.update { it.copy(textBusy = false) }
+            }
+        } ?: return null
+
+        // What the form has on this page, and how the engine measures the page.
+        val boxes = withContext(engineThread) {
+            if (d.closed || d.structure != structure || pageIndex >= session.pageCount) null else {
+                coordinateScale(d, session, pageIndex)
+                session.formBoxes(pageIndex).also { d.formBoxes[pageIndex] = it }
+            }
+        } ?: return null
+        val shown = sizeAsShown(d, pageIndex, structure) ?: return null
+        val k = exactScale(d, pageIndex, shown) ?: return null
+        val tapX = x / k.across
+        val tapY = y / k.down
+        fun away(q: Quad): Float {
+            val dx = max(max(q.left - tapX, tapX - q.right), 0f)
+            val dy = max(max(q.top - tapY, tapY - q.bottom), 0f)
+            return sqrt(dx * dx + dy * dy)
+        }
+        fun ofForm(box: FormBox): Looked = when {
+            !session.capabilities.canAnnotate -> Looked.Refused(R.string.msg_protected)
+            box.locked -> Looked.Refused(R.string.msg_box_locked)
+            box.checked && !box.canBeCleared -> Looked.Refused(R.string.msg_option_stays)
+            else -> Looked.Found(
+                ChosenBox(
+                    BoxChoice(
+                        pageIndex, box.box.left * k.across, box.box.top * k.down, box.box.right * k.across, box.box.bottom * k.down,
+                        marked = box.checked, form = true, option = box.radio,
+                    ),
+                    box, null, 0, 0f,
+                ),
+            )
+        }
+        val ofTheForm = boxes.minByOrNull { away(it.box) }?.takeIf { away(it.box) <= reach / k.across }
+        // a box of the form right under the finger is what was meant, whatever else is drawn there
+        if (ofTheForm != null && away(ofTheForm.box) <= 0f) return ofForm(ofTheForm)
+
+        val seen = lookAtPage(d, pageIndex, x, y, reach, structure, shown)
+        if (seen != null) {
+            val left = seen.left / k.across
+            val top = seen.top / k.down
+            val right = seen.right / k.across
+            val bottom = seen.bottom / k.down
+            val inside = Quad(left, top, right, top, right, bottom, left, bottom)
+            // What is drawn where the form has a box *is* that box: many forms have the outline
+            // on the page and a field on top of it, and some renderers draw the field itself.
+            val same = boxes.firstOrNull { shared(it.box, inside) >= SAME_BOX * min(area(it.box), area(inside)) }
+            if (same != null) return ofForm(same)
+            if (ofTheForm == null || away(inside) <= away(ofTheForm.box)) {
+                if (!session.capabilities.canEditContent) return Looked.Refused(R.string.msg_protected)
+                return Looked.Found(
+                    ChosenBox(
+                        BoxChoice(pageIndex, seen.left, seen.top, seen.right, seen.bottom, marked = seen.marked),
+                        null, inside, seen.paper, seen.corner / k.across,
+                    ),
+                )
+            }
+        }
+        return ofTheForm?.let { ofForm(it) }
+    }
+
+    private fun area(q: Quad): Float = max(0f, q.right - q.left) * max(0f, q.bottom - q.top)
+
+    /**
+     * The patch that covers what is in a box whose inside is [inside]: a little smaller than
+     * the inside ([PATCH_CLEAR] on every side).
+     */
+    private fun patchFor(inside: Quad): Quad {
+        // (never down to nothing: a box is at least a few points across)
+        val dx = min(PATCH_CLEAR, (inside.right - inside.left) / 4f)
+        val dy = min(PATCH_CLEAR, (inside.bottom - inside.top) / 4f)
+        return Quad(
+            inside.left + dx, inside.top + dy, inside.right - dx, inside.top + dy,
+            inside.right - dx, inside.bottom - dy, inside.left + dx, inside.bottom - dy,
+        )
+    }
+
+    /** The area two upright boxes have in common. */
+    private fun shared(a: Quad, b: Quad): Float =
+        max(0f, min(a.right, b.right) - max(a.left, b.left)) * max(0f, min(a.bottom, b.bottom) - max(a.top, b.top))
+
+    /**
+     * The size of a page as the renderer reports it, for a tap on that page.
+     *
+     * Pages are measured in the background after a document is opened, and until a page's
+     * turn has come it is laid out in the size of another page. A tap on such a page has it
+     * measured here and now. If it is as large as it was taken to be, the tap is where it
+     * seems to be. If it is not, the page is about to be laid out afresh, and where on it the
+     * finger came down cannot be told: null.
+     */
+    private suspend fun sizeAsShown(d: OpenDocument, pageIndex: Int, structure: Int): ShownSize? = withContext(renderThread) {
+        if (d.closed || d.structure != structure) return@withContext null
+        val was = d.sizes.getOrNull(pageIndex) ?: return@withContext null
+        if (was.measured) return@withContext was
+        if (pageIndex >= d.rasterizer.pageCount) return@withContext null
+        val s = try {
+            d.rasterizer.pageSize(pageIndex)
+        } catch (_: Exception) {
+            return@withContext null
+        }
+        if (abs(s[0] - was.width) > 0.01f || abs(s[1] - was.height) > 0.01f) null else ShownSize(s, measured = true)
+    }
+
+    /**
+     * Has the renderer draw the part of the page around a tap, as large as a box within
+     * [reach] of the tap can be, and looks for a box in that picture.
+     *
+     * @param size the size of the page as the renderer reports it
+     */
+    private suspend fun lookAtPage(
+        d: OpenDocument, pageIndex: Int, x: Float, y: Float, reach: Float, structure: Int, size: ShownSize,
+    ): SeenBox? {
+        val scale = BoxFinder.SCALE
+        val margin = BoxFinder.margin(reach)
+        var width = 0
+        var height = 0
+        var originX = 0
+        var originY = 0
+        val pixels = withContext(renderThread) {
+            if (d.closed || d.structure != structure) return@withContext null
+            val renderer = d.rasterizer
+            if (pageIndex >= renderer.pageCount) return@withContext null
+            originX = floor(max(0f, x - margin) * scale).toInt()
+            originY = floor(max(0f, y - margin) * scale).toInt()
+            width = ceil(min(size.width, x + margin) * scale).toInt() - originX
+            height = ceil(min(size.height, y + margin) * scale).toInt() - originY
+            if (width < 8 || height < 8) return@withContext null
+            val bitmap = createBitmap(width, height)
+            try {
+                renderer.render(pageIndex, bitmap, scale, originX.toFloat(), originY.toFloat())
+                IntArray(width * height).also { bitmap.getPixels(it, 0, width, 0, 0, width, height) }
+            } finally {
+                bitmap.recycle()
+            }
+        } ?: return null
+        val found = withContext(Dispatchers.Default) {
+            BoxFinder.find(pixels, width, height, scale, x * scale - originX, y * scale - originY, reach * scale)
+        } ?: return null
+        return SeenBox(
+            (originX + found.left) / scale, (originY + found.top) / scale, (originX + found.right) / scale, (originY + found.bottom) / scale,
+            found.marked, found.paper, found.corner / scale,
+        )
+    }
+
+    /**
+     * The button of the box that is on offer: ticks it, clears it, or chooses the option.
+     *
+     * A box of the form is switched in the form, as any program for filling in forms does it.
+     * A box that is only drawn gets a tick drawn into it; and one that has something in it is
+     * cleared by taking that tick off again – or, when what is in it came with the document,
+     * by covering it with a patch in the colour of the paper (see [PdfSession.clearBox]).
+     */
+    fun applyBox() {
+        val chosen = chosenBox ?: return
+        val d = doc ?: return
+        // (while something else is being saved the offer stays, to be taken up after)
+        if (_state.value.box != chosen.choice || _state.value.working) return
+        val choice = chosen.choice
+        val page = choice.pageIndex
+        edit { session ->
+            val drawn = d.rasterizer.drawnAnnotationKinds
+            val form = chosen.form
+            val inside = chosen.inside
+            when {
+                form != null -> {
+                    val on = !choice.marked
+                    if (!session.setFormBox(form, on)) return@edit null
+                    formsChanged(session)
+                    message(
+                        when {
+                            !on -> R.string.msg_box_cleared
+                            choice.option -> R.string.msg_option_chosen
+                            else -> R.string.msg_box_ticked
+                        },
+                        undoable = true,
+                    )
+                    // Where form fields are not drawn, the picture of the page is as it was;
+                    // what the app draws in their place is not.
+                    if (AnnotationKind.FORM_FIELD in drawn) Refresh.Content(page, allPages = true) else Refresh.Highlights(page)
+                }
+                inside == null -> null
+                choice.marked -> {
+                    val how = try {
+                        session.clearBox(page, patchFor(inside), chosen.paper, max(0f, chosen.corner - PATCH_CLEAR))
+                    } catch (e: PdfEditException) {
+                        if (e.reason != PdfEditException.Reason.PAGE_CONTENT_UNREADABLE) throw e
+                        logFailure("clear a box (${e.reason})", e)
+                        message(R.string.msg_box_page_unreadable, long = true)
+                        return@edit null
+                    }
+                    when (how) {
+                        BoxCleared.TICK_REMOVED -> message(R.string.msg_box_cleared, undoable = true)
+                        BoxCleared.COVERED -> message(R.string.msg_box_covered, long = true, undoable = true)
+                    }
+                    Refresh.Content(page)
+                }
+                else -> {
+                    // A tick becomes part of the page, like a signature, and what viewers draw
+                    // on top of the page lies on top of it too (see [place]).
+                    val over = session.annotationKindsOver(page, inside)
+                    try {
+                        session.tickBox(page, inside)
+                    } catch (e: PdfEditException) {
+                        val hiding = over.filter { it in drawn }
+                        when {
+                            e.reason == PdfEditException.Reason.VERIFICATION_FAILED && hiding.isNotEmpty() ->
+                                message(R.string.msg_box_hidden, spotNames(hiding), long = true)
+                            e.reason == PdfEditException.Reason.PAGE_CONTENT_UNREADABLE -> message(R.string.msg_box_page_unreadable, long = true)
+                            else -> throw e
+                        }
+                        logFailure("tick a box (${e.reason})", e)
+                        return@edit null
+                    }
+                    val unseen = over.filter { it !in drawn }
+                    if (unseen.isNotEmpty()) {
+                        message(R.string.msg_box_under, spotNames(unseen), long = true, undoable = true)
+                    } else {
+                        message(R.string.msg_box_ticked, undoable = true)
+                    }
+                    Refresh.Content(page)
+                }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------------
     // Undo
     // ---------------------------------------------------------------------------------------------
 
     /** Takes back the last edit made since the document was opened. */
     fun undo() {
+        val d = doc
         edit { session ->
             val undone = session.undo()
             if (undone == null) {
@@ -1115,11 +1633,26 @@ class DocumentViewModel(
                 }
                 EditKind.PARAGRAPH_EDITED -> {
                     message(R.string.msg_undone_paragraph)
-                    Refresh.Content(page, reveal = true)
+                    // What had moved on to the next pages is back, and pages that were added
+                    // for it are gone again.
+                    if (undone.pagesRemoved > 0) {
+                        Refresh.Structure(at = undone.pagesRemovedAt.coerceAtLeast(0), showPage = page, keepPlace = undone.pagesRemovedAt > page)
+                    } else {
+                        Refresh.Content(page, reveal = true, lastPage = maxOf(page, undone.lastPageIndex))
+                    }
                 }
                 EditKind.IMAGE_PLACED -> {
                     message(R.string.msg_undone_signature)
                     Refresh.Content(page, reveal = true)
+                }
+                EditKind.BOX_TICKED, EditKind.BOX_CLEARED -> {
+                    message(R.string.msg_undone_box)
+                    // (it may have been a box of the form, which can show on more pages than one)
+                    formsChanged(session)
+                    Refresh.Content(
+                        page, reveal = true,
+                        allPages = d != null && AnnotationKind.FORM_FIELD in d.rasterizer.drawnAnnotationKinds && d.formBoxes.values.any { it.isNotEmpty() },
+                    )
                 }
                 EditKind.PAGE_DELETED -> {
                     message(R.string.msg_undone_page_deleted, (page + 1).toString())
@@ -1259,6 +1792,21 @@ class DocumentViewModel(
         fun cutBack(session: PdfSession) {
             d.shared = minOf(d.shared, session.currentFile.length())
         }
+
+        /**
+         * To be called when an edit changed the state of the form: what is known of its tick
+         * boxes is read again, here on the engine thread, so that the screen never shows a
+         * moment of the old state.
+         */
+        fun formsChanged(session: PdfSession) {
+            for (page in d.formBoxes.keys.toList()) {
+                d.formBoxes[page] = try {
+                    session.formBoxes(page)
+                } catch (_: Exception) {
+                    emptyList()
+                }
+            }
+        }
     }
 
     /** What the screen has to do after an edit. */
@@ -1266,8 +1814,14 @@ class DocumentViewModel(
         /** Highlights on a page changed; the picture of the page is still right. */
         class Highlights(val page: Int, val reveal: Boolean = false) : Refresh
 
-        /** What is drawn on a page changed. */
-        class Content(val page: Int, val reveal: Boolean = false) : Refresh
+        /**
+         * What is drawn on a page changed.
+         *
+         * @property allPages other pages may show the change as well (the state of a form field)
+         * @property lastPage the pages up to this one changed as well (what was below an edited
+         *   paragraph went on to them)
+         */
+        class Content(val page: Int, val reveal: Boolean = false, val allPages: Boolean = false, val lastPage: Int = page) : Refresh
 
         /**
          * Pages were added or removed.
@@ -1275,8 +1829,11 @@ class DocumentViewModel(
          * @property at number of the first page that was added or removed
          * @property showPage the page to bring into view
          * @property newContent the pages came from elsewhere and may hold things that are not displayed
+         * @property keepPlace the reader stays where they are, and [showPage] is only brought
+         *   into view if it is not; the pages before [at] keep their pictures until the new ones
+         *   are drawn (an edited paragraph whose end, or what followed it, went on to new pages)
          */
-        class Structure(val at: Int, val showPage: Int, val newContent: Boolean = false) : Refresh
+        class Structure(val at: Int, val showPage: Int, val newContent: Boolean = false, val keepPlace: Boolean = false) : Refresh
     }
 
     /**
@@ -1298,6 +1855,8 @@ class DocumentViewModel(
             reportTo?.invoke(R.string.msg_stale, null)
             return
         }
+        // The page is about to change: a box on it that is on offer may not be what it was.
+        dismissBox()
         _state.update { it.copy(working = true) }
         viewModelScope.launch {
             var error = 0
@@ -1317,14 +1876,27 @@ class DocumentViewModel(
                         val refresh = Scope(d).block(session)
                         if (refresh != null) {
                             d.shared = minOf(d.shared, session.currentFile.length())
-                            val page = when (refresh) {
-                                is Refresh.Highlights -> refresh.page
-                                is Refresh.Content -> refresh.page
-                                is Refresh.Structure -> -1
+                            val pages = when (refresh) {
+                                is Refresh.Highlights -> refresh.page..refresh.page
+                                is Refresh.Content -> refresh.page..refresh.lastPage
+                                is Refresh.Structure -> IntRange.EMPTY
                             }
-                            if (page >= 0) {
+                            for (page in pages) {
                                 coordinateScale(d, session, page)
                                 d.markups[page] = session.markups(page)
+                            }
+                            // Tick boxes of the form move along with the text they stand in. (After
+                            // an edit of the form itself, formsChanged has read them all already.)
+                            if (refresh is Refresh.Content && !refresh.allPages) {
+                                for (page in pages) {
+                                    if (d.formBoxes.containsKey(page)) {
+                                        d.formBoxes[page] = try {
+                                            session.formBoxes(page)
+                                        } catch (_: Exception) {
+                                            emptyList()
+                                        }
+                                    }
+                                }
                             }
                         }
                         Pair(refresh, session.canUndo)
@@ -1340,7 +1912,9 @@ class DocumentViewModel(
                             reopenRasterizer(d, session)
                             if (doc === d) {
                                 _state.update { it.copy(markupVersion = it.markupVersion + 1) }
+                                if (refresh.allPages) send(UiEvent.AllPagesChanged)
                                 send(UiEvent.PageChanged(refresh.page, refresh.reveal))
+                                for (page in refresh.page + 1..refresh.lastPage) send(UiEvent.PageChanged(page, reveal = false))
                             }
                         }
                         is Refresh.Structure -> {
@@ -1450,13 +2024,18 @@ class DocumentViewModel(
         if (doc !== d) return true
         d.markups.clear()
         d.markupsRequested.clear()
-        d.engineWidths.clear()
+        d.engineSizes.clear()
+        d.formBoxes.clear()
+        d.formBoxesRequested.clear()
+        d.standIns.clear()
         val count = d.sizes.size
         _state.update {
             it.copy(
                 pageCount = count,
                 structureVersion = it.structureVersion + 1,
                 showPage = change.showPage.coerceIn(0, maxOf(0, count - 1)),
+                keepPlace = change.keepPlace,
+                keepPictures = if (change.keepPlace) change.at.coerceIn(0, count) else 0,
                 markupVersion = it.markupVersion + 1,
                 selection = null,
                 selectMode = SelectMode.OFF,
@@ -1760,6 +2339,31 @@ class DocumentViewModel(
         private const val SIGNATURE_HEIGHT = 0.45f
 
         private const val KEY_SIGNATURE_SIZE = "signature_size"
+
+        /** How far from a tap a box to tick may be, in points of the page, when the screen does not say. */
+        const val DEFAULT_REACH = 6f
+
+        /** … and the furthest the screen may say: the part of the page that is looked at grows with it. */
+        const val MAX_REACH = 24f
+
+        /** A box seen on the page and a box of the form that share this much of the smaller one are the same box. */
+        private const val SAME_BOX = 0.5f
+
+        /**
+         * How much further than the inside of a box (which [BoxFinder] reports a tenth of a
+         * point clear of the lines) a patch stays away from the lines of the box, in points.
+         *
+         * Where the edge of a patch and the edge of a line fall into the same pixel, a
+         * renderer has to make one colour of the two, and the line gets lighter: the nearer
+         * the patch, the more. Two tenths of a point in all is where every side of a box
+         * keeps at least four fifths of its ink on a phone's screen, lines as fine as a
+         * third of a point included, with PDFium (Android, Chrome) and MuPDF; at one tenth
+         * it was as little as 72 %. What it costs: of a mark that reaches the lines – a
+         * cross from corner to corner – two tenths of a point stay uncovered beside them,
+         * 0.07 mm on paper. Measured by the cross check (`check_outlines` in
+         * `tools/cross_validate.py`, on the boxes of `BoxTest.aPatchLeavesTheLinesOfTheBoxAlone`).
+         */
+        private const val PATCH_CLEAR = 0.1f
     }
 
     private fun safeFileName(name: String): String {

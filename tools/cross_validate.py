@@ -16,10 +16,26 @@ PdfTestBase.publish) that states what must be true:
     pages              page count
     must_contain       text that has to be extractable per page
     must_not_contain   text that has to be gone per page
+    text_gone          per page: text of which the page has one occurrence fewer than the same
+                       page of the original (for text that repeats itself, where "gone" cannot
+                       be asked)
+    text_come          per page: text of which the page has one occurrence more than the same
+                       page of the original - or just one, on a page named in new_pages
     highlights         expected highlight boxes, "page:left,top,right,bottom" in display space
     highlight_count    number of highlight annotations per page
+    marked             boxes of marks that must lie on certain words:
+                       "page|kind|left,top,right,bottom|words" (display space); kind is
+                       Highlight, Underline, StrikeOut, Squiggly or Link
     original           file whose bytes the artifact must start with (incremental save)
     changed_areas      boxes "page:left,top,right,bottom" where an edit removed or put text
+    moved_areas        boxes "page:left,top,right,bottom:down" (display space, as the page was):
+                       what was in the box is now `down` points lower (higher when negative),
+                       because the paragraph above it became longer or shorter
+    carried_areas      boxes "page:left,top,right,bottom:to:dx,dy" (display space, as the page
+                       was): what was in the box is now on page `to`, moved by dx, dy from
+                       where it stood on its own page, because its page was full
+    new_pages          pages of the artifact that an edit added: they show nothing but what
+                       was carried to them and what changed_areas names
     unchanged_pages    pages that must look exactly like the original
     same_pages         page of the artifact -> page of the earlier document it must look like
                        (pages that moved because others were deleted or added)
@@ -32,6 +48,8 @@ PdfTestBase.publish) that states what must be true:
                        below the first, page -1 when it does not lead to a page
     links              "page>target" of every link; target is a page or "uri"
     fields             full names of the form fields, sorted
+    form_values        name of a tick box or option group -> the state it must be in: "Off",
+                       or the name of what is ticked or chosen
     absent             words that must not be anywhere in the file, however one looks
     single_revision    the file was written in one go: nothing appended, no note of this app
     layers             name of every layer -> whether it is shown when the document is opened
@@ -42,6 +60,9 @@ PdfTestBase.publish) that states what must be true:
                        {"page", "box": [left, top, right, bottom] in display space, "file"};
                        the file holds width and height (two 32-bit numbers) and then red,
                        green, blue and opacity of every pixel, row by row from the top
+    outlines           boxes drawn on a page whose inside was covered with a patch:
+                       {"page", "box": the rectangle its lines run along, in display space,
+                       "line": how wide those lines are, in points}
 
 Checks per artifact:
   * qpdf opens it without recovery and reports no structural problems
@@ -51,8 +72,18 @@ Checks per artifact:
     computed with PDFium's own page-to-device mapping, so page rotation and crop boxes are
     verified independently of the engine's geometry code
   * rendered with PDFium, each highlight box is actually tinted and the text in it is still dark
+  * a mark that must lie on certain words (after the paragraph under it was edited): PDFium
+    has an annotation of that kind with a box at that place, MuPDF has one whose rectangle
+    holds it, and the characters each of the two reads inside the box - those whose middle
+    is in it, placed with the program's own mapping of the page - spell exactly those words:
+    no letter of a neighbouring word is in the box and none of its own is outside. Drawn
+    with and without annotations by both, the box is tinted (a highlight) or has a line
+    along it (an underline, a strike-out, a squiggly line) - also where the mark's own
+    drawing was made by the engine and not left to the viewer
   * rendered with PDFium, an edited page is pixel-identical to the original everywhere outside
     the edited area, and pages listed as unchanged are identical altogether
+  * rendered with PDFium, MuPDF and Poppler, what an edit moved looks at its new place exactly
+    as it looked at its old one
   * pages that moved, or were copied from another file, look and read exactly like the page
     they came from (PDFium), and page labels, page sizes and bookmarks are what the test
     expects according to both PDFium and MuPDF
@@ -72,6 +103,13 @@ Checks per artifact:
     as Android's does in some versions. Here a picture is looked for where the file says
     and nowhere else - also on pages like A4, whose size is not whole points - so the
     engine's coordinates are held to the page's true size by three renderers
+  * a box whose inside was covered keeps its lines: PDFium, MuPDF and Poppler each draw the
+    box before and after - at the size of a phone's screen, where a line is a pixel or two
+    wide, and zoomed in - and every side must still have most of its ink. A patch ends where
+    a line begins, the two share a pixel, and what becomes of that pixel is up to the
+    renderer; a patch written as a plain rectangle is drawn on whole pixels by some, a pixel
+    larger than it is (see check_outline). The same files with their patches rewritten that
+    way are measured as well, to show that the check would notice
   * words that must be gone are looked for in the bytes of the file, in every stream found by
     scanning those bytes (so also in what an earlier revision held and nothing refers to any
     more), in every object qpdf and MuPDF list, and in the text PDFium, MuPDF and Poppler
@@ -83,7 +121,8 @@ Usage:
 
     --render out-dir   also writes a PNG of every page, for looking at
     --pictures         prints, for every placed picture and renderer, how far the drawing was
-                       from what was expected (the figures behind the summary line)
+                       from what was expected, and for every covered box how much of its
+                       lines is left (the figures behind the summary lines)
 
 Requirements (dev machine only): pip install pypdfium2 pymupdf pikepdf numpy ; poppler-utils
 """
@@ -146,6 +185,24 @@ PICTURE_MARGIN = 4.0   # points drawn around the picture
 PICTURE_WINDOW = 16    # side of the squares whose sums are compared, in pixels
 PICTURE_LIMIT = 0.3    # further off than this, a picture does not count as shown
 
+# How the lines of a covered box are looked at (see check_outline).
+OUTLINE_SCALES = (1.764, 3.0)  # pixels to a point: A4 across a phone's screen (1080 pixels less a margin), and zoomed in
+OUTLINE_ENDS = 2.5             # points left out at both ends of a side: corners may be rounded, and marks reach into them
+OUTLINE_INSIDE = 0.15          # points looked at on the inner side of a line: where a patch begins
+OUTLINE_KEEPS = 0.75           # the share of its ink that every side of a box has to keep ...
+OUTLINE_PIXEL = 0.85           # ... where its line is at least this many pixels wide; a finer one is measured and reported
+# renderer -> [least share kept by any side, sum of shares, number of sides]: for the files as
+# they are, for lines finer than a pixel in them, and for the same files with every patch
+# rewritten as a plain rectangle
+outline_kept = {}
+outline_kept_fine = {}
+outline_kept_as_rectangles = {}
+outlines_checked = 0
+moves_checked = 0
+carries_checked = 0
+texts_counted = 0
+marks_checked = 0
+
 
 def norm(s):
     """Whitespace-insensitive comparison: extractors differ in where they put spaces and breaks."""
@@ -204,6 +261,154 @@ def pdfium_highlights(doc, i):
             raw.FPDFPage_CloseAnnot(annot)
     page.close()
     return count, boxes
+
+
+MARK_KINDS = {
+    "Highlight": raw.FPDF_ANNOT_HIGHLIGHT, "Underline": raw.FPDF_ANNOT_UNDERLINE,
+    "StrikeOut": raw.FPDF_ANNOT_STRIKEOUT, "Squiggly": raw.FPDF_ANNOT_SQUIGGLY, "Link": raw.FPDF_ANNOT_LINK,
+}
+
+
+def pdfium_marks(doc, i, kind):
+    """The boxes (left, top, right, bottom in display space) of every annotation of one kind on a
+    page as PDFium has it: one for each line it marks, or its rectangle when it has only that."""
+    page = doc[i]
+    w, h = page.get_size()
+    boxes = []
+    for a in range(raw.FPDFPage_GetAnnotCount(page.raw)):
+        annot = raw.FPDFPage_GetAnnot(page.raw, a)
+        try:
+            if raw.FPDFAnnot_GetSubtype(annot) != MARK_KINDS[kind]:
+                continue
+            corners = []
+            n = raw.FPDFAnnot_CountAttachmentPoints(annot) if raw.FPDFAnnot_HasAttachmentPoints(annot) else 0
+            for q in range(n):
+                qp = raw.FS_QUADPOINTSF()
+                raw.FPDFAnnot_GetAttachmentPoints(annot, q, ctypes.byref(qp))
+                corners.append(((qp.x1, qp.y1), (qp.x2, qp.y2), (qp.x3, qp.y3), (qp.x4, qp.y4)))
+            if not corners:
+                rect = raw.FS_RECTF()
+                raw.FPDFAnnot_GetRect(annot, ctypes.byref(rect))
+                corners.append(((rect.left, rect.top), (rect.right, rect.bottom)))
+            for points in corners:
+                pts = [to_display(page, w, h, x, y) for x, y in points]
+                boxes.append((min(p[0] for p in pts), min(p[1] for p in pts), max(p[0] for p in pts), max(p[1] for p in pts)))
+        finally:
+            raw.FPDFPage_CloseAnnot(annot)
+    page.close()
+    return boxes
+
+
+def pdfium_chars_in(doc, i, box):
+    """What PDFium reads inside a box (display space): the characters whose middle is in it."""
+    page = doc[i]
+    w, h = page.get_size()
+    tp = page.get_textpage()
+    out = []
+    try:
+        left, right, bottom, top = ctypes.c_double(), ctypes.c_double(), ctypes.c_double(), ctypes.c_double()
+        for k in range(raw.FPDFText_CountChars(tp.raw)):
+            ch = chr(raw.FPDFText_GetUnicode(tp.raw, k))
+            if ch.isspace() or ord(ch) < 32 or ord(ch) == 0xFFFE:
+                continue
+            if not raw.FPDFText_GetCharBox(tp.raw, k, ctypes.byref(left), ctypes.byref(right), ctypes.byref(bottom), ctypes.byref(top)):
+                continue
+            x, y = to_display(page, w, h, (left.value + right.value) / 2, (bottom.value + top.value) / 2)
+            if box[0] <= x <= box[2] and box[1] <= y <= box[3]:
+                out.append(ch)
+    finally:
+        tp.close()
+        page.close()
+    return "".join(out)
+
+
+def mupdf_chars_in(mu_page, box):
+    """What MuPDF reads inside a box (display space): the characters whose middle is in it.
+    (PyMuPDF gives places on the page as it is before it is turned; its own matrix turns them.)"""
+    turn = mu_page.rotation_matrix
+    out = []
+    for block in mu_page.get_text("rawdict")["blocks"]:
+        for line in block.get("lines", []):
+            for span in line["spans"]:
+                for c in span["chars"]:
+                    if c["c"].isspace():
+                        continue
+                    x0, y0, x1, y1 = c["bbox"]
+                    p = pymupdf.Point((x0 + x1) / 2, (y0 + y1) / 2) * turn
+                    if box[0] <= p.x <= box[2] and box[1] <= p.y <= box[3]:
+                        out.append(c["c"])
+    return "".join(out)
+
+
+def mupdf_marks(mu_page, kind):
+    """The rectangle (display space) of every annotation of one kind on a page as MuPDF has it."""
+    if kind == "Link":
+        rects = [pymupdf.Rect(link["from"]) for link in mu_page.get_links()]
+    else:
+        rects = [a.rect for a in (mu_page.annots() or []) if a.type[1] == kind]
+    out = []
+    for r in rects:
+        r = (r * mu_page.rotation_matrix).normalize()
+        out.append((r.x0, r.y0, r.x1, r.y1))
+    return out
+
+
+def check_marked(name, items, doc, mu):
+    """See "a mark that must lie on certain words" in the header."""
+    global marks_checked
+    drawn = {}
+
+    def drawings(i):
+        if i not in drawn:
+            def mupdf(annots):
+                pix = mu[i].get_pixmap(matrix=pymupdf.Matrix(SCALE, SCALE), alpha=False, annots=annots)
+                return np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)[:, :, :3].copy()
+            drawn[i] = {"PDFium": (render(doc, i, True), render(doc, i, False)), "MuPDF": (mupdf(True), mupdf(False))}
+        return drawn[i]
+
+    for item in items:
+        page_s, kind, box_s, words = item.split("|", 3)
+        i = int(page_s)
+        box = tuple(float(v) for v in box_s.split(","))
+        where = "page %d: %s at %s" % (i, kind.lower(), box_s)
+        marks_checked += 1
+        # --- there is such a mark there
+        found = pdfium_marks(doc, i, kind)
+        if not any(all(abs(a[k] - box[k]) <= 0.6 for k in range(4)) for a in found):
+            fail(name, "%s: PDFium has no such box (it has %s)" % (where, [tuple(round(v, 1) for v in a) for a in found]))
+        held = mupdf_marks(mu[i], kind)
+        if not any(a[0] - 0.6 <= box[0] and a[1] - 0.6 <= box[1] and a[2] + 0.6 >= box[2] and a[3] + 0.6 >= box[3] for a in held):
+            fail(name, "%s: MuPDF has none whose rectangle holds it (it has %s)" % (where, [tuple(round(v, 1) for v in a) for a in held]))
+        # --- and these words are in it, no letter more and none less
+        for engine, read in (("PDFium", pdfium_chars_in(doc, i, box)), ("MuPDF", mupdf_chars_in(mu[i], box))):
+            if norm(read) != norm(words):
+                fail(name, "%s: %s reads %r in it, expected %r" % (where, engine, read, words))
+        # --- and it is drawn there
+        if kind == "Link":
+            continue
+        for engine, (with_annots, without) in drawings(i).items():
+            l, t, r, b = [int(round(v * SCALE)) for v in box]
+            l, t = max(l, 0), max(t, 0)
+            r, b = min(r, with_annots.shape[1]), min(b, with_annots.shape[0])
+            if r - l < 3 or b - t < 3:
+                fail(name, "%s: the box is empty on the page %s draws" % (where, engine))
+                continue
+            region = with_annots[t:b, l:r, :3].astype(np.int32)
+            plain = without[t:b, l:r, :3].astype(np.int32)
+            changed = np.abs(region - plain).sum(axis=2) > 40
+            if kind == "Highlight":
+                background = plain.min(axis=2) > 235
+                inner = np.zeros_like(background)
+                inner[1:-1, 1:-1] = True
+                ratio = (changed & background & inner).sum() / max((background & inner).sum(), 1)
+                if ratio < 0.85:
+                    fail(name, "%s: only %.0f%% of it is tinted as %s draws it" % (where, ratio * 100, engine))
+            else:
+                # a line along the box, whichever way its text runs: nearly every column
+                # (or row) of the box has some of it
+                along = max(changed.any(axis=0).mean(), changed.any(axis=1).mean())
+                if along < 0.8:
+                    fail(name, "%s: %s draws a line along only %.0f%% of it" % (where, engine, along * 100))
 
 
 def render(doc, i, annots):
@@ -475,6 +680,130 @@ def check_picture(name, item, picture, earlier_path, later_path):
             m.close()
 
 
+def outline_sides(b, line, s):
+    """
+    The four sides of a box whose lines run along `b`, as bands of the page (points): each
+    holds the line - without its ends - a pixel of what is outside it and a little of what
+    is inside, which is where a patch over the inside of the box begins.
+    """
+    out = line / 2.0 + 1.0 / s
+    inn = line / 2.0 + OUTLINE_INSIDE
+    e = OUTLINE_ENDS
+    return (("top", [b[0] + e, b[1] - out, b[2] - e, b[1] + inn]), ("bottom", [b[0] + e, b[3] - inn, b[2] - e, b[3] + out]),
+            ("left", [b[0] - out, b[1] + e, b[0] + inn, b[3] - e]), ("right", [b[2] - inn, b[1] + e, b[2] + out, b[3] - e]))
+
+
+def ink_in(part, band):
+    """How much ink a renderer drew in a band of a page: 1 for every pixel that is black, whole pixels only."""
+    x0, y0, x1, y1 = part.box(band)
+    x0, y0, x1, y1 = int(math.floor(x0 + 1e-6)), int(math.floor(y0 + 1e-6)), int(math.ceil(x1 - 1e-6)), int(math.ceil(y1 - 1e-6))
+    cut = part.pixels[max(y0, 0):y1, max(x0, 0):x1]
+    return float((255.0 - cut.mean(axis=2)).sum() / 255.0)
+
+
+def outline_parts(earlier_path, later_path, i, area, s):
+    docs = [pdfium.PdfDocument(earlier_path), pdfium.PdfDocument(later_path)]
+    mus = [pymupdf.open(earlier_path), pymupdf.open(later_path)]
+    try:
+        page = docs[0][i]
+        width, height = page.get_width(), page.get_height()
+        page.close()
+        parts = [("PDFium", part_pdfium(docs[0], i, area, s), part_pdfium(docs[1], i, area, s)),
+                 ("MuPDF", part_mupdf(mus[0], i, area, s), part_mupdf(mus[1], i, area, s))]
+        if PDFTOPPM:
+            parts.append(("Poppler", part_poppler(earlier_path, i, area, s, width, height),
+                          part_poppler(later_path, i, area, s, width, height)))
+        return parts
+    finally:
+        for d in docs + mus:
+            d.close()
+
+
+def check_outlines(name, items, earlier_path, later_path, into, fine_into, judged):
+    """
+    The lines of boxes whose inside was covered: every side must have kept most of its ink.
+
+    The patch that covers what was in a box ends where the lines of the box begin, a tenth of
+    a point from them. On a screen that is the same pixel, and a renderer has to make one
+    colour of a pixel that is part line and part patch. Renderers that give a shape a soft
+    edge mix the two, and the line loses a little. But a shape with four straight sides is
+    not a shape like any other to them: PDFium and Poppler draw a rectangle on whole pixels,
+    and PDFium makes it up to a pixel larger on one side for that - the pixel with the inner
+    edge of the line, which at this size is most of the line. That is why the patch is not
+    written as a rectangle (BoxMark.cover), and this is the check that it helps.
+
+    A line that is finer than a pixel at the size it is drawn in is measured and not judged.
+    Such a line is a row of grey pixels to begin with, and Poppler moves it onto whole pixels,
+    by up to half a pixel and so into the place of the patch, where no way of writing the
+    patch saves it. At the next size up the same line is judged like any other.
+
+    All boxes of a page are drawn in one go; `into` collects, per renderer, the least any
+    side kept (`fine_into` the same for lines finer than a pixel), and - when `judged` - a
+    side that kept too little is a failure.
+    """
+    pages = {}
+    for item in items:
+        pages.setdefault(int(item["page"]), []).append(item)
+    for i, boxes in pages.items():
+        area = [min(o["box"][0] for o in boxes) - 4, min(o["box"][1] for o in boxes) - 4,
+                max(o["box"][2] for o in boxes) + 4, max(o["box"][3] for o in boxes) + 4]
+        for s in OUTLINE_SCALES:
+            for engine, before, after in outline_parts(earlier_path, later_path, i, area, s):
+                if before.pixels.shape != after.pixels.shape:
+                    fail(name, "page %d changed size according to %s" % (i, engine))
+                    continue
+                for o in boxes:
+                    b, line = o["box"], float(o["line"])
+                    for side, band in outline_sides(b, line, s):
+                        was, now = ink_in(before, band), ink_in(after, band)
+                        if was < 0.5 * line * s * max(b[2] - b[0], b[3] - b[1]) * 0.3:
+                            if judged:
+                                fail(name, "page %d: %s draws no line on the %s side of the box at (%.0f, %.0f) pt to begin with" % (
+                                    i, engine, side, b[0], b[1]))
+                            continue
+                        kept = now / was
+                        fine = line * s < OUTLINE_PIXEL
+                        entry = (fine_into if fine else into).setdefault(engine, [kept, 0.0, 0])
+                        entry[0] = min(entry[0], kept)
+                        entry[1] += kept
+                        entry[2] += 1
+                        if judged and report_pictures:
+                            print("  %-8s %5.1f%% of the %s line (%.2f pt) is left  %s page %d, box at (%.1f, %.1f) pt, %.2f px/pt%s" % (
+                                engine, kept * 100, side, line, name, i, b[0], b[1], s, "  (finer than a pixel: not judged)" if fine else ""))
+                        if judged and not fine and kept < OUTLINE_KEEPS:
+                            fail(name, "page %d: in %s the %s line (%.2f pt) of the box at (%.1f, %.1f) pt keeps %.0f%% of its ink "
+                                       "under the patch, at %.2f pixels to a point" % (i, engine, side, line, b[0], b[1], kept * 100, s))
+
+
+COVER = re.compile(rb"/LSPCover BMC\s+q\s+([\d.]+ [\d.]+ [\d.]+ rg)\s+((?:[-\d.]+ [-\d.]+ [ml]\s+)+)h\s+f\s+Q\s+EMC\s*")
+
+
+def patches_as_rectangles(path, target):
+    """
+    Writes the file at `path` again with every patch of this app that has straight sides
+    turned into a plain rectangle - four corners and nothing in between. Returns how many
+    were rewritten. (For the control of check_outlines: this is how a patch must not be
+    written.)
+    """
+    count = 0
+    with pikepdf.open(path) as pdf:
+        for page in pdf.pages:
+            contents = page.obj.get("/Contents")
+            streams = list(contents) if isinstance(contents, pikepdf.Array) else [contents]
+            for stream in streams:
+                data = stream.read_bytes()
+                found = COVER.fullmatch(data)
+                if not found:
+                    continue
+                numbers = [float(v) for v in re.findall(rb"[-\d.]+", found.group(2))]
+                xs, ys = numbers[0::2], numbers[1::2]
+                stream.write(b"/LSPCover BMC\nq\n" + found.group(1) + ("\n%.4f %.4f m\n%.4f %.4f l\n%.4f %.4f l\n%.4f %.4f l\nh\nf\nQ\nEMC\n" % (
+                    min(xs), max(ys), max(xs), max(ys), max(xs), min(ys), min(xs), min(ys))).encode())
+                count += 1
+        pdf.save(target)
+    return count
+
+
 def unpacked_streams(data):
     """
     Whatever follows each `stream` keyword in the bytes of a file, unpacked (Flate, ASCII85, or
@@ -599,14 +928,18 @@ def check(json_path):
     if mu.page_count != spec["pages"]:
         fail(name, "MuPDF sees %d pages, expected %d" % (mu.page_count, spec["pages"]))
 
+    def page_texts(pdfium_doc, mu_doc, file_path, i):
+        texts = {"PDFium": pdfium_text(pdfium_doc, i), "MuPDF": mu_doc[i].get_text()}
+        if PDFTOTEXT:
+            r = subprocess.run([PDFTOTEXT, "-f", str(i + 1), "-l", str(i + 1), "-enc", "UTF-8", file_path, "-"],
+                               capture_output=True)
+            texts["Poppler"] = r.stdout.decode("utf-8", "replace")
+        return texts
+
     pages_with_text = set(spec["must_contain"]) | set(spec["must_not_contain"])
     for key in sorted(pages_with_text, key=int):
         i = int(key)
-        texts = {"PDFium": pdfium_text(doc, i), "MuPDF": mu[i].get_text()}
-        if PDFTOTEXT:
-            r = subprocess.run([PDFTOTEXT, "-f", str(i + 1), "-l", str(i + 1), "-enc", "UTF-8", path, "-"],
-                               capture_output=True)
-            texts["Poppler"] = r.stdout.decode("utf-8", "replace")
+        texts = page_texts(doc, mu, path, i)
         for engine, text in texts.items():
             n = norm(text)
             words = set(re.findall(r"\S+", text.replace("\u00a0", " ")))
@@ -622,6 +955,33 @@ def check(json_path):
             for needle in spec["must_not_contain"].get(key, []):
                 if norm(needle) in n:
                     fail(name, "%s still finds %r on page %d" % (engine, needle, i))
+
+    # --- text that left a page, and text that came to one -----------------------------------
+    gone = spec.get("text_gone", {})
+    come = spec.get("text_come", {})
+    if (gone or come) and "original" not in spec:
+        fail(name, "text_gone or text_come given without the document as it was")
+    elif gone or come:
+        global texts_counted
+        earlier_path = os.path.join(folder, spec["original"])
+        earlier_doc = pdfium.PdfDocument(earlier_path)
+        earlier_mu = pymupdf.open(earlier_path)
+        added = set(spec.get("new_pages", []))
+        for table, change in ((gone, -1), (come, 1)):
+            for key in sorted(table, key=int):
+                i = int(key)
+                now = page_texts(doc, mu, path, i)
+                was = {engine: "" for engine in now} if i in added else page_texts(earlier_doc, earlier_mu, earlier_path, i)
+                for engine in now:
+                    for needle in table[key]:
+                        before_n = norm(was[engine]).count(norm(needle))
+                        after_n = norm(now[engine]).count(norm(needle))
+                        if after_n - before_n != change:
+                            fail(name, "%s finds %r %d times on page %d, and found it %d times before: expected one %s" % (
+                                engine, needle, after_n, i, before_n, "fewer" if change < 0 else "more"))
+                        texts_counted += 1
+        earlier_doc.close()
+        earlier_mu.close()
 
     # --- highlights -------------------------------------------------------------------------
     for key, expected in spec.get("highlight_count", {}).items():
@@ -671,33 +1031,137 @@ def check(json_path):
             elif (region[ink].max(axis=1) < 140).mean() < 0.9:
                 fail(name, "page %d: text under highlight box %s is no longer dark" % (i, box))
 
+    if spec.get("marked"):
+        check_marked(name, spec["marked"], doc, mu)
+
     # --- nothing else on the page changed -----------------------------------------------------
     areas = {}
     for item in spec.get("changed_areas", []):
         page_s, box_s = item.split(":")
         areas.setdefault(int(page_s), []).append(tuple(float(v) for v in box_s.split(",")))
-    compare = sorted(set(areas) | set(spec.get("unchanged_pages", [])))
+    moved = {}
+    for item in spec.get("moved_areas", []):
+        page_s, box_s, down_s = item.split(":")
+        moved.setdefault(int(page_s), []).append((tuple(float(v) for v in box_s.split(",")), float(down_s)))
+    if moved and "original" not in spec:
+        fail(name, "moved_areas given without the document as it was")
+    carried = {}
+    arriving = {}
+    for item in spec.get("carried_areas", []):
+        page_s, box_s, to_s, by_s = item.split(":")
+        box = tuple(float(v) for v in box_s.split(","))
+        dx, dy = (float(v) for v in by_s.split(","))
+        carried.setdefault(int(page_s), []).append(box)
+        arriving.setdefault(int(to_s), []).append((box, int(page_s), dx, dy))
+    new_pages = set(spec.get("new_pages", []))
+    if (carried or new_pages) and "original" not in spec:
+        fail(name, "carried_areas or new_pages given without the document as it was")
+    compare = sorted(set(areas) | set(moved) | set(spec.get("unchanged_pages", [])) | set(carried) | set(arriving) | new_pages)
     if compare and "original" in spec:
-        before_doc = pdfium.PdfDocument(os.path.join(folder, spec["original"]))
+        global moves_checked, carries_checked
+        original_path = os.path.join(folder, spec["original"])
+        before_doc = pdfium.PdfDocument(original_path)
+        before_mu = pymupdf.open(original_path) if moved or carried else None
         for i in compare:
-            before = render(before_doc, i, False)[:, :, :3].astype(np.int32)
             after = render(doc, i, False)[:, :, :3].astype(np.int32)
+            if i in new_pages:
+                # a page that was not there: nothing to compare it with but empty paper
+                before = np.full(after.shape, 255, dtype=np.int32)
+            else:
+                before = render(before_doc, i, False)[:, :, :3].astype(np.int32)
             if before.shape != after.shape:
                 fail(name, "page %d changed size" % i)
                 continue
             different = np.abs(before - after).max(axis=2) > 40
             margin = 6 * SCALE
+            edited = np.zeros(different.shape, dtype=bool)
             for (l, t, r, b) in areas.get(i, []):
                 y0, y1 = max(int(t * SCALE - margin), 0), int(b * SCALE + margin) + 1
                 x0, x1 = max(int(l * SCALE - margin), 0), int(r * SCALE + margin) + 1
                 different[y0:y1, x0:x1] = False
+                edited[y0:y1, x0:x1] = True
+            # What moved: where it was and where it is now the page does not look as it did,
+            # but what it shows there now has to be what it showed there before, by every
+            # renderer's own account. Where the edited paragraph itself now stands is left out.
+            if moved.get(i):
+                views = [("PDFium", before, after), ("MuPDF", render_mupdf(before_mu, i).astype(np.int32), render_mupdf(mu, i).astype(np.int32))]
+                if PDFTOPPM:
+                    views.append(("Poppler", render_poppler(original_path, i).astype(np.int32), render_poppler(path, i).astype(np.int32)))
+                height, width = different.shape
+                for (l, t, r, b), down in moved[i]:
+                    step = int(round(down * SCALE))
+                    if abs(down * SCALE - step) > 0.01:
+                        fail(name, "page %d: a move of %g points is not a whole number of pixels and cannot be compared" % (i, down))
+                        continue
+                    x0, x1 = max(int(math.floor(l * SCALE)), 0), min(int(math.ceil(r * SCALE)), width)
+                    y0, y1 = max(int(math.floor(t * SCALE)), 0, -step), min(int(math.ceil(b * SCALE)), height, height - step)
+                    if x1 <= x0 or y1 <= y0:
+                        fail(name, "page %d: moved area %s is not on the page" % (i, (l, t, r, b)))
+                        continue
+                    for renderer, was, now in views:
+                        if was.shape != now.shape or was.shape[:2] != (height, width):
+                            fail(name, "page %d: %s draws the page in another size than PDFium" % (i, renderer))
+                            continue
+                        there = np.abs(was[y0:y1, x0:x1] - now[y0 + step:y1 + step, x0:x1]).max(axis=2) > 40
+                        there &= ~edited[y0 + step:y1 + step, x0:x1]
+                        ink = (was[y0:y1, x0:x1].min(axis=2) < 200).sum()
+                        if ink == 0:
+                            fail(name, "page %d: nothing is drawn in the moved area %s" % (i, (l, t, r, b)))
+                        count = int(there.sum())
+                        if count > max(24, there.size // 4000):
+                            ys, xs = np.nonzero(there)
+                            fail(name, "page %d: %s shows %d pixels of what moved by %g differently at its new place, around (%.0f..%.0f, %.0f..%.0f) pt" % (
+                                i, renderer, count, down, (xs.min() + x0) / SCALE, (xs.max() + x0) / SCALE,
+                                (ys.min() + y0 + step) / SCALE, (ys.max() + y0 + step) / SCALE))
+                    different[y0:y1, x0:x1] = False
+                    different[y0 + step:y1 + step, x0:x1] = False
+                    moves_checked += 1
+            height, width = different.shape
+            # What went on to the next page: where it stood, this page need not look as it did.
+            for (l, t, r, b) in carried.get(i, []):
+                different[max(int(math.floor(t * SCALE)), 0):min(int(math.ceil(b * SCALE)), height),
+                          max(int(math.floor(l * SCALE)), 0):min(int(math.ceil(r * SCALE)), width)] = False
+            # What came from the page before: what this page shows of it has to be what that
+            # page showed, by every renderer's own account.
+            for (l, t, r, b), source, dx, dy in arriving.get(i, []):
+                sx, sy = int(round(dx * SCALE)), int(round(dy * SCALE))
+                if abs(dx * SCALE - sx) > 0.01 or abs(dy * SCALE - sy) > 0.01:
+                    fail(name, "page %d: a move of %g, %g points is not a whole number of pixels and cannot be compared" % (i, dx, dy))
+                    continue
+                x0, x1 = max(int(math.floor(l * SCALE)), 0, -sx), min(int(math.ceil(r * SCALE)), width, width - sx)
+                y0, y1 = max(int(math.floor(t * SCALE)), 0, -sy), min(int(math.ceil(b * SCALE)), height, height - sy)
+                if x1 <= x0 or y1 <= y0:
+                    fail(name, "page %d: carried area %s of page %d is not on the page" % (i, (l, t, r, b), source))
+                    continue
+                views = [("PDFium", render(before_doc, source, False)[:, :, :3].astype(np.int32), after),
+                         ("MuPDF", render_mupdf(before_mu, source).astype(np.int32), render_mupdf(mu, i).astype(np.int32))]
+                if PDFTOPPM:
+                    views.append(("Poppler", render_poppler(original_path, source).astype(np.int32), render_poppler(path, i).astype(np.int32)))
+                for renderer, was, now in views:
+                    if was.shape != now.shape or was.shape[:2] != (height, width):
+                        fail(name, "page %d: %s draws it in another size than page %d was, or than PDFium does" % (i, renderer, source))
+                        continue
+                    there = np.abs(was[y0:y1, x0:x1] - now[y0 + sy:y1 + sy, x0 + sx:x1 + sx]).max(axis=2) > 40
+                    there &= ~edited[y0 + sy:y1 + sy, x0 + sx:x1 + sx]
+                    if (was[y0:y1, x0:x1].min(axis=2) < 200).sum() == 0:
+                        fail(name, "page %d: nothing was drawn in the carried area %s of page %d" % (i, (l, t, r, b), source))
+                    count = int(there.sum())
+                    if count > max(24, there.size // 4000):
+                        ys, xs = np.nonzero(there)
+                        fail(name, "page %d: %s shows %d pixels of what came from page %d differently, around (%.0f..%.0f, %.0f..%.0f) pt" % (
+                            i, renderer, count, source, (xs.min() + x0 + sx) / SCALE, (xs.max() + x0 + sx) / SCALE,
+                            (ys.min() + y0 + sy) / SCALE, (ys.max() + y0 + sy) / SCALE))
+                different[y0 + sy:y1 + sy, x0 + sx:x1 + sx] = False
+                carries_checked += 1
             count = int(different.sum())
             allowed = max(24, different.size // 4000)
             if count > allowed:
                 ys, xs = np.nonzero(different)
-                fail(name, "page %d: %d pixels differ from the original outside the edited area, around (%.0f..%.0f, %.0f..%.0f) pt" % (
-                    i, count, xs.min() / SCALE, xs.max() / SCALE, ys.min() / SCALE, ys.max() / SCALE))
+                fail(name, "page %d: %d pixels differ from %s outside the edited area, around (%.0f..%.0f, %.0f..%.0f) pt" % (
+                    i, count, "empty paper" if i in new_pages else "the original", xs.min() / SCALE, xs.max() / SCALE, ys.min() / SCALE, ys.max() / SCALE))
         before_doc.close()
+        if before_mu is not None:
+            before_mu.close()
 
     # --- pictures that were put on pages --------------------------------------------------------
     pictures = spec.get("pictures", [])
@@ -725,6 +1189,21 @@ def check(json_path):
                         loaded[item["file"]] = load_picture(os.path.join(folder, item["file"]))
                     check_picture(name, item, loaded[item["file"]], earlier, later)
                     earlier = later
+
+    # --- boxes whose inside was covered ---------------------------------------------------------
+    outlines = spec.get("outlines", [])
+    if outlines and "original" not in spec:
+        fail(name, "outlines given without the document as it was")
+    elif outlines:
+        global outlines_checked
+        earlier = os.path.join(folder, spec["original"])
+        check_outlines(name, outlines, earlier, path, outline_kept, outline_kept_fine, True)
+        outlines_checked += len(outlines)
+        # The control: the same file, its patches written the way they must not be.
+        with tempfile.TemporaryDirectory() as tmp:
+            plain = os.path.join(tmp, "rectangles.pdf")
+            if patches_as_rectangles(path, plain):
+                check_outlines(name, outlines, earlier, plain, outline_kept_as_rectangles, {}, False)
 
     # --- pages that moved, and pages that came from another file ------------------------------
     def same_page(what, ours, theirs_doc, theirs):
@@ -832,6 +1311,47 @@ def check(json_path):
         shown = sorted(set(w.field_name for p in mu for w in p.widgets()))
         if shown != sorted(spec["fields"]):
             fail(name, "MuPDF shows form fields %s, expected %s" % (shown, sorted(spec["fields"])))
+
+    if "form_values" in spec:
+        # What the file says, and what a second program makes of it: a field's value, and for
+        # each place it is shown whether that place is on. They have to agree with each other
+        # too - a box whose field says "ticked" while its picture is the empty one is how a
+        # half-done change looks.
+        def button_fields(field):
+            kids = list(field.get("/Kids", []))
+            if "/T" in field and field.get("/FT") == "/Btn":
+                yield field
+            for k in kids:
+                if "/T" in k:
+                    yield from button_fields(k)
+        with pikepdf.open(path) as pdf:
+            form = pdf.Root.get("/AcroForm")
+            found = {}
+            for top in (form.get("/Fields", []) if form is not None else []):
+                for f in button_fields(top):
+                    widgets = [k for k in f.get("/Kids", []) if "/T" not in k] or [f]
+                    found[str(f["/T"])] = (str(f.get("/V", "/Off"))[1:], [str(w.get("/AS", "/Off"))[1:] for w in widgets],
+                                           [[k[1:] for k in w.get("/AP", {}).get("/N", {}).keys()] for w in widgets])
+        for title, wanted in spec["form_values"].items():
+            if title not in found:
+                fail(name, "the form has no tick box or option group called %s" % title)
+                continue
+            value, states, looks = found[title]
+            if value != wanted:
+                fail(name, "qpdf reads the field %s as %s, expected %s" % (title, value, wanted))
+            for state, look in zip(states, looks):
+                on = wanted != "Off" and wanted in look
+                if (state != "Off") != on or (on and state != wanted):
+                    fail(name, "the field %s is %s but one of its places shows %s (it has pictures for %s)" % (
+                        title, wanted, state, look))
+            shown = [w for p in mu for w in p.widgets() if w.field_name == title]
+            if not shown:
+                fail(name, "MuPDF shows no field called %s" % title)
+            else:
+                any_on = any(w.field_value not in ("Off", False, "", None) for w in shown)
+                if any_on != (wanted != "Off"):
+                    fail(name, "MuPDF shows the field %s as %s, expected %s" % (
+                        title, [w.field_value for w in shown], wanted))
 
     # --- what must not be in the file at all -----------------------------------------------------
     if spec.get("absent"):
@@ -1022,12 +1542,30 @@ def main():
         except Exception as e:  # noqa: BLE001
             fail(os.path.relpath(s, ROOT), "validator crashed: %r" % e)
     print("Cross-validated %d files with qpdf, PDFium, MuPDF%s." % (checked, " and Poppler" if PDFTOTEXT else ""))
+    if moves_checked:
+        print("Moved parts of pages compared with where they were: %d, each with PDFium, MuPDF%s."
+              % (moves_checked, " and Poppler" if PDFTOPPM else ""))
+    if carries_checked:
+        print("Parts of pages that went on to the next page compared with where they were: %d, each with PDFium, MuPDF%s."
+              % (carries_checked, " and Poppler" if PDFTOPPM else ""))
+    if texts_counted:
+        print("Text that left a page or came to one counted before and after: %d counts." % texts_counted)
+    if marks_checked:
+        print("Marks on edited paragraphs: %d boxes, each found, read (the words in it) and looked at as drawn with PDFium and MuPDF."
+              % marks_checked)
     if pictures_checked:
         print("%d placed pictures looked at as the app looks at a signature (refused above %.0f%%); furthest off where placed: %s; "
               "looked for a pixel around: %s." % (
                   pictures_checked, PICTURE_LIMIT * 100,
                   ", ".join("%s %.1f%%" % (k, v * 100) for k, v in sorted(picture_error.items())),
                   ", ".join("%s %d" % (k, pictures_looked_for.get(k, 0)) for k in sorted(picture_error))))
+    if outlines_checked:
+        def kept(table):
+            return ", ".join("%s %.0f%% (on average %.0f%%)" % (k, v[0] * 100, v[1] / v[2] * 100) for k, v in sorted(table.items()))
+        print("%d covered boxes: the least any side of a box keeps of its line beside the patch (at least %.0f%% is asked): %s. "
+              "Written as plain rectangles, the same patches would leave: %s. Lines finer than a pixel (not judged): %s." % (
+                  outlines_checked, OUTLINE_KEEPS * 100, kept(outline_kept), kept(outline_kept_as_rectangles) or "(not measured)",
+                  kept(outline_kept_fine) or "none"))
     if check_probe():
         print("The renderer self-test document behaves as designed in qpdf, PDFium and MuPDF.")
     else:

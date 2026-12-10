@@ -24,19 +24,31 @@ import java.io.IOException
 
 /**
  * Stand-in for the platform renderer, which does not exist on the JVM. It reports the real
- * page sizes of the file (read with PDFBox) and "draws" blank pages, and it records what it
- * was asked to do so tests can check the app re-reads the file after an edit.
+ * page sizes of the file (read with PDFBox) and "draws" blank pages – or what a test gives it
+ * to draw ([Factory.painter]) – and it records what it was asked to do so tests can check the
+ * app re-reads the file after an edit.
  */
 class FakeRasterizer(
     val file: File,
     private val sizes: List<FloatArray>,
     private val log: MutableList<String>,
     override val drawnAnnotationKinds: Set<AnnotationKind> = emptySet(),
+    override val drawsPagesFitted: Boolean = true,
+    private val painter: Painter? = null,
 ) : PageRasterizer {
+    /**
+     * Draws for a [FakeRasterizer]: what [PageRasterizer.render] is asked for, together with
+     * the file that is open, so that a test can show what an edit has done to the page.
+     */
+    fun interface Painter {
+        fun paint(file: File, pageIndex: Int, bitmap: Bitmap, scale: Float, offsetX: Float, offsetY: Float)
+    }
+
     override val pageCount: Int get() = sizes.size
     override fun pageSize(pageIndex: Int): FloatArray = sizes[pageIndex]
     override fun render(pageIndex: Int, bitmap: Bitmap, scale: Float, offsetX: Float, offsetY: Float) {
         bitmap.eraseColor(Color.WHITE)
+        painter?.paint(file, pageIndex, bitmap, scale, offsetX, offsetY)
         synchronized(log) { log.add("render $pageIndex") }
     }
     override fun close() {
@@ -48,6 +60,12 @@ class FakeRasterizer(
 
         /** Empty like Android 14 and older; form fields like Android 15 and newer. */
         var drawnAnnotationKinds: Set<AnnotationKind> = emptySet()
+
+        /** Fitted into whole points like Android 14 and 16; false for true to size like Android 7. */
+        var drawsPagesFitted = true
+
+        /** What the pages show; null for blank pages. */
+        var painter: Painter? = null
 
         /** Set to make the renderer see fewer pages than the file has, as with a damaged page list. */
         var pageLimit = Int.MAX_VALUE
@@ -80,7 +98,7 @@ class FakeRasterizer(
             }
             synchronized(log) { log.add("open ${file.name}") }
             lastOpened = file
-            return FakeRasterizer(file, sizes.take(pageLimit), log, drawnAnnotationKinds)
+            return FakeRasterizer(file, sizes.take(pageLimit), log, drawnAnnotationKinds, drawsPagesFitted, painter)
         }
     }
 }

@@ -182,6 +182,49 @@
             android:visibility="gone"
             tools:text="@string/hint_select_first" />
 
+        <!-- Shown above the tools while a box on the page is on offer to be ticked or cleared. -->
+        <LinearLayout
+            android:id="@+id/boxBar"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:background="?attr/colorPrimaryContainer"
+            android:baselineAligned="false"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingStart="16dp"
+            android:paddingEnd="4dp"
+            android:visibility="gone">
+
+            <TextView
+                android:id="@+id/boxHint"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:paddingTop="10dp"
+                android:paddingBottom="10dp"
+                android:textAppearance="?attr/textAppearanceBodyMedium"
+                android:textColor="?attr/colorOnPrimaryContainer"
+                tools:text="@string/hint_box_empty" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/boxApply"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="8dp"
+                android:minHeight="48dp"
+                android:text="@string/action_tick"
+                app:icon="@drawable/ic_tick" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/boxLeave"
+                style="@style/Widget.Material3.Button.IconButton"
+                android:layout_width="48dp"
+                android:layout_height="48dp"
+                android:contentDescription="@string/action_leave_box"
+                app:icon="@drawable/ic_close"
+                app:iconTint="?attr/colorOnPrimaryContainer" />
+        </LinearLayout>
+
         <LinearLayout
             android:id="@+id/toolBar"
             android:layout_width="match_parent"

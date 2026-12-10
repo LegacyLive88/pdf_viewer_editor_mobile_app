@@ -10,6 +10,8 @@ that reads or changes the *content* of a PDF is done by an engine module that ha
 │ DocumentViewModel     all behaviour; owns the open document   │
 │ view/PdfPagesView     scroll · zoom · taps · overlays         │
 │ render/PageRasterizer pixels (Android PdfRenderer)            │
+│ render/BoxFinder      a box to tick, found in the picture of  │
+│                       a page                                  │
 │ doc/DocumentSource    reads the document, writes edits back   │
 │ sign/                 the signature picture: read, freed of   │
 │                       its paper, kept on the device           │
@@ -21,12 +23,21 @@ that reads or changes the *content* of a PDF is done by an engine module that ha
 │ LayoutAnalyzer        glyphs → lines → words → paragraphs     │
 │ Markup                highlight annotations                   │
 │ ParagraphEditor       content-stream rewrite + typesetting    │
+│ ParagraphFlow, FlowSurvey, FlowPlanner, FlowWriter,           │
+│ TextSetter, AnnotationFlow                                    │
+│                       what is below an edited paragraph moves │
+│                       with it                                 │
+│ WordMarks             what is marked on an edited paragraph   │
+│                       stays on its words                      │
 │ PageTree, PageRemoval taking pages out, and what pointed at   │
 │                       them                                    │
 │ GraphCopy, PageImport bringing in the pages of another PDF    │
 │ Exporter              a clean file to hand on (all or some    │
 │                       pages)                                  │
-│ ContentEnd, ImageStamp a picture put on a page                │
+│ ContentEnd, ContentAppend, ImageStamp                         │
+│                       a picture put on a page                 │
+│ BoxMark, FormBoxes    a tick or a patch in a drawn box; the   │
+│                       tick boxes of a form                    │
 │ IncrementWriter       incremental save                        │
 └──────────────────────────────────────────────────────────────┘
         PdfBox-Android (Apache 2.0) · Liberation & DejaVu fonts
@@ -46,7 +57,8 @@ that reads or changes the *content* of a PDF is done by an engine module that ha
 | **The file that is edited and the file that is handed on are two things** | Appending makes saving safe and Undo exact, but leaves everything that was removed inside the file. So "Save copy" and "Share" write a new file from scratch once something has been taken out (`Exporter`), while the document's own file keeps its history. See [Copies to hand on](#copies-to-hand-on-exporter). |
 | **The release build is not code-shrunk** | With R8 on, the on-device tests cannot run against the release APK. Unshrunk, the APK that ships is the one the whole device suite ran against. Costs 3.5 MB. See BUILD_AND_RELEASE.md → Size. |
 | **All platform renderers are created in one place** (`RendererFactory`) | Android 7 crashes some time after a renderer fails to open a file. The workaround – one spare renderer kept open per failure – only works if every creation goes through it. |
-| **What a device's renderer does is measured, not looked up** (`AnnotationProbe`, `TurnedPages`) | The renderer is a system component with a history: it draws no annotations on one Android version and form fields on another, and on Android 7 it forgets how a page is turned when it is handed a transform. Each is found out once per run by drawing a tiny PDF the app carries in code and looking at the result. A table of versions would be wrong for the versions nobody tested. |
+| **What a device's renderer does is measured, not looked up** (`AnnotationProbe`, `TurnedPages`, `PageFit`) | The renderer is a system component with a history: it draws no annotations on one Android version and form fields on another, on Android 7 it forgets how a page is turned when it is handed a transform, and a page that does not measure whole points is drawn fitted into them by some versions and true to size by others. Each is found out once per run by drawing a tiny PDF the app carries in code and looking at the result. A table of versions would be wrong for the versions nobody tested. |
+| **Boxes to tick are found by looking at the page** (`BoxFinder`) | Most forms that reach a phone are not forms in the PDF sense, and nothing in the file says "this is a box": it is four lines, a character, a cell of a table, part of a scan. What all of them have in common is how they look, so the app searches the picture its renderer makes of the page. A box that *is* a form field is known to the engine and is switched in the form instead. See [Boxes to tick](#boxes-to-tick-boxfinder-pagefit-boxmark-formboxes). |
 | **No Bouncy Castle** | The PDF library's cryptography dependency (2 MB) is only used for certificate-encrypted PDFs, which Android's renderer cannot open anyway. It is excluded from the build. |
 
 ## The document life cycle
@@ -76,7 +88,12 @@ that reads or changes the *content* of a PDF is done by an engine module that ha
    again; the user's file is cut back the same way.
 7. **Pages added or removed.** The renderer opens the new file, the list of page sizes is
    rearranged, everything remembered per page number (highlights, the engine's page widths,
-   bitmaps) is dropped, and the page view lays the pages out afresh.
+   bitmaps) is dropped, and the page view lays the pages out afresh. When a paragraph edit
+   added the pages (or Undo takes them away), they are behind what the reader looks at: the
+   view keeps its place, and the pictures of the pages in front of them stay up until they
+   are drawn again (`Refresh.Structure.keepPlace`, `PdfPagesView.onDocumentChanged(showPage,
+   keepPictures)`). An edit that changed several pages without adding any has each of them
+   drawn again (`Refresh.Content.lastPage`).
 8. **Hand on.** "Save copy" and "Share" ask the engine for a file (`PdfSession.exportTo`):
    the working file itself, or a new one written from scratch. The document is not changed by
    it.
@@ -157,10 +174,19 @@ would have fitted). These are heuristics: see the limits in [FEATURES.md](FEATUR
 Text that cannot be seen is ignored: outside the page, or clipped by the bounding box of a form
 it is drawn in.
 
+Text this app wrote when a paragraph was edited stands at the end of the content, behind
+whatever happened to be drawn last – which says nothing about what it belongs to. Every such
+block has a number (`Glyph.editBlock`), and a line is never carried on across a change of
+it: an edited cell of a table is not read as one line with the page number that precedes it
+in the stream.
+
 ## Highlights (`Markup`)
 
 A highlight is a standard `/Highlight` annotation with `/QuadPoints` and an appearance stream
-(multiply blend), so every other viewer shows it and any PDF editor can remove it. On screen
+(multiply blend), so every other viewer shows it and any PDF editor can remove it. The other
+kinds of text markup – underline, strike-out, squiggly line – are never made by the app, but
+when one has to be given other boxes (its paragraph was edited) it gets an appearance
+stream too: a line across each box. On screen
 the app draws markup itself on top of the page bitmap, because Android's renderer does not draw
 highlights (on any version, unless asked to on Android 15+; the app never asks, so a highlight
 is never drawn twice).
@@ -196,6 +222,143 @@ This is a real edit, not white paint over old text.
 
 A bundled font is used because PDFs normally embed only the glyphs they use; the original font
 simply cannot draw newly typed characters.
+
+**The room a paragraph has** (`ParagraphEditor.plan`; FEATURES.md → 6 has the rules). Before
+anything is written, the plan of an edit says how far down the new text may go
+(`bottomLimit`) and, for a single line, how far sideways (the walls beside it). It looks at
+other text, at the bottom margin, at everything the page draws (`PageText.graphics`) and at
+what lies on the page as a piece of the document (`AnnotationFlow.boxes(…, contentOnly =
+true)`: fields, stamps, typed text, drawings – not links, note icons or what is hidden).
+All of it is seen in the paragraph's own frame (`squareOf`, `seenFrom`), so that "down" is
+where its lines go on whichever of the four ways they run; text at an angle looks at
+nothing that is drawn.
+
+For what is *around* a paragraph the outline is not enough: a table whose grid is one path
+has one outline, and the room of a cell ends at the next rule. So `GlyphExtractor` keeps
+for every path its straight segments along and down the page, cut to what its clip leaves
+visible (`Graphic.sides`, four numbers each in display space; `Graphic.stroke` is half the
+line width). A path that is filled has its open sub-paths closed first, as the filling
+does. More than 6,000 segments are not kept (`MOST_SIDES`): such a path counts by its
+outline. `lowerSide` takes the first segment along the lines under the paragraph; a bent
+path without one ends the room at its lowest point, a path of lines down the page not at
+all.
+
+`typeset` then makes the type smaller, in steps of a twentieth down to six tenths, until
+the text ends above `bottomLimit`.
+
+The planner of the next section asks the same questions with the same measures
+(`FlowPlanner.leaveStanding`): where a longer paragraph would run over something that is
+neither moved nor made longer – the picture it stands on, an oval around it, something that
+begins within its last line – it refuses, and the edit in place, which every refusal falls
+back to, finds the room described here.
+
+## Moving what is below an edited paragraph (`ParagraphFlow`)
+
+When the new text has more or fewer lines than the old, what is below the paragraph moves by
+the difference, and what no longer fits on the page goes on to the next (FEATURES.md → 13
+says what moves, what stays and when it is not done; the app does not switch this on yet).
+One edit goes through six small parts, each of which can be tested by itself:
+
+| Part | What it does |
+|---|---|
+| `GlyphExtractor` | reads, besides every glyph, every thing the page draws – lines, shapes, pictures, shadings – with its box, the operators that draw it, what it is clipped to and, for a path, where it is bent and which straight sides it has (`Graphic`); notes what makes a page impossible to take apart (`immovable`) |
+| `FlowSurvey` | turns the page into boxes for the planner and looks at the pages beside it: which lines are running heads and page numbers, how far down text goes in this document, which form fields stand free, what stands by itself in the margin at the foot (`FlowItem.margin`) and what there belongs to a label instead |
+| `FlowPlanner` | pure geometry, no PDF: which boxes move, how far, which paths grow, what stays standing across the end of the paragraph and leaves it no room (`leaveStanding`), what no longer fits (`FlowPlan.overflow`, with the label that leaves together with what stands under it: `overflowOf`), what stays after all because there is white space to use up (`FlowPlan.held`, `heldBack`), what a page does that takes lines in (`planIncoming`) – or a refusal with its reason |
+| `FlowWriter` | writes the content anew. Each glyph and each drawn thing is given a destination – stay, gone, a move on its page, or a place on another page – and the content is drawn once per destination through a copy that leaves out everything else |
+| `TextSetter` | wraps and writes the new text (shared with `ParagraphEditor`) |
+| `AnnotationFlow` | moves what lies on moved content: `/Rect`, `/QuadPoints` and the points of drawings; a highlight across lines that part is pulled apart with them. What lies on content that goes to another page goes there (out of one page's `/Annots`, into the other's, `/P` set anew); a highlight or link over lines of which only some go becomes two. Text markup and links on the paragraph that was written anew are given boxes round their words where those stand now (`Follows.rewritten`), or taken out of the page with their note window and replies when the words are gone |
+| `WordMarks` | answers `Follows.rewritten` for one edit: which letters of the old paragraph a box covered, which words of the new text those are, and where they stand |
+
+**What is marked on the paragraph** (`WordMarks`, used by both ways of editing a paragraph:
+`ParagraphFlow.apply` and the edit in place in `PdfSession.replaceParagraph`). Three steps,
+none of which looks at the page after it was written:
+
+1. *From a box to characters.* The paragraph's text is put together from its lines exactly
+   as `LayoutAnalyzer.joinLines` does it, and every glyph is given the characters of that
+   text it stands for. A box covers the glyphs whose middle is in it. If the text put
+   together this way is not the paragraph's text, the step gives up and nothing is followed.
+2. *From old characters to new.* Both texts are cut into words; a word's identity is its
+   letters and figures in small letters (`core`). `paired` finds the longest common
+   subsequence of the two lists of words – after taking off what they begin and end with
+   alike – in a table of at most two million cells. A range of old characters becomes a
+   range of new ones by the rules in FEATURES.md → 13 (`mapped`, `into`, `share`).
+3. *From new characters to boxes.* Where each character of the new text stands is worked out
+   from the lines as `TextSetter` set them (`startOf`, `stretchOf`, the widths it measured);
+   a `Place` says for each line on which page, at which baseline and in which frame it
+   stands, which is how lines that went on to the next page are found. One box per line, in
+   the paragraph's own frame, so that it lies along the text on turned pages.
+
+`AnnotationFlow.found` writes the result: `/QuadPoints` and `/Rect`, a new appearance for
+text markup (`Markup.requad`: filled boxes for a highlight, a line for the other kinds),
+copies of the annotation for other pages and for the lines of a link that has only a
+rectangle.
+
+**How content is moved.** Operators are not taken out and put back elsewhere: what an
+operator draws depends on everything before it. Instead the content stream is copied into
+form XObjects that each draw one part and skip the rest – text-showing operators become pen
+movements, painting operators are dropped, state changes stay – and the page becomes a row
+of such parts:
+
+```
+…what stays, as it was, minus what moves…
+/LSPFlow BMC q 1 0 0 1 0 -28 cm /LSPX7 Do Q EMC      what moves, 28 points down
+/LSPEdit BMC … the new text … EMC
+```
+
+A later edit on the same page treats a block as one more element of that row: what is in it
+and moves again is split off into a block of its own, so no block is ever drawn inside
+another and a page does not get deeper with every edit. Where a `Do` of the page is taken
+out, `/LSPGap MP` stands in its place.
+
+**Reading order.** Moved and edited text sits at the end of the content, but a reader
+expects the page in the order it had. Every glyph and drawn thing carries a `rank`: the
+count of operators before it in the content *as it was written*, with nothing inside this
+app's own blocks counted and a block of moved content carrying the count it was cut out at.
+`LayoutAnalyzer` orders by it and then puts edited paragraphs back between their
+neighbours, also beside the other cells of a row.
+
+**From page to page.** An edit is a chain of stages (`ParagraphFlow.Stage`), one for each
+page it changes: the paragraph's own page first, then – while something no longer fits – the
+page that takes it. That is the page that follows, when it carries on from this one
+(`existing`: the page before it was full, it is of the same size and kind, it begins at the
+top, and `FlowPlanner.planIncoming` finds a way to make room), or else a page that is added
+(`added`, `blankPageAfter`: a page with the boxes and the turn of the one before it, put
+into the page tree behind it; ranges of page labels that begin further on begin one page
+later, so the new page counts on from the page it follows). A chain ends where a page has
+room. It is not begun where it
+would be longer than eight pages (then pages are added right behind the paragraph's page)
+or would add more than twenty (then the edit is refused and made in place).
+
+What goes on is not written anew. The receiving page gets one more block,
+
+```
+/LSPFlow BMC q 1 0 0 1 dx dy cm /LSPX9 Do Q EMC
+```
+
+whose form is a copy of the content of the page it comes *from*, with that page's
+resources, in which everything but what goes on is switched off – the same filter as for a
+move within a page, with a destination on another page. The lines of the edited paragraph that go on are set on the receiving page by
+`TextSetter`, as a block of their own. What a page had before is treated as the row of
+parts it is: a later edit on the receiving page splits what came in like anything else.
+
+**Checked twice**, as an edit in place is: `ParagraphFlow.verify` reads every page of the
+chain again and asks for every glyph and every drawn thing at the place the plan gave it –
+on its page, or on the page it was sent to – and for nothing else on a page that was added;
+a failure takes the whole step back, added pages included, and the paragraph is then
+changed in place. And the engine reports, for each page of the chain, where things were and
+where they are now (`PageChange.area`; `previousIndex` says which page of the document
+before the edit a page is, or that it is new), for the app's comparison of the pages as
+drawn before and after. It also reports what it moved (`PageChange.moves`: for each part
+of a page that holds moved things, the page they came from and the distance), so that the
+app can check that they look at their new place as they looked at the old: the old page is
+drawn shifted by the distance, in exact pixels – Android's renderer takes a fraction of a
+pixel as well as whole ones, and draws every line and letter on the same pixels with the
+same soft edges – and compared with the new page inside those parts
+(`RenderComparison.offsetFor`, `movedRects`, `differingPixelsInside`). A page that was
+added is compared with blank paper outside what came to it. Undo says which pages it gave
+back their earlier state and which pages it took away (`UndoneEdit.lastPageIndex`,
+`pagesRemoved`, `pagesRemovedAt`), so that the app redraws those pages or lays them out
+afresh.
 
 ## Removing pages (`PageTree`, `PageRemoval`)
 
@@ -265,8 +428,9 @@ same, sample for sample. "One of ours" is not taken on trust from a name: a cand
 qualifies only if its dictionary says nothing beyond what this code writes and its data
 unpacks to exactly the bytes to be placed.
 
-**The state at the end of a page.** What is added behind the content of a page meets
-whatever that content left in force: a coordinate system that was scaled or flipped and
+**The state at the end of a page** (`ContentAppend`, shared with ticks and patches – see
+[Boxes to tick](#boxes-to-tick-boxfinder-pagefit-boxmark-formboxes)). What is added behind
+the content of a page meets whatever that content left in force: a coordinate system that was scaled or flipped and
 never set back (Chromium writes every page that way), a clipping area, a layer that was
 begun and not ended. `ContentEnd` reads the page's operators – without interpreting them –
 and reports what is still open: unclosed `q`, surplus `Q`, an unfinished text object, open
@@ -324,6 +488,97 @@ are only a pixel or two apart, so a picture passed where it was not, with little
 see the regression note in FEATURES.md → Sign.) The engine itself always works with the
 page's true size; desktop renderers draw true to size, which the cross-check confirms for
 the same pages.
+
+## Boxes to tick (`BoxFinder`, `PageFit`, `BoxMark`, `FormBoxes`)
+
+A tap with neither Select nor Sign switched on is a question: is there a box to tick here?
+`DocumentViewModel.onTap` → `lookForBox` answers it off the main thread and, if there is
+one, puts it on offer (`UiState.box`, a `BoxChoice`); nothing in the document changes until
+the button of the offer is pressed (`applyBox`). There are two kinds of box, and they have
+nothing in common but how they look.
+
+**A box that is a form field** is known to the engine. `FormBoxes` reads the widgets of
+button fields that are tick boxes or option buttons (not buttons to press; not fields the
+form hides) with where they are, whether they are on, whether the form locks them, and
+whether an option group must keep one chosen. `PdfSession.formBoxAt` finds the one at a
+point or nearest within reach; `setFormBox` changes it: the appearance state of every
+widget of the field, the field's value, the other options of a group, and – because some
+programs would otherwise go on showing the old value – it removes a second (XFA)
+description of the form. A widget that has no picture of itself ticked is given one. All of
+it is one incremental update, like every edit.
+
+**Any other box is a drawing**, and the app looks for it as the reader does. `lookAtPage`
+has the device's renderer draw the part of the page around the tap at six pixels to the
+point – just large enough to hold the largest box within reach of the finger – and hands the
+pixels to `BoxFinder`, which knows nothing about PDF or Android: a picture is an array of
+colours. In short (the file's header has the long version): changes of colour that run on
+straight become *bars*; four bars around a patch of paper may be a box; each candidate is
+measured (where its paper ends on each side, what colour the paper is, how its corners are
+rounded) and has to have corners, which a circle has not; of the boxes within reach, the one
+under the tap wins, then the nearest, and of two that lie inside one another the inner one.
+What is inside decides whether it counts as marked. The finder returns the *inside* of the
+box, a tenth of a point clear of its lines.
+
+Where a box found in the picture shares half its area with a field of the form, it *is*
+that field (many forms draw the outline on the page and put a field on top that draws only
+the tick). `findBox` settles that, and the refusals ("The form does not allow this box to be
+changed", and so on).
+
+**From the picture back to the file (`PageFit`).** The picture comes from a renderer that
+counts pages in whole points and either fits a page into them or draws it true to size
+(see [Putting a picture on a page](#putting-a-picture-on-a-page-contentend-imagestamp)). For
+a signature it is enough to look in both places. Here the direction is the other one – a
+place in the picture has to become a place in the file – and in the far corner of an A4 page
+the two readings are most of a point apart, a good part of a box. `PageFit.drawsFitted`
+finds out which it is, once per process, by rendering a page of 20.8 × 20.8 points with a
+black square on it and looking where the square ends; `PageFit.scale` is the arithmetic for
+both. `PlatformRasterizer.drawsPagesFitted` hands the answer to the view model, which uses
+it wherever picture and file meet (`sizeAsShown`, `lookAtPage`, the stand-ins below).
+
+**What is written for a drawn box (`BoxMark`, `ContentAppend`).** `PdfSession.tickBox`
+appends one small content stream that strokes a tick – two lines, black, round ends, in a
+square in the middle of the box – inside a marked-content section tagged `LSPTick`.
+`ContentAppend` is what `ImageStamp` used to do by itself and now shares: add a stream
+behind a page's content after closing whatever the content left open, in a stream of its
+own, so that what was added can be taken off the list again and leave the page in order.
+`PdfSession.clearBox` does one of two things. If there is a tick of this app in the box –
+recognised by being, operator for operator, what `BoxMark.tick` writes; the tag alone is not
+trusted – it is taken out again (`TICK_REMOVED`): its stream comes off the page's list, or,
+where an edit of the page's text has since written the content anew as one stream, exactly
+its operators are cut out of that. Otherwise a patch in the colour of the paper is appended
+(`COVERED`, tagged `LSPCover`), rounded as the box is.
+
+The patch is written as a path of **eight points** – every corner and the middle of every
+side – or, for a rounded box, four lines and four curves; never as `re` and never as four
+corners. PDFium draws a filled four-sided shape on whole pixels, up to a pixel larger than
+it is, which eats into the lines of the box; given the extra points it draws the shape where
+it is. And the patch the app asks for is a further tenth of a point inside what the finder
+reported (`DocumentViewModel.PATCH_CLEAR`), two tenths clear of the lines in all. Both
+numbers come out of measurements that are repeated on every run of the cross-check
+(TESTING.md → "What renderers make of a patch").
+
+**Verification** is the one for placed pictures: `BoxMark.tickPicture` and `coverPicture`
+give the save verifier what the page should show in the box, and Android's renderer is
+asked whether it does, and whether everything outside the box is as before. A tick under a
+form field that this device draws fails that check and is not kept (FEATURES.md → Tick
+boxes).
+
+**Showing form boxes where the renderer does not.** Up to Android 14 the renderer leaves
+form fields out, so a ticked box of a form would look empty. Where `AnnotationProbe` says
+so, `DocumentViewModel.boxStandIns` hands `PdfPagesView` what the form says about each box
+on a page – where, tick box or option, on or off, with or without an outline – and the view
+draws that on top of the page: a plain outline where the field would draw one, the app's
+tick or a dot. Where the renderer draws form fields, nothing is drawn by the app, and after
+a change every page in view is rendered again (`UiEvent.AllPagesChanged`), because a box may
+show on more than one. `PdfSession.otherAnnotationKinds(withoutTickBoxes = true)` is what
+the notice about content that cannot be shown goes by, so a form whose only fields are tick
+boxes opens without it.
+
+**The offer on the screen.** `MainActivity` shows the strip (`boxBar`: what the app takes
+the thing for, the button, ✕) above the tools; `PdfPagesView.setChosenBox` frames the box
+and `keepChosenBoxInView` scrolls just far enough that the strip does not cover it. How far
+a tap reaches is the view's to say, because it depends on the zoom: `tapReach` gives 14 dp
+in points of the page, between 3 and 18.
 
 ## The signature picture (`app`, package `sign`)
 
@@ -458,4 +713,6 @@ Deferred, but the seams exist: `PdfSession.findText` and `TextSelection` already
 highlights or comments would be a new module talking to `DocumentViewModel`; nothing in
 `pdfcore` would need to know about accounts or networking. The app currently requests **no
 permissions** and never goes online, and that should stay true unless a community feature is
-deliberately added.
+deliberately added. The link to Legacy Live Web in About does not change that: its address
+is handed to the device's browser (`MainActivity.openWebPage`), and the app makes no
+connection itself.

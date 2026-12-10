@@ -4,7 +4,9 @@ import android.app.Application
 import android.net.Uri
 import androidx.test.core.app.ApplicationProvider
 import io.github.legacylive88.simplepdfs.pdfcore.AnnotationKind
+import io.github.legacylive88.simplepdfs.pdfcore.MarkupInfo
 import io.github.legacylive88.simplepdfs.pdfcore.MarkupKind
+import io.github.legacylive88.simplepdfs.pdfcore.PdfPoint
 import io.github.legacylive88.simplepdfs.pdfcore.PdfSession
 import io.github.legacylive88.simplepdfs.pdfcore.Quad
 import kotlinx.coroutines.CoroutineScope
@@ -514,7 +516,8 @@ class DocumentViewModelTest {
         awaitMain("written back") { file.length() > original.size && !vm.state.value.working }
 
         assertEquals("the screen is told which page to draw again", 0, lastEvent<UiEvent.PageChanged>()!!.pageIndex)
-        assertTrue(messages().contains(R.string.msg_paragraph_saved))
+        // the new text is shorter by a line: what follows it came up (feature 13)
+        assertTrue(messages().contains(R.string.msg_paragraph_moved_up))
         // the renderer was pointed at the new file
         assertEquals(2, synchronized(rasterizers.log) { rasterizers.log.count { it.startsWith("open ") } })
         val saved = file.readBytes()
@@ -567,16 +570,102 @@ class DocumentViewModelTest {
     }
 
     @Test
-    fun aLongEditReportsThatTheTextWasShrunkOrOverflows() {
-        open("basic.pdf")
-        val p = locate(0, "follows")
-        vm.onDoubleTap(0, p[0], p[1])
-        awaitMain("editor requested") { lastEvent<UiEvent.EditParagraph>() != null }
+    fun aLongEditGoesOnToANewPageAndWhereNothingMayMoveItReportsThatTheTextOverflows() {
         val huge = (1..60).joinToString(" ") { "Sentence number $it keeps going." }
-        vm.saveParagraph(lastEvent<UiEvent.EditParagraph>()!!.paragraph, huge)
-        awaitMain("result") { lastEvent<UiEvent.ParagraphResult>() != null }
-        assertEquals(0, lastEvent<UiEvent.ParagraphResult>()!!.error)
-        assertTrue(messages().contains(R.string.msg_paragraph_saved_overflow))
+        fun saveHuge() {
+            val p = locate(0, "follows")
+            vm.onDoubleTap(0, p[0], p[1])
+            awaitMain("editor requested") { lastEvent<UiEvent.EditParagraph>() != null }
+            vm.saveParagraph(lastEvent<UiEvent.EditParagraph>()!!.paragraph, huge)
+            awaitMain("result") { lastEvent<UiEvent.ParagraphResult>() != null }
+            assertEquals(0, lastEvent<UiEvent.ParagraphResult>()!!.error)
+            idle()
+        }
+        // What no longer fits goes on to a page that is added for it (feature 13).
+        open("basic.pdf")
+        saveHuge()
+        val added = events.filterIsInstance<UiEvent.Counted>().singleOrNull()
+        assertEquals("${messages()}", R.plurals.msg_paragraph_pages_added, added?.text)
+        assertEquals(2 + added!!.quantity, vm.state.value.pageCount)
+        assertEquals(2 + added.quantity, inspect(file) { it.pageCount })
+
+        // Where the screen and the engine do not count the same pages (a damaged page list),
+        // nothing may move to another page: the paragraph is set smaller in the room it has,
+        // runs over what follows when even that is not enough, and the message says so.
+        rasterizers.pageLimit = 1
+        events.clear()
+        open("basic.pdf")
+        assertEquals(1, vm.state.value.pageCount)
+        saveHuge()
+        assertTrue("${messages()}", messages().contains(R.string.msg_paragraph_saved_overflow))
+        assertEquals(1, vm.state.value.pageCount)
+        assertEquals(2, inspect(file) { it.pageCount })
+    }
+
+    @Test
+    fun aHighlightStaysOnItsWordsWhenItsParagraphIsEditedAndGoesWithThemWhenTheyAreTakenOut() {
+        open("basic.pdf")
+        select(0, "Sales", "steadily")
+        vm.highlightSelection()
+        awaitMain("highlighted") { !vm.state.value.working && vm.state.value.markupVersion > 0 }
+        val highlighted = file.length()
+        val was = vm.markups(0).single()
+        /** The words of the saved file that the screen's highlight lies on: from the word its box begins on to the word it ends on. */
+        fun under(mark: MarkupInfo): String = inspect(file) { s ->
+            mark.quads.joinToString(" ") { box ->
+                val y = (box.top + box.bottom) / 2f
+                s.select(0, PdfPoint(box.left + 1f, y), PdfPoint(box.right - 1f, y))!!.text
+            }
+        }
+        /** The box is drawn round those words: it begins and ends where they do. */
+        fun assertRound(mark: MarkupInfo) = inspect(file) { s ->
+            val words = s.findText(0, "Sales grew steadily", ignoreCase = false).single().quads.single()
+            assertEquals(words.left, mark.quads.single().left, 0.6f)
+            assertEquals(words.right, mark.quads.single().right, 0.6f)
+        }
+        assertEquals("Sales grew steadily", under(was))
+        assertRound(was)
+
+        // Words are typed in front of them: they stand further along their line.
+        fun edit(change: (String) -> String) {
+            val seen = events.size
+            val p = locate(0, "paragraph")
+            vm.onDoubleTap(0, p[0], p[1])
+            awaitMain("editor requested") { events.drop(seen).any { it is UiEvent.EditParagraph } }
+            val paragraph = lastEvent<UiEvent.EditParagraph>()!!.paragraph
+            val text = change(paragraph.text)
+            assertTrue(paragraph.text, text != paragraph.text)
+            vm.saveParagraph(paragraph, text)
+            awaitMain("result") { events.drop(seen).any { it is UiEvent.ParagraphResult } }
+            assertEquals(0, lastEvent<UiEvent.ParagraphResult>()!!.error)
+            idle()
+        }
+        edit { it.replace("third quarter.", "third quarter of the year.") }
+        awaitMain("written back") { file.length() > highlighted }
+        val edited = file.length()
+        val now = vm.markups(0).single()
+        assertEquals("what the screen draws lies on the same words", "Sales grew steadily", under(now))
+        assertRound(now)
+        assertEquals(was.colorRgb, now.colorRgb)
+        assertTrue("further along the line: ${now.quads[0].left} from ${was.quads[0].left}", now.quads[0].left > was.quads[0].left + 20f)
+        inspect(file) { s ->
+            assertEquals("and the file says the same", now.quads.map { it.toString() }, s.markups(0).single().quads.map { it.toString() })
+        }
+
+        // The sentence they stand in is written anew without them: the highlight goes with them.
+        edit { it.replace("Sales grew steadily in every region, and the team", "The team") }
+        awaitMain("written back") { file.length() > edited }
+        assertEquals("nothing is left for the screen to draw", emptyList<MarkupInfo>(), vm.markups(0))
+        inspect(file) { s -> assertEquals(emptyList<MarkupInfo>(), s.markups(0)) }
+
+        // Undo brings the words back, and the highlight on them.
+        vm.undo()
+        awaitMain("undone") { file.length() == edited && !vm.state.value.working }
+        awaitMain("drawn again") { vm.markups(0).size == 1 }
+        assertEquals("Sales grew steadily", under(vm.markups(0).single()))
+        vm.undo()
+        awaitMain("undone") { file.length() == highlighted && !vm.state.value.working }
+        awaitMain("where it was") { vm.markups(0).singleOrNull()?.quads?.map { it.toString() } == was.quads.map { it.toString() } }
     }
 
     // --- saving over the same file ------------------------------------------------------------------

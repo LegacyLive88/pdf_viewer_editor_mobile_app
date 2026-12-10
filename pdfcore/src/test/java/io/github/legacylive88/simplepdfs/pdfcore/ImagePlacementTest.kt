@@ -598,8 +598,16 @@ class ImagePlacementTest : PdfTestBase() {
                 assertEquals("nothing is put in front of content that leaves nothing behind", streams.size + 1, after.size)
                 assertTrue(after.last().startsWith("q\n"))
             } else {
-                assertEquals("$label: one stream in front, one behind", streams.size + 2, after.size)
+                assertEquals("$label: one stream in front, two behind", streams.size + 3, after.size)
                 assertTrue("$label: the stream in front only puts states aside", after.first().replace("q\n", "").isEmpty())
+                // What closes the page's own content is kept apart from what is added, so that
+                // what was added can be taken away again and leave the page closed.
+                val closing = after[after.size - 2]
+                assertTrue(
+                    "$label: the first stream behind only closes what was open: $closing",
+                    closing.isNotEmpty() && closing.replace("ET\n", "").replace("EMC\n", "").replace("Q\n", "").isEmpty(),
+                )
+                assertTrue("$label: the last stream draws in a state of its own", after.last().startsWith("q\n") && after.last().endsWith("Q\n"))
             }
             assertEquals(streams, after.filter { it in streams })
 
@@ -984,17 +992,21 @@ class ImagePlacementTest : PdfTestBase() {
                 setItem(COSName.FT, tx)
                 setItem(COSName.AP, look(doc, "0.9 0.93 1 rg 0 0 200 20 re f"))
             }
+            // "Off" as PDF spells the state of a box that is not ticked. (The library's
+            // COSName.OFF is "OFF" in capitals, the key for layers that are switched off; this
+            // test used it for the box until version 1.2.0, and so did the code it tests.)
+            val off = COSName.getPDFName("Off")
             fun box(state: COSName) = COSDictionary().apply {
                 setItem(COSName.N, COSDictionary().apply {
-                    setItem(COSName.OFF, look(doc, "").getItem(COSName.N))
+                    setItem(off, look(doc, "").getItem(COSName.N))
                     setItem(yes, look(doc, "q 0 g 4 4 12 12 re f Q").getItem(COSName.N))
                 })
-            }.also { check(state == COSName.OFF || state == yes) }
+            }.also { check(state == off || state == yes) }
             field("a box that is not ticked", false) {
                 setItem(COSName.FT, btn)
-                setItem(COSName.V, COSName.OFF)
-                setItem(COSName.AS, COSName.OFF)
-                setItem(COSName.AP, box(COSName.OFF))
+                setItem(COSName.V, off)
+                setItem(COSName.AS, off)
+                setItem(COSName.AP, box(off))
             }
             field("a box that is ticked", true) {
                 setItem(COSName.FT, btn)
@@ -1179,10 +1191,12 @@ class ImagePlacementTest : PdfTestBase() {
         val image = signature()
         val first = s.placeImage(0, PdfPoint(420f, 700f), 150f, 70f, image)
 
-        // replace a paragraph: the whole content of the page is rewritten, picture included
+        // Replace a paragraph in the room it has: the whole content of the page is rewritten,
+        // picture included. (With what is below it moving, the picture would move as well –
+        // see FlowOverflowTest.aSignatureGoesDownWithTheTextAndOnToTheNextPage.)
         val paragraph = paragraphWith(s, 0, s.wordBoxes(0).first().first)
         val old = paragraph.text
-        val result = s.replaceParagraph(paragraph, "This paragraph was replaced on a page that had been signed.")
+        val result = s.replaceParagraph(paragraph, "This paragraph was replaced on a page that had been signed.", reflow = false)
         assertTrue(result.changed)
         assertTrue(s.pageTextContent(0).contains("replaced on a page that had been signed"))
         assertFalse(s.pageTextContent(0).contains(old))

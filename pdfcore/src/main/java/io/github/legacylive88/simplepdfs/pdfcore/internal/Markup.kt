@@ -61,12 +61,13 @@ internal object Markup {
      * text markup: form fields, notes, stamps, drawings… Links and pop-ups draw nothing, and
      * hidden or empty annotations cannot be seen anyway.
      */
-    fun otherAnnotationKinds(page: PDPage, into: MutableSet<AnnotationKind>) {
+    fun otherAnnotationKinds(page: PDPage, into: MutableSet<AnnotationKind>, withoutTickBoxes: Boolean = false) {
         val array = annotations(page) ?: return
         for (i in 0 until array.size()) {
             val dict = array.getObject(i) as? COSDictionary ?: continue
             val kind = otherKind(dict) ?: continue
             if (kind in into || !canBeSeen(dict)) continue
+            if (withoutTickBoxes && kind == AnnotationKind.FORM_FIELD && FormBoxes.isBox(dict)) continue
             into.add(kind)
         }
     }
@@ -171,7 +172,8 @@ internal object Markup {
             when (val value = node.getDictionaryObject(COSName.V)) {
                 null -> Unit
                 is COSString -> return value.bytes.isNotEmpty()
-                is COSName -> return value != COSName.OFF
+                // ("Off" as PDF writes it; the library's COSName.OFF is another name, in capitals)
+                is COSName -> return value.name != "Off"
                 is COSArray -> return value.size() > 0
                 else -> return true
             }
@@ -226,8 +228,24 @@ internal object Markup {
         }
     }
 
+    /** True for text markup of any kind: a highlight, an underline, a strike-out, a squiggly line. */
+    fun isTextMarkup(dict: COSDictionary): Boolean = kindOf(dict) != null
+
+    /**
+     * Gives text markup other boxes to cover ([quads], display space), and an appearance to
+     * match: the filled boxes of a highlight, or the line of an underline, a strike-out or a
+     * squiggly mark – in the mark's colour, where a viewer that draws such a mark from its
+     * boxes draws it. (What the mark looked like before was drawn for the boxes it had. Most
+     * viewers would draw a mark that has no appearance at all from its boxes, but not every
+     * one does, and not all alike; so it is not left without.)
+     */
+    fun requad(doc: PDDocument, annot: COSDictionary, geom: PageGeometry, quads: List<Quad>) {
+        applyQuads(doc, annot, geom, quads, kindOf(annot) ?: MarkupKind.HIGHLIGHT)
+        annot.setItem(COSName.M, COSString(pdfDate()))
+    }
+
     /** The annotation's quads in display space; falls back to `/Rect` when there are none. */
-    private fun displayQuads(dict: COSDictionary, geom: PageGeometry): List<Quad> {
+    fun displayQuads(dict: COSDictionary, geom: PageGeometry): List<Quad> {
         val out = ArrayList<Quad>()
         val u2d = geom.userToDisplay
         val qp = dict.getDictionaryObject(QUADPOINTS) as? COSArray
@@ -422,8 +440,56 @@ internal object Markup {
     /** Leftovers narrower than this fraction of the line height are dropped. */
     private const val SLIVER_RATIO = 0.4f
 
-    /** Writes `/QuadPoints`, `/Rect` and a matching appearance stream for [quads]. */
-    private fun applyQuads(doc: PDDocument, annot: COSDictionary, geom: PageGeometry, quads: List<Quad>) {
+    /** Where in a box the line of a mark is drawn, as a part of the box's height from its bottom, and how thick. */
+    private const val UNDERLINE_AT = 0.12
+    private const val STRIKE_AT = 0.45
+    private const val SQUIGGLE_AT = 0.06
+    private const val SQUIGGLE_HEIGHT = 0.09
+    private const val SQUIGGLE_STEP = 0.14
+    private const val LINE_WIDTH = 0.065
+    private const val MIN_LINE = 0.4
+
+    /**
+     * The line of an underline, a strike-out or a squiggly mark across one box, in the
+     * coordinates the page is written in (corners: start-top, end-top, end-bottom,
+     * start-bottom): just under the baseline, through the middle of the small letters, or a
+     * zigzag under the baseline. It runs the way the box does, on a turned page too.
+     */
+    private fun line(out: StringBuilder, kind: MarkupKind, x: DoubleArray, y: DoubleArray) {
+        val height = Math.hypot(x[0] - x[3], y[0] - y[3])
+        if (height <= 0.0) return
+        val up = when (kind) {
+            MarkupKind.STRIKEOUT -> STRIKE_AT
+            MarkupKind.SQUIGGLY -> SQUIGGLE_AT
+            else -> UNDERLINE_AT
+        }
+        val ax = x[3] + (x[0] - x[3]) * up
+        val ay = y[3] + (y[0] - y[3]) * up
+        val bx = x[2] + (x[1] - x[2]) * up
+        val by = y[2] + (y[1] - y[2]) * up
+        out.append(num(max(MIN_LINE, LINE_WIDTH * height))).append(" w\n")
+        out.append(num(ax)).append(' ').append(num(ay)).append(" m ")
+        if (kind == MarkupKind.SQUIGGLY) {
+            val steps = max(2, Math.round(Math.hypot(bx - ax, by - ay) / (SQUIGGLE_STEP * height)).toInt())
+            // up from the line and back to it, by a part of the height of the box, the way its side runs
+            val nx = (x[0] - x[3]) * SQUIGGLE_HEIGHT
+            val ny = (y[0] - y[3]) * SQUIGGLE_HEIGHT
+            for (i in 1..steps) {
+                val t = i.toDouble() / steps
+                val lift = if (i % 2 == 1) 1.0 else 0.0
+                out.append(num(ax + (bx - ax) * t + nx * lift)).append(' ').append(num(ay + (by - ay) * t + ny * lift)).append(" l ")
+            }
+            out.append("S\n")
+        } else {
+            out.append(num(bx)).append(' ').append(num(by)).append(" l S\n")
+        }
+    }
+
+    /**
+     * Writes `/QuadPoints`, `/Rect` and a matching appearance stream for [quads]: the boxes
+     * filled for a highlight, a line across each for another [kind] of mark.
+     */
+    private fun applyQuads(doc: PDDocument, annot: COSDictionary, geom: PageGeometry, quads: List<Quad>, kind: MarkupKind = MarkupKind.HIGHLIGHT) {
         val d2u = geom.displayToUser
         val qp = COSArray()
         var minX = Double.MAX_VALUE
@@ -431,6 +497,7 @@ internal object Markup {
         var maxX = -Double.MAX_VALUE
         var maxY = -Double.MAX_VALUE
         val path = StringBuilder()
+        val lines = StringBuilder()
         for (q in quads) {
             // display corners: 1 start-top, 2 end-top, 3 end-bottom, 4 start-bottom
             val dx = floatArrayOf(q.x1, q.x2, q.x3, q.x4)
@@ -450,6 +517,7 @@ internal object Markup {
                 .append(num(ux[1])).append(' ').append(num(uy[1])).append(" l ")
                 .append(num(ux[2])).append(' ').append(num(uy[2])).append(" l ")
                 .append(num(ux[3])).append(' ').append(num(uy[3])).append(" l h\n")
+            if (kind != MarkupKind.HIGHLIGHT) line(lines, kind, ux, uy)
         }
         annot.setItem(QUADPOINTS, qp)
         val rect = COSArray()
@@ -459,14 +527,22 @@ internal object Markup {
         rect.add(COSFloat(round3(maxY)))
         annot.setItem(COSName.RECT, rect)
 
-        // Appearance: every box in ONE path with a single fill, so boxes of neighbouring lines
-        // that overlap a little do not show up as darker bands.
-        val rgb = (annot.getDictionaryObject(COSName.C) as? COSArray)
-        val r = (rgb?.getObject(0) as? COSNumber)?.floatValue() ?: 1f
-        val g = (rgb?.getObject(1) as? COSNumber)?.floatValue() ?: 1f
-        val b = (rgb?.getObject(2) as? COSNumber)?.floatValue() ?: 0f
         val opacity = (annot.getDictionaryObject(CA) as? COSNumber)?.floatValue() ?: 1f
-        val content = "/GS gs\n${num(r.toDouble())} ${num(g.toDouble())} ${num(b.toDouble())} rg\n${path}f\n"
+        val content = if (kind == MarkupKind.HIGHLIGHT) {
+            // Every box in ONE path with a single fill, so boxes of neighbouring lines that
+            // overlap a little do not show up as darker bands.
+            val rgb = (annot.getDictionaryObject(COSName.C) as? COSArray)
+            val r = (rgb?.getObject(0) as? COSNumber)?.floatValue() ?: 1f
+            val g = (rgb?.getObject(1) as? COSNumber)?.floatValue() ?: 1f
+            val b = (rgb?.getObject(2) as? COSNumber)?.floatValue() ?: 0f
+            "/GS gs\n${num(r.toDouble())} ${num(g.toDouble())} ${num(b.toDouble())} rg\n${path}f\n"
+        } else {
+            val rgb = colorOf(annot, kind)
+            val r = ((rgb shr 16) and 0xFF) / 255.0
+            val g = ((rgb shr 8) and 0xFF) / 255.0
+            val b = (rgb and 0xFF) / 255.0
+            "/GS gs\n${num(r)} ${num(g)} ${num(b)} RG\n$lines"
+        }
 
         val stream: COSStream = doc.document.createCOSStream()
         stream.setItem(COSName.TYPE, COSName.XOBJECT)
@@ -475,7 +551,8 @@ internal object Markup {
         stream.setItem(COSName.BBOX, rect.copyNumbers())
         val gs = COSDictionary()
         gs.setItem(COSName.TYPE, COSName.EXT_G_STATE)
-        gs.setItem(BM, COSName.getPDFName("Multiply"))
+        // (a highlight lets the text under it show through; a line is drawn as it is)
+        gs.setItem(BM, COSName.getPDFName(if (kind == MarkupKind.HIGHLIGHT) "Multiply" else "Normal"))
         gs.setItem(CA, COSFloat(opacity))
         gs.setItem(CA_NS, COSFloat(opacity))
         gs.setItem(AIS, com.tom_roush.pdfbox.cos.COSBoolean.FALSE)

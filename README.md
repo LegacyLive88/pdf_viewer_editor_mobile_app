@@ -4,7 +4,8 @@ A simple, free PDF app for Android that views PDFs and has a few tricks up its s
 
 It is a **native Android app** (Kotlin) – not a web page in a wrapper. Pages are drawn by
 Android's own PDF renderer; text selection, highlighting and paragraph editing are done by an
-engine module in this repository. It asks for no permissions and never goes online.
+engine module in this repository. It asks for no permissions and never goes online (the one
+web link it has, in *About*, opens in your browser).
 
 ## What it does
 
@@ -21,8 +22,10 @@ engine module in this repository. It asks for no permissions and never goes onli
 | 9 | **Add a PDF after this page** | In the menu; puts all pages of another PDF behind the page named in the title bar |
 | 10 | **Only some pages** | Save copy and Share ask "all pages, or from page … to page …" |
 | 11 | **Sign** | Choose a picture of your signature once; then tap *Sign* and tap the page wherever it should go, as often as needed. *Smaller* and *Larger* fit it to its line |
+| 12 | **Tick boxes** | With Select and Sign off, tap a box: the app offers to *Tick* it, or to *Clear* it if there is something in it. Works for the boxes of fillable forms and for boxes that are only printed or scanned |
+| 13 | **Text moves with an edited paragraph** | When an edited paragraph gets longer or shorter, what is below it moves down or up; what no longer fits on the page goes on to the next page, or to a page that is added for it |
 
-Every change (5 to 9, and 11) is **saved instantly over the same file**. Highlights are standard PDF
+Every change (5 to 9, 11 and 12) is **saved instantly over the same file**. Highlights are standard PDF
 annotations, so other PDF apps show them too. Paragraph edits really replace the text in the
 PDF – the old text is no longer part of the page, it is not just covered up.
 
@@ -33,6 +36,15 @@ PDF – the old text is no longer part of the page, it is not just covered up.
   New), because a PDF's own fonts usually contain only the characters already in the document.
   Size, colour, alignment and line spacing are kept; mixed bold/italic *inside* a paragraph is
   not.
+- **A paragraph that gets longer pushes down what is under it**, as in a word processor, and
+  what then no longer fits on the page goes on to the next page – or to a new page, where the
+  next one begins something else. Highlights, links, signatures and form fields go along
+  with the text they are on. Where nothing can be moved – a running head, a full column, a
+  frame or table cell, a page in columns at its foot – the paragraph is set in smaller type
+  in the room it has (down to 60 %), and the app says why.
+- **Text is not pulled back from the next page** when a paragraph gets shorter: what is
+  below it on its own page comes up, and the page then ends higher. A page that is added
+  has no running head or page number, and printed page numbers are not changed.
 - **Double tap edits, so it does not zoom.** Pinch with two fingers.
 - **Whole words are selected**, and a tap near text counts as a tap on it.
 - **Scanned pages** have no text to select or edit unless they carry an OCR text layer; that
@@ -44,7 +56,8 @@ PDF – the old text is no longer part of the page, it is not just covered up.
 - **Stamps, notes and form entries.** Android's built-in renderer does not draw stamps,
   sticky notes or drawings that were added on top of a page, and before Android 15 it does not
   draw what was typed into form fields either. The app tells you when a PDF contains something
-  it cannot show. Highlights, underlines and strike-outs are always shown.
+  it cannot show. Highlights, underlines and strike-outs are always shown, and so are the
+  tick boxes and option buttons of a form.
 - **Saving is instant; Undo is the way back.** It covers the changes made since the document
   was opened, one at a time, and puts the file back exactly as it was. There is no redo.
 - **Your own file keeps its history; what you hand on does not.** Changes are added to the
@@ -66,6 +79,14 @@ PDF – the old text is no longer part of the page, it is not just covered up.
 - **Signing under a stamp or a filled-in form field.** Other PDF apps draw those on top of
   the page, and so on top of a signature. The app warns when it places a signature under
   something it cannot show itself, and does not place one that would not be visible.
+- **A tap on a box offers; the button does.** Nothing changes until *Tick* or *Clear* is
+  pressed, and the strip says what the app takes the thing for – it finds printed boxes by
+  looking at the page, and can be wrong.
+- **Clearing a box that came ticked covers the mark; it does not remove it.** A tick the app
+  drew itself comes off again without a trace. A mark that was printed or scanned with the
+  document is covered with a patch in the colour of the paper and is still in the file
+  underneath – the app says so when it does it. In a fillable form, ticking and clearing
+  change the form itself, as any form-filling program does.
 
 The reasoning behind each of these is in [docs/FEATURES.md](docs/FEATURES.md).
 
@@ -101,7 +122,9 @@ Needs JDK 21 and the Android SDK (platform 36). Everything else is downloaded by
 app/        the Android app: screen, page view, document handling
 pdfcore/    the PDF engine (no UI): text, selection, highlights, paragraph editing, pages,
             pictures on pages, saving, clean copies
-tools/      fixture generator and the cross-validation script used by the tests
+tools/      fixture generator, the cross-validation script used by the tests, the
+            script that draws the pictures the box finder is tested on, and the check that
+            a new release installs over the previous one (upgrade-check.sh)
 docs/       documentation
 ```
 
@@ -132,3 +155,8 @@ Asked for afterwards (version 1.1): an Undo button, deleting the current page, a
 after the current page, saving or sharing only pages X to Y, a signature image that is placed
 by tapping the page, and removing the zoom buttons of feature 4 in favour of the pinch
 gesture.
+
+Asked for after that (version 1.2): the link to Legacy Live Web at the end
+of *About*, ticking and clearing boxes with a tap, and moving the text below an edited
+paragraph down or up as the paragraph grows or shrinks – on to the next page, or a page that
+is added, when it no longer fits (docs/FEATURES.md → 13).

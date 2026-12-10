@@ -19,6 +19,12 @@ internal class PageText(
     @JvmField val contexts: List<StreamContext>,
     @JvmField val endState: EndState,
     @JvmField val layout: PageLayout,
+    /** What the page draws besides text, in the order it is drawn. */
+    @JvmField val graphics: List<Graphic> = emptyList(),
+    /** The blocks of content that earlier edits moved. */
+    @JvmField val flows: List<FlowBlock> = emptyList(),
+    /** Why parts of this page cannot be moved about, if they cannot. */
+    @JvmField val immovable: String? = null,
 ) {
     val hasText: Boolean get() = layout.ordered.isNotEmpty()
 
@@ -269,8 +275,13 @@ internal class PageText(
             val geom = PageGeometry.of(page)
             val extractor = GlyphExtractor(page, geom)
             extractor.run()
-            val layout = LayoutAnalyzer.analyze(extractor.glyphs, geom)
-            return PageText(pageIndex, revision, geom, extractor.glyphs, extractor.contexts, extractor.endState, layout)
+            // Read in the order the content was written in, wherever parts of it are drawn now.
+            val written = if (extractor.flows.isEmpty()) extractor.glyphs else extractor.glyphs.sortedBy { it.rank }
+            val layout = LayoutAnalyzer.analyze(written, geom)
+            return PageText(
+                pageIndex, revision, geom, extractor.glyphs, extractor.contexts, extractor.endState, layout,
+                extractor.graphics, extractor.flows, extractor.immovable,
+            )
         }
     }
 }

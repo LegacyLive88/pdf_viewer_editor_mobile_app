@@ -110,10 +110,23 @@ abstract class PdfTestBase {
      *
      * @param mustContain per page index: strings an independent text extractor must find
      * @param mustNotContain per page index: strings that must be gone
+     * @param textGone per page index: strings of which the page must hold one occurrence fewer
+     *   than the same page of the original – for text that repeats itself, of which "gone"
+     *   cannot be asked
+     * @param textCome per page index: strings of which the page must hold one occurrence more
+     *   than the same page of the original, or just one where the page is one of [newPages]
      * @param highlights expected highlight boxes as `page:left,top,right,bottom` in display space
      * @param untouchedPrefixOf if set, the artifact must start with exactly this file's bytes
      * @param changedAreas `page:left,top,right,bottom` boxes (display space) where an edit put or
      *   removed text; rendered, the page must be identical to the original everywhere else
+     * @param movedAreas `page:left,top,right,bottom:down` boxes (display space, as the page was)
+     *   whose content an edit moved down by `down` points (up when negative): rendered, the
+     *   box must look at its new place as it looked at its old one
+     * @param carriedAreas `page:left,top,right,bottom:to:dx,dy` boxes (display space, as the page
+     *   was) whose content an edit took to page `to`, where it stands moved by `dx`, `dy` from
+     *   where it stood on its own page: rendered, it must look there as it looked here
+     * @param newPages pages an edit added to the document: rendered, they must show nothing
+     *   but what [carriedAreas] and [changedAreas] put on them
      * @param unchangedPages pages that must render identically to the original
      * @param samePages page of this file to the page of the earlier document it must look like,
      *   for pages that moved; the earlier document is [comparedWith], or [untouchedPrefixOf]
@@ -132,10 +145,18 @@ abstract class PdfTestBase {
      * @param layers for layers, by name: whether the layer is shown when the document is opened
      * @param attachments the names of the files attached to the document
      * @param tagged whether the document carries a structure for screen readers
+     * @param formValues for tick boxes and option groups of the form, by name: the state the
+     *   field must be in ("Off", or the name of what is ticked or chosen)
      * @param pictures pictures that were put on pages since the earlier document, in the order
      *   they were placed and with nothing else done in between: the cross check cuts the file
      *   back to what it was before and after each of them, and the later page must look like
      *   the earlier one with the picture on it
+     * @param outlines boxes whose inside was covered: the cross check has every renderer draw
+     *   their lines before and after, and they must not have got lighter
+     * @param marked what is marked on the pages and has to be on its words: "page|kind|left,top,
+     *   right,bottom|words", the kind being that of the annotation ("Highlight", "Underline",
+     *   "StrikeOut", "Squiggly", "Link"). The cross check has two other programs find an
+     *   annotation of that kind with a box at that place, and read the words in the box
      */
     protected fun publish(
         label: String,
@@ -143,10 +164,15 @@ abstract class PdfTestBase {
         pages: Int,
         mustContain: Map<Int, List<String>> = emptyMap(),
         mustNotContain: Map<Int, List<String>> = emptyMap(),
+        textGone: Map<Int, List<String>> = emptyMap(),
+        textCome: Map<Int, List<String>> = emptyMap(),
         highlights: List<String> = emptyList(),
         highlightCount: Map<Int, Int> = emptyMap(),
         untouchedPrefixOf: File? = null,
         changedAreas: List<String> = emptyList(),
+        movedAreas: List<String> = emptyList(),
+        carriedAreas: List<String> = emptyList(),
+        newPages: List<Int> = emptyList(),
         unchangedPages: List<Int> = emptyList(),
         samePages: Map<Int, Int> = emptyMap(),
         comparedWith: File? = null,
@@ -162,6 +188,9 @@ abstract class PdfTestBase {
         attachments: List<String>? = null,
         tagged: Boolean? = null,
         pictures: List<Shown> = emptyList(),
+        formValues: Map<String, String>? = null,
+        outlines: List<Outline> = emptyList(),
+        marked: List<String> = emptyList(),
     ) {
         val dir = artifactDir()
         val target = File(dir, "$label.pdf")
@@ -193,9 +222,14 @@ abstract class PdfTestBase {
             append("{\"file\":\"${esc(target.name)}\",\"pages\":$pages")
             append(",\"must_contain\":${mapJson(mustContain)}")
             append(",\"must_not_contain\":${mapJson(mustNotContain)}")
+            if (textGone.isNotEmpty()) append(",\"text_gone\":${mapJson(textGone)}")
+            if (textCome.isNotEmpty()) append(",\"text_come\":${mapJson(textCome)}")
             append(",\"highlights\":" + highlights.joinToString(",", "[", "]") { "\"${esc(it)}\"" })
             append(",\"highlight_count\":" + highlightCount.entries.joinToString(",", "{", "}") { "\"${it.key}\":${it.value}" })
             append(",\"changed_areas\":" + changedAreas.joinToString(",", "[", "]") { "\"${esc(it)}\"" })
+            if (movedAreas.isNotEmpty()) append(",\"moved_areas\":" + movedAreas.joinToString(",", "[", "]") { "\"${esc(it)}\"" })
+            if (carriedAreas.isNotEmpty()) append(",\"carried_areas\":" + carriedAreas.joinToString(",", "[", "]") { "\"${esc(it)}\"" })
+            if (newPages.isNotEmpty()) append(",\"new_pages\":" + newPages.joinToString(",", "[", "]"))
             append(",\"unchanged_pages\":" + unchangedPages.joinToString(",", "[", "]"))
             if (untouchedPrefixOf != null) append(",\"original\":\"${esc("$label.original.pdf")}\"")
             if (comparedWith != null) append(",\"reference\":\"${esc("$label.reference.pdf")}\"")
@@ -210,10 +244,14 @@ abstract class PdfTestBase {
             if (links != null) append(",\"links\":${strings(links)}")
             if (fields != null) append(",\"fields\":${strings(fields)}")
             if (absent.isNotEmpty()) append(",\"absent\":${strings(absent)}")
+            if (marked.isNotEmpty()) append(",\"marked\":${strings(marked)}")
             if (singleRevision) append(",\"single_revision\":true")
             if (layers != null) append(",\"layers\":" + layers.entries.joinToString(",", "{", "}") { "\"${esc(it.key)}\":${it.value}" })
             if (attachments != null) append(",\"attachments\":${strings(attachments)}")
             if (tagged != null) append(",\"tagged\":$tagged")
+            if (formValues != null) {
+                append(",\"form_values\":" + formValues.entries.joinToString(",", "{", "}") { "\"${esc(it.key)}\":\"${esc(it.value)}\"" })
+            }
             if (pictures.isNotEmpty()) {
                 val files = IdentityHashMap<StampImage, String>()
                 append(",\"pictures\":" + pictures.joinToString(",", "[", "]") { shown ->
@@ -223,11 +261,20 @@ abstract class PdfTestBase {
                     "{\"page\":${shown.page},\"box\":[${quadBox(shown.box)}],\"file\":\"${esc(name)}\"}"
                 })
             }
+            if (outlines.isNotEmpty()) {
+                append(",\"outlines\":" + outlines.joinToString(",", "[", "]") { "{\"page\":${it.page},\"box\":[${quadBox(it.box)}],\"line\":${it.line}}" })
+            }
             append("}")
         }
         File(dir, "$label.json").writeText(json)
         expectations.add(json)
     }
+
+    /**
+     * A box drawn on a page whose lines must be as dark after an edit as they were before:
+     * the rectangle its lines run along (display space) and how wide they are, in points.
+     */
+    protected class Outline(val page: Int, val box: Quad, val line: Float)
 
     /** A picture that was put on a page: where it is, in display space. */
     protected class Shown(val page: Int, val box: Quad, val image: StampImage)
@@ -426,6 +473,19 @@ abstract class PdfTestBase {
     protected fun paragraphWith(session: PdfSession, page: Int, word: String, occurrence: Int = 0): ParagraphInfo =
         session.paragraphAt(page, pointOf(session, page, word, occurrence))
             ?: throw AssertionError("no paragraph at '$word'")
+
+    /** Word boxes of everything except the paragraphs whose text starts with one of [except]. */
+    protected fun otherWords(s: PdfSession, page: Int, vararg except: String): List<Pair<String, Quad>> {
+        val out = ArrayList<Pair<String, Quad>>()
+        val found = HashSet<String>()
+        for ((w, q) in s.wordBoxes(page)) {
+            val info = s.paragraphAt(page, PdfPoint((q.left + q.right) / 2, (q.top + q.bottom) / 2))
+            val prefix = except.firstOrNull { info != null && info.text.startsWith(it) }
+            if (prefix != null) found.add(prefix) else out.add(w to q)
+        }
+        for (e in except) org.junit.Assert.assertTrue("no paragraph starts with '$e' on page $page: ${s.paragraphTexts(page)}", e in found)
+        return out
+    }
 
     /** The line boxes of paragraphs as `page:left,top,right,bottom` strings, for [publish]. */
     protected fun areasOf(vararg paragraphs: ParagraphInfo): List<String> =

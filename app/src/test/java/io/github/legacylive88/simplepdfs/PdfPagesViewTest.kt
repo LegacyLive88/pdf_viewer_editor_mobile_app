@@ -21,6 +21,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 import java.time.Duration
 
 /** Layout, scrolling, pinch zooming (feature 4) and tap reporting of the page view. */
@@ -36,11 +37,15 @@ class PdfPagesViewTest {
         override fun pageSize(pageIndex: Int): FloatArray = sizes[pageIndex]
         override fun render(pageIndex: Int, bitmap: Bitmap, scale: Float, offsetX: Float, offsetY: Float, done: (Boolean) -> Unit): PdfPagesView.Cancellable {
             requests.add("page=$pageIndex ${bitmap.width}x${bitmap.height} scale=%.3f off=%.0f,%.0f".format(scale, offsetX, offsetY))
+            // white paper, as a renderer delivers it
+            bitmap.eraseColor(android.graphics.Color.WHITE)
             val entry = Pair(bitmap, done)
             pending.add(entry)
             return PdfPagesView.Cancellable { pending.remove(entry) }
         }
         override fun markups(pageIndex: Int): List<MarkupInfo> = emptyList()
+        var standIns: Map<Int, List<PdfPagesView.BoxStandIn>> = emptyMap()
+        override fun boxStandIns(pageIndex: Int): List<PdfPagesView.BoxStandIn> = standIns[pageIndex] ?: emptyList()
         fun deliver() {
             val copy = ArrayList(pending)
             pending.clear()
@@ -76,8 +81,14 @@ class PdfPagesViewTest {
     }
 
     private fun draw() {
+        picture()
+    }
+
+    /** What the view shows, pixel for pixel. */
+    private fun picture(): Bitmap {
         val bitmap = Bitmap.createBitmap(360, 640, Bitmap.Config.ARGB_8888)
         view.draw(Canvas(bitmap))
+        return bitmap
     }
 
     private fun idle(ms: Long = 0) {
@@ -350,6 +361,197 @@ class PdfPagesViewTest {
     }
 
     @Test
+    fun whenEveryPageMayHaveChangedEveryPageInViewIsRenderedAgain() {
+        draw(); source.deliver(); source.requests.clear()
+        draw()
+        assertTrue(source.requests.isEmpty())
+        // (a box of a form that shows on several pages was ticked)
+        view.invalidateAllPages()
+        draw()
+        assertEquals(
+            listOf("page=0 348x450 scale=0.569 off=0,0", "page=1 348x450 scale=0.569 off=0,0", "page=2 348x450 scale=0.569 off=0,0"),
+            source.requests,
+        )
+        // also while pictures are still being made: those are given up and asked for again
+        view.invalidateAllPages()
+        draw()
+        assertEquals(6, source.requests.size)
+        assertEquals("only the newest three are still wanted", 3, source.pending.size)
+        source.deliver()
+        draw()
+        assertEquals(6, source.requests.size)
+        // pages that come into view later are fresh as well
+        view.scrollToPage(4)
+        draw()
+        assertTrue(source.requests.any { it.startsWith("page=4 ") })
+    }
+
+    @Test
+    fun howFarAFingerReachesOnThePageDependsOnHowLargeThePageIsOnTheScreen() {
+        // 612 points across 348 pixels: a fingertip of 14 pixels covers 24 points – more than is ever taken to be meant
+        assertEquals(PdfPagesView.MAX_TAP_REACH, view.tapReach(0), 0.001f)
+        // magnified, it covers less of the page
+        repeat(3) { pinch(180f, 320f, 180f, 340f) }
+        assertTrue(view.zoom > 3f)
+        assertEquals(14f / (scale * view.zoom), view.tapReach(0), 0.01f)
+        assertTrue(view.tapReach(0) < 9f)
+        // and never so little that a box has to be hit to the point
+        repeat(12) { pinch(180f, 320f, 180f, 340f) }
+        assertEquals(PdfPagesView.MAX_ZOOM, view.zoom, 0.001f)
+        assertEquals(14f / (scale * 8f), view.tapReach(0), 0.01f)
+        source.sizes[1] = floatArrayOf(100f, 140f)
+        view.onPageSizesChanged()
+        assertEquals("a small page, magnified", PdfPagesView.MIN_TAP_REACH, view.tapReach(1), 0.001f)
+        // pages that are not there
+        assertEquals(PdfPagesView.MIN_TAP_REACH, view.tapReach(-1), 0.001f)
+        assertEquals(PdfPagesView.MIN_TAP_REACH, view.tapReach(5), 0.001f)
+    }
+
+    /** A view with one small page, so that a box of 13 points is 45 pixels on the screen. */
+    private fun smallPage(): Float {
+        source = Source(listOf(floatArrayOf(100f, 140f)))
+        view.setSource(source)
+        draw(); source.deliver()
+        return 348f / 100f
+    }
+
+    /** Whether something black is drawn at a place of the screen (a place nothing is drawn at is not dark, it is not there). */
+    private fun dark(bitmap: Bitmap, x: Float, y: Float): Boolean {
+        val p = bitmap.getPixel(x.toInt(), y.toInt())
+        return (p ushr 24) == 0xFF && ((p shr 16) and 0xFF) + ((p shr 8) and 0xFF) + (p and 0xFF) < 3 * 100
+    }
+
+    private fun white(bitmap: Bitmap, x: Float, y: Float): Boolean = bitmap.getPixel(x.toInt(), y.toInt()) == 0xFFFFFFFF.toInt()
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE) // really draws, so that the picture can be looked at
+    fun whatStandsInForTheBoxesOfAFormIsDrawnOnThePage() {
+        val k = smallPage()
+        // a ticked box with its outline, a chosen option, an empty box with its outline, and a ticked box whose outline the page has
+        source.standIns = mapOf(
+            0 to listOf(
+                PdfPagesView.BoxStandIn(20f, 20f, 33f, 33f, checked = true, round = false, framed = true),
+                PdfPagesView.BoxStandIn(50f, 20f, 63f, 33f, checked = true, round = true, framed = true),
+                PdfPagesView.BoxStandIn(20f, 50f, 33f, 63f, checked = false, round = false, framed = true),
+                PdfPagesView.BoxStandIn(50f, 50f, 63f, 63f, checked = true, round = false, framed = false),
+            ),
+        )
+        view.onMarkupsChanged()
+        val shown = picture()
+        fun at(x: Float, y: Float) = view.pageToScreen(0, x, y)
+
+        // the ticked box: its outline, and the tick where its two strokes meet (0.40, 0.75 of the square)
+        at(26.5f, 20.4f).let { assertTrue("the outline at the top", dark(shown, it[0], it[1])) }
+        at(20.4f, 26.5f).let { assertTrue("the outline at the left", dark(shown, it[0], it[1])) }
+        at(20f + 0.40f * 13f, 20f + 0.75f * 13f).let { assertTrue("the tick", dark(shown, it[0], it[1])) }
+        at(20f + 0.81f * 13f, 20f + 0.24f * 13f).let { assertTrue("the end of its long stroke", dark(shown, it[0], it[1])) }
+        at(30.5f, 30.5f).let { assertTrue("paper beside the tick", white(shown, it[0], it[1])) }
+        at(17f, 26.5f).let { assertTrue("paper outside the box", white(shown, it[0], it[1])) }
+
+        // the option: a ring with a dot in it, and nothing in the corners of its square
+        at(56.5f, 26.5f).let { assertTrue("the dot", dark(shown, it[0], it[1])) }
+        at(56.5f, 20.4f).let { assertTrue("the ring at the top", dark(shown, it[0], it[1])) }
+        at(50.6f, 20.6f).let { assertTrue("no corner: it is round", white(shown, it[0], it[1])) }
+        at(56.5f, 23f).let { assertTrue("paper between ring and dot", white(shown, it[0], it[1])) }
+
+        // the empty box: its outline and nothing in it
+        at(26.5f, 50.4f).let { assertTrue("the outline of the empty box", dark(shown, it[0], it[1])) }
+        at(20f + 0.40f * 13f, 50f + 0.75f * 13f).let { assertTrue("no tick in it", white(shown, it[0], it[1])) }
+
+        // the box whose outline is on the page: a tick and no outline
+        at(50f + 0.40f * 13f, 50f + 0.75f * 13f).let { assertTrue("the tick", dark(shown, it[0], it[1])) }
+        at(56.5f, 50.4f).let { assertTrue("no outline is added", white(shown, it[0], it[1])) }
+
+        // when the form says otherwise, that is what is drawn
+        source.standIns = emptyMap()
+        view.onMarkupsChanged()
+        val cleared = picture()
+        at(20f + 0.40f * 13f, 20f + 0.75f * 13f).let { assertTrue(white(cleared, it[0], it[1])) }
+        at(26.5f, 20.4f).let { assertTrue(white(cleared, it[0], it[1])) }
+        assertTrue(k > 3f)
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE) // really draws, so that the picture can be looked at
+    fun theBoxThatIsOnOfferIsMarkedAndTheMarkGoesWithIt() {
+        val k = smallPage()
+        val before = picture()
+        // the inside of a box at 20…32 points: the mark goes around it, a little outside
+        view.setChosenBox(0, 20f, 20f, 32f, 32f)
+        val marked = picture()
+        val grow = maxOf(3f, 1.5f * k)
+        val top = view.pageToScreen(0, 26f, 20f)
+        val middle = view.pageToScreen(0, 26f, 26f)
+        val far = view.pageToScreen(0, 60f, 60f)
+        fun colour(b: Bitmap, x: Float, y: Float) = b.getPixel(x.toInt(), y.toInt()).also { assertEquals("something is drawn there", 0xFF, it ushr 24) } and 0xFFFFFF
+        assertEquals("paper before", 0xFFFFFF, colour(before, top[0], top[1] - grow))
+        assertTrue("a line around the box", colour(marked, top[0], top[1] - grow) != 0xFFFFFF)
+        assertTrue("the box itself is tinted, not hidden", colour(marked, middle[0], middle[1]) != 0xFFFFFF && !dark(marked, middle[0], middle[1]))
+        assertEquals("nothing elsewhere", 0xFFFFFF, colour(marked, far[0], far[1]))
+
+        // another box is offered: the mark moves
+        view.setChosenBox(0, 54f, 54f, 66f, 66f)
+        val moved = picture()
+        assertEquals(0xFFFFFF, colour(moved, middle[0], middle[1]))
+        assertTrue(colour(moved, far[0], far[1]) != 0xFFFFFF)
+        // the offer is over
+        view.setChosenBox(-1, 0f, 0f, 0f, 0f)
+        val gone = picture()
+        assertEquals(0xFFFFFF, colour(gone, far[0], far[1]))
+        // a mark does not outlive its document
+        view.setChosenBox(0, 20f, 20f, 32f, 32f)
+        view.setSource(source)
+        draw(); source.deliver()
+        assertEquals(0xFFFFFF, colour(picture(), middle[0], middle[1]))
+    }
+
+    @Test
+    fun aBoxOnOfferIsNotLeftUnderTheStripThatOffersIt() {
+        // Page 2 begins 466 pixels down. A box on it 250 to 262 points down its page is on
+        // the screen at about 608 to 615: in view, just above the lower edge (640).
+        val before = view.pageToScreen(1, 100f, 262f)[1]
+        assertTrue(before > 600f && before < 640f)
+        view.setChosenBox(1, 100f, 250f, 112f, 262f)
+        assertEquals("it is in view: nothing moves", before, view.pageToScreen(1, 100f, 262f)[1], 0.01f)
+
+        // The strip with the offer comes up over the lowest 90 pixels.
+        view.setContentInsets(0, 90)
+        val bottom = view.pageToScreen(1, 100f, 262f)[1]
+        assertTrue("the box is above the strip, with its mark and a little air: $bottom", bottom <= 640f - 90f - 9f + 0.01f)
+        assertTrue("and no further up than that takes: $bottom", bottom >= 640f - 90f - 12f)
+        val left = view.pageToScreen(1, 100f, 262f)[0]
+        assertEquals("sideways nothing moves", view.pageToScreen(1, 100f, 250f)[0], left, 0.01f)
+
+        // The offer is taken up or put away and the strip goes: the pages stay where they are.
+        view.setChosenBox(-1, 0f, 0f, 0f, 0f)
+        view.setContentInsets(0, 0)
+        assertEquals(bottom, view.pageToScreen(1, 100f, 262f)[1], 0.01f)
+
+        // A box that the strip does not reach stays put when the strip comes.
+        val high = view.pageToScreen(0, 100f, 300f)[1]
+        view.setChosenBox(0, 100f, 288f, 112f, 300f)
+        view.setContentInsets(0, 90)
+        assertEquals(high, view.pageToScreen(0, 100f, 300f)[1], 0.01f)
+        view.setContentInsets(0, 0)
+
+        // A box under a bar at the top is brought down below it.
+        view.setChosenBox(-1, 0f, 0f, 0f, 0f)
+        view.setContentInsets(120, 0)
+        val under = view.pageToScreen(0, 100f, 150f)[1]
+        assertTrue("it is under the bar: $under", under < 120f)
+        view.setChosenBox(0, 100f, 150f, 112f, 162f)
+        assertTrue("now it is below it", view.pageToScreen(0, 100f, 150f)[1] >= 120f + 9f - 0.01f)
+
+        // Magnified until it does not fit between the bars, it is left where it is.
+        view.setChosenBox(-1, 0f, 0f, 0f, 0f)
+        view.setContentInsets(0, 0)
+        repeat(12) { pinch(180f, 320f, 180f, 340f) }
+        val placed = view.pageToScreen(0, 0f, 0f)[1]
+        view.setChosenBox(0, 10f, 10f, 400f, 600f)
+        assertEquals(placed, view.pageToScreen(0, 0f, 0f)[1], 0.01f)
+    }
+
+    @Test
     fun anEditedPageIsRenderedAgainWhileTheOldPictureStaysUp() {
         draw(); source.deliver(); source.requests.clear()
         draw()
@@ -533,6 +735,58 @@ class PdfPagesViewTest {
         // the last page of seven can be reached
         view.scrollToPage(6)
         assertEquals(6, view.currentPage())
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE) // really draws, so that a picture can be told from empty paper
+    fun whenAPageIsPutInBehindThePageBeingEditedTheReaderStaysAndThePicturesBeforeItStayUpUntilTheNewOnesArrive() {
+        // the reader is part way down page 2: its lower half and the upper part of page 3 are in view
+        view.scrollToPage(1)
+        dragBy(-150f)
+        draw()
+        // the pictures arrive in a colour that tells them from empty paper
+        for ((bitmap, _) in source.pending) bitmap.eraseColor(0xFFFF0000.toInt())
+        source.deliver()
+        draw()
+        val onTwo = view.screenToPage(180f, 200f)!!
+        val onThree = view.screenToPage(180f, 450f)!!
+        assertEquals(1, onTwo[0].toInt())
+        assertEquals(2, onThree[0].toInt())
+        fun red(b: Bitmap, y: Float) = b.getPixel(180, y.toInt()) == 0xFFFF0000.toInt()
+        assertTrue(red(picture(), 200f) && red(picture(), 450f))
+        val top = view.pageToScreen(1, 0f, 0f)[1]
+        val zoom = view.zoom
+
+        // An edit of page 2 put a new page in behind it, as page 3. Pages 1 and 2 are where
+        // they were; from page 3 on, every page is another one now.
+        source.sizes.add(2, floatArrayOf(612f, 792f))
+        source.requests.clear()
+        view.onDocumentChanged(showPage = -1, keepPictures = 2)
+
+        assertEquals("the reader has not moved", top, view.pageToScreen(1, 0f, 0f)[1], 0.01f)
+        assertEquals(zoom, view.zoom, 0.0001f)
+        assertEquals(1, view.firstVisiblePage())
+        var shown = picture()
+        assertTrue("page 2 shows its old picture while the new one is drawn", red(shown, 200f))
+        assertTrue("the new page 3 is empty paper until its picture arrives", white(shown, 180f, 450f))
+        assertTrue("both are drawn afresh: ${source.requests}", source.requests.any { it.startsWith("page=1 ") } && source.requests.any { it.startsWith("page=2 ") })
+        source.deliver()
+        shown = picture()
+        assertTrue("the new pictures replace the old", white(shown, 180f, 200f) && white(shown, 180f, 450f))
+        view.scrollToPage(5)
+        assertEquals("the sixth page can be reached", 5, view.currentPage())
+
+        // Without pages to keep, every picture goes at once, as when a page is deleted.
+        view.scrollToPage(1)
+        dragBy(-150f)
+        view.invalidateAllPages()
+        draw()
+        for ((bitmap, _) in source.pending) bitmap.eraseColor(0xFFFF0000.toInt())
+        source.deliver()
+        assertTrue(red(picture(), 200f))
+        view.onDocumentChanged(showPage = -1)
+        assertEquals(top, view.pageToScreen(1, 0f, 0f)[1], 0.01f)
+        assertTrue(white(picture(), 180f, 200f))
     }
 
     /** Drags a finger vertically by [dy] pixels (negative: the pages move up), slowly, so nothing flings. */

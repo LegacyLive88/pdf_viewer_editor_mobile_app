@@ -10,6 +10,7 @@ import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.text.method.LinkMovementMethod
 import android.view.LayoutInflater
 import android.view.MotionEvent
 import android.view.View
@@ -24,6 +25,7 @@ import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.FileProvider
 import androidx.core.content.IntentCompat
+import androidx.core.net.toUri
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.isVisible
@@ -37,6 +39,7 @@ import com.google.android.material.color.MaterialColors
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.snackbar.Snackbar
 import io.github.legacylive88.simplepdfs.databinding.ActivityMainBinding
+import io.github.legacylive88.simplepdfs.databinding.DialogAboutBinding
 import io.github.legacylive88.simplepdfs.databinding.DialogEditParagraphBinding
 import io.github.legacylive88.simplepdfs.databinding.DialogLicencesBinding
 import io.github.legacylive88.simplepdfs.databinding.DialogPagesBinding
@@ -247,6 +250,10 @@ class MainActivity : AppCompatActivity(), PdfPagesView.Listener {
         b.signPicture.setOnClickListener { vm.editSignature() }
         b.signDone.setOnClickListener { vm.stopSigning() }
 
+        // A box on the page that was tapped: tick it or clear it, or leave it.
+        b.boxApply.setOnClickListener { vm.applyBox() }
+        b.boxLeave.setOnClickListener { vm.dismissBox() }
+
         b.bannerSaveAs.setOnClickListener { askWhereToSave(adopt = true, pages = null) }
     }
 
@@ -254,6 +261,7 @@ class MainActivity : AppCompatActivity(), PdfPagesView.Listener {
         override fun handleOnBackPressed() {
             val s = vm.state.value
             when {
+                s.box != null -> vm.dismissBox()
                 s.selectMode != SelectMode.OFF || s.selection != null -> vm.clearSelection()
                 s.signMode -> vm.stopSigning()
                 !s.toolsVisible -> vm.setToolsVisible(true)
@@ -329,8 +337,10 @@ class MainActivity : AppCompatActivity(), PdfPagesView.Listener {
     // ---------------------------------------------------------------------------------------------
 
     override fun onTap(pageIndex: Int, x: Float, y: Float) {
+        // How near to a box a tap has to be depends on how large the page is on the screen right now.
+        val reach = b.pages.tapReach(pageIndex)
         // A tap that comes while the signature before it is still being saved is not lost.
-        if (vm.state.value.signMode) onceSaved { vm.onTap(pageIndex, x, y) } else vm.onTap(pageIndex, x, y)
+        if (vm.state.value.signMode) onceSaved { vm.onTap(pageIndex, x, y, reach) } else vm.onTap(pageIndex, x, y, reach)
     }
 
     override fun onDoubleTap(pageIndex: Int, x: Float, y: Float) = vm.onDoubleTap(pageIndex, x, y)
@@ -364,7 +374,12 @@ class MainActivity : AppCompatActivity(), PdfPagesView.Listener {
         } else if (ready && old != null) {
             when {
                 // pages were added or removed: everything is laid out afresh
-                old.structureVersion != s.structureVersion -> b.pages.onDocumentChanged(s.showPage)
+                old.structureVersion != s.structureVersion -> if (s.keepPlace) {
+                    b.pages.onDocumentChanged(showPage = -1, keepPictures = s.keepPictures)
+                    reveal(s.showPage)
+                } else {
+                    b.pages.onDocumentChanged(s.showPage)
+                }
                 old.layoutVersion != s.layoutVersion -> b.pages.onPageSizesChanged()
             }
             if (old.markupVersion != s.markupVersion) b.pages.onMarkupsChanged()
@@ -400,8 +415,10 @@ class MainActivity : AppCompatActivity(), PdfPagesView.Listener {
 
         // Feature 3: tools shown or hidden. Without a document the bars always show.
         val tools = s.toolsVisible || !ready
+        val box = if (ready) s.box else null
         b.topBar.isVisible = tools
-        b.bottomArea.isVisible = tools && ready
+        // (what is on offer for a box that was tapped shows even while the tools are hidden)
+        b.bottomArea.isVisible = ready && (tools || box != null)
         b.showTools.isVisible = !tools
         b.navigationScrim.isVisible = ready
 
@@ -417,7 +434,31 @@ class MainActivity : AppCompatActivity(), PdfPagesView.Listener {
         }
         b.selectionBar.isVisible = s.selection != null
         b.signBar.isVisible = signing && s.selection == null
-        b.toolBar.isVisible = s.selection == null && !signing
+        b.toolBar.isVisible = tools && s.selection == null && !signing
+
+        // A box that was tapped: what it looks like, and the one thing to do about it.
+        b.boxBar.isVisible = box != null
+        if (box != null) {
+            b.boxHint.setText(
+                when {
+                    !box.form -> if (box.marked) R.string.hint_box_marked else R.string.hint_box_empty
+                    box.option -> if (box.marked) R.string.hint_form_option_chosen else R.string.hint_form_option
+                    else -> if (box.marked) R.string.hint_form_box_ticked else R.string.hint_form_box_empty
+                },
+            )
+            b.boxApply.setText(
+                when (box.action) {
+                    BoxAction.TICK -> R.string.action_tick
+                    BoxAction.CLEAR -> R.string.action_clear_box
+                    BoxAction.CHOOSE -> R.string.action_choose
+                },
+            )
+            b.boxApply.setIconResource(if (box.action == BoxAction.CLEAR) R.drawable.ic_close else R.drawable.ic_tick)
+            b.pages.setChosenBox(box.pageIndex, box.left, box.top, box.right, box.bottom)
+        } else {
+            b.pages.setChosenBox(-1, 0f, 0f, 0f, 0f)
+        }
+        enable(b.boxApply, !s.working)
         markActive(b.toolSelect, selecting)
         b.pages.immediateTaps = selecting || signing
         b.pages.secondTapIgnored = signing
@@ -431,7 +472,7 @@ class MainActivity : AppCompatActivity(), PdfPagesView.Listener {
         for (undo in listOf(b.toolUndo, b.signUndo)) enable(undo, canUndo)
         enable(b.signSmaller, s.signSize > 0)
         enable(b.signLarger, s.signSize < DocumentViewModel.SIGNATURE_SIZES.size - 1)
-        backCallback.isEnabled = ready && (selecting || sel != null || signing || !s.toolsVisible)
+        backCallback.isEnabled = ready && (selecting || sel != null || signing || box != null || !s.toolsVisible)
 
         b.root.post { updatePageInsets() }
 
@@ -499,6 +540,7 @@ class MainActivity : AppCompatActivity(), PdfPagesView.Listener {
                 b.pages.invalidatePage(event.pageIndex)
                 if (event.reveal) reveal(event.pageIndex)
             }
+            UiEvent.AllPagesChanged -> b.pages.invalidateAllPages()
             is UiEvent.RevealPage -> reveal(event.pageIndex)
             is UiEvent.EditParagraph -> {
                 editor?.dismiss()
@@ -580,12 +622,35 @@ class MainActivity : AppCompatActivity(), PdfPagesView.Listener {
     }
 
     private fun showAbout() {
+        val views = DialogAboutBinding.inflate(layoutInflater)
+        views.aboutText.text = AboutText.build(this, BuildConfig.VERSION_NAME) { address ->
+            // Said in the dialog: a message on the screen behind it would hardly be seen.
+            views.aboutLinkError.isVisible = !openWebPage(address)
+        }
+        // without this a link in a text is only coloured, and a tap on it does nothing
+        views.aboutText.movementMethod = LinkMovementMethod.getInstance()
         MaterialAlertDialogBuilder(this)
             .setTitle(R.string.about_title)
-            .setMessage(getString(R.string.about_body, getString(R.string.app_name), BuildConfig.VERSION_NAME))
+            .setView(views.root)
             .setPositiveButton(R.string.action_ok, null)
             .setNeutralButton(R.string.action_licences) { _, _ -> showLicences() }
             .show()
+    }
+
+    /**
+     * Hands a web address to whatever the device has for opening web pages. The app itself
+     * does not go online, and needs no permission for this.
+     *
+     * @return false when the device has nothing to open it with
+     */
+    private fun openWebPage(address: String): Boolean = try {
+        startActivity(Intent(Intent.ACTION_VIEW, address.toUri()))
+        true
+    } catch (_: ActivityNotFoundException) {
+        false
+    } catch (_: SecurityException) {
+        // an app that claims web addresses and then may not be started is no app for this either
+        false
     }
 
     /** The licence texts of the libraries and fonts the app contains, as their licences require. */
