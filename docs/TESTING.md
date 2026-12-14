@@ -1,6 +1,7 @@
 # Testing
 
-There are four layers. Each catches things the others cannot.
+There are four layers. Each catches things the others cannot. A fifth check is about the
+file that is handed out rather than the code: the APK kept in `releases/`.
 
 | Layer | What it proves | Command | Needs |
 |---|---|---|---|
@@ -8,6 +9,7 @@ There are four layers. Each catches things the others cannot.
 | App tests | The app's behaviour (every feature, saving back) with the real engine and real files | `./gradlew :app:testDebugUnitTest` | JDK 21 |
 | Cross-check | Files the engine wrote are valid and say the same thing to *other* PDF software | `python3 tools/cross_validate.py` | Python packages below |
 | Device tests | The real app on real Android: platform renderer, touch input, the file on disk | `./gradlew :app:connectedDebugAndroidTest` | emulator or phone |
+| APK check | The APK in `releases/` is the release of the version in the sources, signed with the release key, unchanged, and what the sources build | `tools/check-release-apk.sh` | Android build-tools |
 
 Everything except the device tests runs on any machine with a JDK, in a few minutes:
 377 engine tests and 242 app tests.
@@ -347,6 +349,21 @@ middle of each side it draws the same shape where it is, with a soft edge. That 
 app writes eight points. If a later PDFium treated the eight-point shape as a rectangle
 too, the first row would fall to the second and the run would fail.
 
+**That has happened (14 December 2026).** With the PDFium that `pip install pypdfium2` brings
+now – pypdfium2 5.15.2, PDFium 159.0.8149.0 – the first row has fallen to the second: PDFium
+keeps 58 % (on average 96 %) of a line beside the patch as the app writes it, the same as for
+a plain rectangle. Twelve sides fail – lines of 0.8 and 0.5 points, at the size of a phone's
+screen, between 58 and 73 % – and the run fails on them; everything else in the cross-check
+passes (356 files). CI failed on this on 10 December, at the merge of version 1.2.0. Which
+PDFium the figures in the tables came from was not recorded, so it is not known from which
+version on it draws the shape this way. What it means: in a PDFium this new – Chrome's today,
+Android's own renderer whenever the phone's system takes it up – clearing a mark that came
+with the document can take the inner edge of the box's line with it, up to about two fifths of
+a thin line's ink on a phone-sized page. MuPDF and Poppler are unchanged. The app has not been
+changed for it: how to write the patch so that this PDFium leaves the lines alone (further
+from them, or another shape) is still to be decided, and the device test on Android's own
+renderer passed on Android 7.0, 14 and 16 (below).
+
 **How far from the line.** The other thing that was measured is the distance between patch
 and line – what the least-kept side keeps at 1.764 pixels to the point, with the patch
 written as eight points:
@@ -555,6 +572,17 @@ form of the script (see "What is not covered" below).
 
 Release 1.1.0 was run the same way: 38 of 38 on each of the three emulators.
 
+**The APK in `releases/`** (1.2.0, built on 14 December 2026, BUILD_AND_RELEASE.md → The APK
+in the repository) **has not been through the device suite**: it was built on a machine where
+no emulator can run (no hardware virtualisation). It is built from the same app and engine
+code as the 1.2.0 above – nothing under `app/`, `pdfcore/` or in the build files has changed
+since the commit that made 1.2.0 (`1503f9d`) – but it is signed with another key
+(BUILD_AND_RELEASE.md → Signing → Which key signs the app), so it is not the same file. A key
+decides whether Android installs an APK, and over what; it does not change what the app does.
+Still, the file itself has not been started anywhere yet: run the suite against it on a
+machine with the key and an emulator (`./gradlew -PtestRelease :app:connectedReleaseAndroidTest`),
+or install it on a phone and try it.
+
 The suite has **not** been run on a physical phone, and not on the versions in between. The runs on
 old and new versions were worth their time. Android 7 exposed a crash in the platform's
 renderer that newer versions do not have, and that its renderer draws turned pages wrongly
@@ -598,6 +626,45 @@ title bar therefore begins at the very top of the screen. The Android 14 emulato
 phone with a camera cut-out, and there the app keeps a strip as high as the cut-out free
 above its title bar – empty in the screenshots, where a phone shows the clock.
 
+## 5. The APK in the repository (`tools/check-release-apk.sh`)
+
+The APK in `releases/` is what people install (BUILD_AND_RELEASE.md → The APK in the
+repository). The check makes sure it is the right file:
+
+```bash
+tools/check-release-apk.sh --rebuilt app/build/outputs/apk/release/app-release.apk
+```
+
+| Check | Fails when |
+|---|---|
+| one APK in `releases/`, named `LegacysSimplePDFs-<versionName>.apk` | none, two, or one named after another version |
+| application ID, `versionCode`, `versionName` as in `app/build.gradle.kts`; minSdk 24, targetSdk 36; not debuggable | a debug build (`….debug`, debuggable), or the sources have moved on to another version and the APK was not replaced |
+| the signature verifies (scheme v2 or later), one signer, the certificate in `releases/release-cert.sha256` | a changed byte, an unsigned APK, an APK signed with a debug key or any other key |
+| SHA-256 as in `releases/<apk>.sha256` | the file is not the one recorded, or the record is missing |
+| with `--rebuilt`: every file inside it identical to a fresh `assembleRelease` of the current sources (signature files aside) | the APK was built from other code, or changed after the build |
+
+The commit each APK was built from is read from inside it and printed; when only that
+differs (the sources moved on, the app did not), it is not judged.
+
+**The check is itself tested.** `tools/check-release-apk-selftest.sh [<debug.apk>]` makes
+copies of `releases/` in a temporary folder – a byte of `classes.dex` changed, another
+certificate recorded, the checksum missing, the APK named after another version, the build
+file at another `versionCode`, two APKs, none, and with a debug APK given: the debug build in
+place of the release, and `--rebuilt` against it – and requires the check to fail each one
+with the reason for it, and to pass the real APK and `--rebuilt` against itself. 14 cases;
+9 without a debug APK.
+
+**What was run, 14 December 2026** (version 1.2.0, the first APK in `releases/`, built from
+commit `dcdd9ce`): the check passed, with `--rebuilt` against a build of the same commit made
+from nothing (`--rerun-tasks`, no build cache, unsigned): all 1055 files identical. The
+self-test passed 14 of 14. Writing the self-test found a fault in the self-test itself (two
+cases passed their arguments wrongly and so did not test `--rebuilt`); the check was not at
+fault.
+
+**Not covered:** whether the APK installs and runs on a phone – that is the device suite
+(4.), which ran on the code of 1.2.0 but not on this APK (Where the suite has been run). The
+check reads the file; it does not start it.
+
 ## What is not covered by any automated test
 
 - Whether a re-typeset paragraph *looks good* – checked by eye from renders. (That nothing
@@ -619,7 +686,9 @@ above its title bar – empty in the screenshots, where a phone shows the clock.
   steps the script now takes), and for 1.2.0 over 1.1.0 on the Android 14 emulator (with an
   earlier form of the script, which found the document in the list but tapped beside it; the
   tap was done by hand) and on the Android 7.0 emulator with the script as it is. What the app keeps between sessions – that list – is stored as 1.0.1 stored it;
-  the code that reads and writes it has not changed since.
+  the code that reads and writes it has not changed since. The 1.2.0 in `releases/`
+  is signed with a new key and cannot be installed over the 1.1.0 or 1.2.0 of the first key at
+  all; the next upgrade that can be checked is from it to the next version.
 - Power loss during a save.
 - Very large files (hundreds of MB) and memory pressure.
 - Real-world PDFs beyond the fixture corpus. The corpus is broad but synthetic; paragraph

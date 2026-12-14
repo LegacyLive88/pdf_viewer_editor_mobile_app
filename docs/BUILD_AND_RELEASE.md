@@ -78,11 +78,33 @@ base64 -w0 simplepdfs-release.jks
 Environment variables of the same names (with `SIMPLEPDFS_KEYSTORE_FILE` pointing at the
 keystore) take precedence over `keystore.properties`.
 
-To create a new key instead of using the supplied one:
+To create a new key:
 
 ```bash
 keytool -genkeypair -keystore simplepdfs-release.jks -alias simplepdfs -keyalg RSA -keysize 2048 -validity 10950
 ```
+
+### Which key signs the app
+
+| Key | Certificate SHA-256 | Signed | Where it is |
+|---|---|---|---|
+| first key | not recorded | the APKs of 1.1.0 and 1.2.0 that were handed over outside the repository | with whoever kept it then; not on GitHub, not available to later builds |
+| **release key since 14 December 2026** | `05705547e23e336a0b12a045a3ef6e0b7ccbae734f1317d681a26212dc6cee32` | `releases/LegacysSimplePDFs-1.2.0.apk` and every version after it | handed to the owner on 14 December 2026; not on GitHub |
+
+**Decision (14 December 2026):** the first key was not available when 1.2.0 was to be built
+into the repository – it had never been put into the GitHub secrets (CI's APKs were all
+unsigned) – so a new key was made, at the owner's choice, in place of a debug build or an
+unsigned APK. What that costs: a phone that has a 1.1.0 or 1.2.0 signed with the first key
+cannot take the new APK as an update. Android refuses it ("App not installed", or "package
+conflicts with an existing package"); the old one has to be uninstalled first, and with it
+goes its list of recent documents (the documents themselves are files of their own and stay).
+From this APK on, every version must be signed with the new key, or the same thing happens
+again. `releases/release-cert.sha256` holds its certificate, and
+`tools/check-release-apk.sh` fails for an APK signed with anything else.
+
+Keep the keystore file and `keystore.properties` (which holds its password) together, in a
+password manager or another backed-up place outside the repository. To let CI sign, put them
+into the four secrets above.
 
 ## Continuous integration
 
@@ -96,10 +118,27 @@ keytool -genkeypair -keystore simplepdfs-release.jks -alias simplepdfs -keyalg R
 
 Pull requests are **not** built automatically; the workflow file says how to switch that on.
 
-State of the workflow: `test` and `build` have run on GitHub and passed (first on the merge of
-pull request #1). `device-test` has not been run on GitHub yet – the same suite was run by
-hand on emulators instead (see [TESTING.md](TESTING.md)) – so expect to give it a first
-manual run (Actions → Android → Run workflow, box ticked) before relying on it for a tag.
+State of the workflow: `test` and `build` ran on GitHub and passed from the merge of pull
+request #1 up to version 1.1 (pull request #3). **The two runs since – the merges of pull
+requests #4 and #5 – failed in `test`, at the cross-check**, so `build` did not run and CI has
+no APK of 1.2.0. They failed for two different reasons:
+
+- *#4:* the engine tests were taken from Gradle's build cache (`:pdfcore:testDebugUnitTest
+  FROM-CACHE` – the engine had not changed), so they did not run, wrote none of the files the
+  cross-check reads (`pdfcore/build/test-artifacts` is not an output Gradle caches), and the
+  script stopped with "No artifacts found". A fault of the workflow, not of the app.
+- *#5 (version 1.2.0):* the measurement of covered tick boxes in PDFium – 58 % of a box's
+  line left beside the patch where 75 % is asked – which is the figure TESTING.md (3.
+  Cross-check → What renderers make of a patch) gives for a patch written as a plain
+  rectangle, and the way it foresaw that check would fail: with a newer PDFium, which an
+  unpinned `pip install pypdfium2` brings. How it stands with the PDFium of today is in
+  TESTING.md under the same heading.
+
+Neither is about the build itself; the APK in `releases/` was built locally (next
+section). `device-test` has not been run on GitHub yet – the same suite was run by hand on
+emulators instead (see [TESTING.md](TESTING.md)) – so expect to give it a first manual run
+(Actions → Android → Run workflow, box ticked) before relying on it for a tag. Runs cost
+Actions minutes; when the account has none left, nothing runs, and the APK is built locally.
 
 Lint is part of the `test` job and fails it on errors:
 
@@ -128,7 +167,39 @@ It is expected to report no errors and only the "newer version available" notes.
    tools/upgrade-check.sh dist/LegacysSimplePDFs-1.1.0.apk dist/LegacysSimplePDFs-1.2.0.apk build/upgrade-check
    ```
 
-4. Tag and push:
+   The previous release is the one in `releases/` before it is replaced (step 4), or can be
+   taken from the commit that added it, for example:
+
+   ```bash
+   mkdir -p dist && git show <commit>:releases/LegacysSimplePDFs-1.2.0.apk > dist/LegacysSimplePDFs-1.2.0.apk
+   ```
+
+   Both must be signed with the same key. 1.2.0 in `releases/` is the first signed with the
+   current key; it cannot be installed over the 1.1.0 or 1.2.0 of the first key (Signing →
+   Which key signs the app), so the first upgrade to check is the one to the next version.
+
+4. Put the signed APK into `releases/` in place of the previous one, record its checksum, and
+   check it (next section):
+
+   ```bash
+   git rm -q releases/LegacysSimplePDFs-*.apk releases/LegacysSimplePDFs-*.apk.sha256
+   ```
+
+   ```bash
+   cp app/build/outputs/apk/release/app-release.apk releases/LegacysSimplePDFs-1.3.0.apk
+   ```
+
+   ```bash
+   (cd releases && sha256sum LegacysSimplePDFs-1.3.0.apk > LegacysSimplePDFs-1.3.0.apk.sha256)
+   ```
+
+   ```bash
+   tools/check-release-apk.sh --rebuilt app/build/outputs/apk/release/app-release.apk
+   ```
+
+   Then bring `releases/README.md` up to date (version, commit, size, checksum, what was run).
+
+5. Tag and push:
 
    ```bash
    git tag v1.2.0
@@ -142,14 +213,53 @@ It is expected to report no errors and only the "newer version available" notes.
    the four secrets are set – and attaches it to a GitHub release. Without CI, build locally
    with `./gradlew :app:assembleRelease`.
 
+## The APK in the repository
+
+`releases/` holds the APK of the current version, ready to install: open the file on GitHub
+on the phone and tap *Download* (or "View raw"). Beside it are its SHA-256 checksum, the
+fingerprint of the certificate it must be signed with (`release-cert.sha256`) and a
+`README.md` that says what it was built from and what was run on it.
+
+Decisions and assumptions:
+
+- **In the repository, because asked for.** Until 14 December 2026 built APKs were handed over
+  outside the repository (`dist/`, ignored by git) and attached to GitHub releases by CI. The
+  owner asked for the APK in the repository, where it can be downloaded without CI – which
+  matters when the account has no Actions minutes left. `dist/` stays ignored: it is where
+  local copies of older releases go for `tools/upgrade-check.sh`.
+- **One APK in the tree, the current one.** A new version replaces the previous APK (Releasing
+  a version, step 4), so there is never a question which file to download. The older ones stay
+  in git history, which is where they would be in any case: deleting a file from the tree does
+  not make a clone smaller. Each release adds about 11 MB to the history for good. If that
+  ever matters more than having the APK beside the sources, GitHub releases (which do not need
+  Actions minutes to create by hand) are the alternative.
+- **Only release-signed APKs.** A debug build installs as a different app
+  (`io.github.legacylive88.simplepdfs.debug`) and is debuggable; an unsigned one cannot be
+  installed at all. `tools/check-release-apk.sh` refuses both.
+- **The APK is what the sources build.** It is built with `./gradlew :app:assembleRelease`
+  from a commit of `main` and signed by the build (Signing), not changed afterwards.
+  `check-release-apk.sh --rebuilt` compares every file inside it with a fresh build of the
+  current sources; with shrinking off and the same toolchain they come out identical. The
+  commit an APK was built from is recorded inside it
+  (`META-INF/version-control-info.textproto`) and in `releases/README.md`.
+
+What `tools/check-release-apk.sh` checks is listed at the top of the script and in
+[TESTING.md](TESTING.md) (5. The APK in the repository).
+
 ## Installing the APK on a phone
 
-Copy the APK to the phone (or download it there), tap it, and allow "install unknown apps" for
-the app you opened it from when Android asks. To put it on a connected phone from a computer:
+Copy the APK to the phone (or download it there – from `releases/` on GitHub), tap it, and
+allow "install unknown apps" for the app you opened it from when Android asks. To put it on a
+connected phone from a computer:
 
 ```bash
-adb install -r app-release.apk
+adb install -r releases/LegacysSimplePDFs-1.2.0.apk
 ```
+
+If Android says "App not installed" or that the package conflicts with an existing one, a copy
+signed with another key is installed – the first key's 1.1.0 or 1.2.0 (Signing → Which key
+signs the app). Uninstall it and install again; its list of recent documents is lost, the
+documents are not.
 
 ## Size and minification
 
