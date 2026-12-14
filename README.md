@@ -92,8 +92,13 @@ The reasoning behind each of these is in [docs/FEATURES.md](docs/FEATURES.md).
 
 ## Install
 
-Requires Android 7.0 or newer. Copy the APK to the phone, tap it, and allow installing from
-that source when Android asks. See [docs/BUILD_AND_RELEASE.md](docs/BUILD_AND_RELEASE.md).
+Requires Android 7.0 or newer. The APK of the current version is in
+[releases/](releases/) – `LegacysSimplePDFs-1.2.0.apk`. Download it on the phone (open the
+file on GitHub, then *Download*), tap it, and allow installing from that source when Android
+asks. If Android says the app is not installed or conflicts with an existing package, an
+earlier copy signed with another key is on the phone: uninstall it first
+([releases/README.md](releases/README.md) says why). See
+[docs/BUILD_AND_RELEASE.md](docs/BUILD_AND_RELEASE.md).
 
 ## Build
 
@@ -115,6 +120,7 @@ Needs JDK 21 and the Android SDK (platform 36). Everything else is downloaded by
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | How the app and the PDF engine are put together, and why |
 | [docs/TESTING.md](docs/TESTING.md) | The four test layers and how to run them |
 | [docs/BUILD_AND_RELEASE.md](docs/BUILD_AND_RELEASE.md) | Building, signing, CI, releasing, third-party licences |
+| [releases/README.md](releases/README.md) | The APK to install: version, checksum, signing key, what was run on it |
 
 ## Layout of the repository
 
@@ -124,7 +130,9 @@ pdfcore/    the PDF engine (no UI): text, selection, highlights, paragraph editi
             pictures on pages, saving, clean copies
 tools/      fixture generator, the cross-validation script used by the tests, the
             script that draws the pictures the box finder is tested on, and the check that
-            a new release installs over the previous one (upgrade-check.sh)
+            a new release installs over the previous one (upgrade-check.sh), and the
+            check of the APK kept in releases/ (check-release-apk.sh)
+releases/   the APK of the current version, signed, with its checksum and notes
 docs/       documentation
 ```
 

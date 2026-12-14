@@ -26,5 +26,6 @@ signing.properties
 __pycache__/
 *.pyc
 
-# Built deliverables (APK copies) are handed over outside the repository
+# Local copies of built APKs (e.g. older releases for tools/upgrade-check.sh). The APK of
+# the current version is kept in releases/ – see docs/BUILD_AND_RELEASE.md.
 dist/
